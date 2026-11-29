@@ -75,3 +75,47 @@ Do not create a large new milestone or disturb frozen M0–M5. Implement a *prep
 - Existing local full CI and independent DeepSeek harness review receipts required by `AGENTS.md` in each repository before merge.
 
 **Decision sought:** Treat this as one cross-repo architectural initiative with **two owned deliverables**. SWE changes the observable execution and resource contracts; Research changes investigation semantics and policy. Neither repository should claim integration from documentation alone.
+
+## Experimental adapter-memory operations (Doc-to-LoRA, 2026-11-29)
+
+**Companion:** [Research PR #200](https://github.com/kajmund/research/pull/200), section "Experimental Doc-to-LoRA adapter memory and asymmetric review". This is a cross-repository *design proposal only*; no claim that an adapter backend is currently available or that SWD wire contracts need changing.
+
+### Responsibility split
+
+- **Research:** decides which original-document/TextUnit cluster is useful, source trust and scope, which claims to ask about, semantics of `HAS_SUPPORT?` and `HAS_CONTRADICTION?`, Laya/Jev escalation and final P8/citation policy.
+- **SWE:** executes authorized adapter generation, cache lookup, loading, selection, switching, optional parallel evaluation, resource limits, cancellation and replay through explicitly reachable nodes; metering covers local compute even when no paid provider charge occurs.
+- **Host model adapter:** implements concrete hypernetwork/model-family-specific LoRA loading and composition without pushing those mechanics into SWE's generic Rust kernel.
+- **OverGraph/Traverse:** remain behind active SWE operations. Traverse may propose cluster IDs; adapter-generated assertions cannot be persisted as verified OverGraph facts without independent source review.
+
+### Candidate operation interfaces (version these before implementation)
+
+| Operation | Input | Output / audit |
+|---|---|---|
+| `adapter.generate.v1` | immutable source snapshot/cluster digest, authorized TextUnit references, generator checkpoint and policy version, limits | artifact digest, compatibility manifest, generation time and compute cost |
+| `adapter.resolve.v1` | artifact/version, base-model digest, auth scope | compatible hit/miss/rejected with reason and immutable registry identity |
+| `adapter.load.v1` | artifact ID, base model, memory budget and worker scope | load handle, resident RAM/VRAM, latency and evict/release lifecycle |
+| `adapter.select.v1` | question/cluster candidate IDs, routing policy and compatible manifests | selected ordered IDs and auditable deterministic decision inputs |
+| `adapter.evaluate.v1` | selected handle(s), claim and source scope, `HAS_SUPPORT?`/`HAS_CONTRADICTION?` task | `YES`/`NO`/`UNKNOWN`, calibration, source candidates, trace; **screening only** |
+| `adapter.compose.v1` | compatible adapter manifests and explicit experimental method | merged artifact or unsupported/error, quality-experiment identity |
+| `adapter.release.v1` | owned handles | release/eviction receipt, no cross-run or cross-tenant leakage |
+
+These are versioned *candidate handler contracts*, not installed APIs. Before expanding the SWE core, implement them as host-provided handlers using existing SWD task/map/decision semantics. Local parallel evaluation may use existing map/microtasks, bounded by CPU/GPU/VRAM quotas. Unsupported simultaneous adapter activation must fail explicitly or fall back only through an **authorized workflow branch** (e.g. sequential/parallel isolated workers), never a hidden composition attempt.
+
+### Execution and safety contract
+
+1. **Pinned compatibility:** source snapshot/version/hash, authorization scope, hypernetwork digest, base model digest, target modules/rank/composition mode, artifact hash and policy version all participate in cache identity. Model mismatch fails closed.
+2. **Sensitive knowledge isolation:** generated LoRA weights can encode confidential content. Artifact access, RAM/VRAM residency, storage, export, cleanup and audit follow original-source authorization and deletion/invalidation. Prevent cross-tenant reuse and ensure expired adapters cannot be selected on a stale cache key.
+3. **Replay and paid effects:** record generation and loading outcomes with stable invocation IDs, task effects, checkpoint versions and artifact digests. Avoid re-generating confirmed artifacts during resume; handle unknown charged-but-unconfirmed effects according to existing journal/ledger rules.
+4. **Resource cost:** distinguish provider USD, local GPU/CPU time, RAM/VRAM occupancy, loading/switching latency and storage; `$0 marginal API price` does not mean unlimited concurrent work. Bound retries, fan-out, resident adapters and cumulative generation work.
+5. **Evidence boundary:** adapter verdicts are review-assistance, not evidence admission. A negative `HAS_SUPPORT?` is not a claim that the corpus disproves a proposition, and negative screening cannot alone prune decisive source passages. Jev and source-anchored validation remain explicit authorized operations.
+6. **No surprise composition:** rank concatenation and latent-space merging require explicit compatibility and independent quality tests; treating a combined adapter as lossless corpus storage is prohibited.
+7. **No new generic scheduler:** leverage SWE map, resource budgets, timeout/cancellation, journal and replay rather than Research-origin orchestration.
+8. **Observability:** emit generator time, adapter cache hits, selection IDs, load/switch latency, peak resident memory, inference time, false-negative and abstention scoring references, downstream Jev calls and cost per source-verified answer.
+
+### Minimal demonstration and acceptance
+
+Start with a frozen synthetic 100–500 TextUnit fixture. Compare source-retrieval-only, single selected adapter, adapter plus source snippets, multiple selected/parallel adapters, and a separately opt-in composition test. Include mixed supports/contradicts, missing facts, changed source versions and two-tenant authorization controls.
+
+**Cross-repo acceptance:** Research supplies independently reviewed gold answers and citation locators; SWE proves each adapter operation is reachable from an active SWD node, with dispatch/denial, budget, cancellation, journal/replay and no direct backend bypass. Report failure modes and per-arm accuracy, critical false negatives, CompleteEvidence, p95 latency and total cost including generation. Do not promote a model-memory shortcut if it increases unsupported claims or loses decisive contradictory evidence.
+
+Any frozen contract change requires its own versioned decision and compatibility tests, separate from these documentation PRs.
