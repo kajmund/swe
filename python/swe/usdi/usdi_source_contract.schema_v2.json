@@ -1,0 +1,328 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://usdi.integration.local/schemas/usdi_source_contract.schema_v2.json",
+  "title": "USDI common capability-aware source contract (v2)",
+  "description": "Gemensam målform för de fyra USDI-källkontrakten (SVT Play VTT, podd-RSS, YouTube captions, arXiv/medRxiv/Europe PMC). Kompatibel i tanke med v1 (capabilities med bevis, rights, identity, units, blockers, cost, trust) och utökad med: fasmodell inkl. subscribe, per-version SourceVersion-ledger (valid_from/valid_to/signals), subscribe-policy, rights-restriktioner per källa, ASR-opt-in, samt boundary/projection-sektion som fixerar gränssnittshemvisten (SWE-generisk mekanik vs Research-domäntyper). Capability utan bevis = unsupported; unsupported/blocked redovisas explicit; trust-labels frysta; kostnad ärlig.",
+  "type": "object",
+  "required": ["format", "contract_id", "status", "phases", "capabilities", "versions", "rights", "trust"],
+  "properties": {
+    "format": {
+      "type": "string",
+      "const": "usdi.source_contract/v2",
+      "description": "Kontraktformat; v2 täcker versions/subscribe/rights-restriktioner"
+    },
+    "contract_id": { "type": "string", "description": "Stabilt kontrakt-id, t.ex. svt-play-vtt-source" },
+    "source": {
+      "type": "object",
+      "description": "Källbeskrivning (namn, endpoints, parser/klient, referensklient)",
+      "properties": {
+        "name": { "type": "string" },
+        "canonical_url": { "type": "string" },
+        "parser_primary": { "type": "string" },
+        "reference_client": { "type": "string" },
+        "notes": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": true
+    },
+    "status": { "type": "string", "const": "experiment_discovery_only" },
+    "phases": {
+      "type": "array",
+      "description": "Fasmodell discovery→fetch→normalize→version→subscribe; osupportad fas deklareras explicit med orsak, aldrig tyst",
+      "items": {
+        "type": "object",
+        "required": ["name", "status"],
+        "properties": {
+          "name": { "type": "string", "enum": ["discovery", "fetch", "normalize", "version", "subscribe"] },
+          "status": { "type": "string", "enum": ["supported", "unsupported", "blocked", "not_exercised"] },
+          "reason": { "type": "string", "description": "Obligatorisk vid unsupported/blocked/not_exercised" },
+          "evidence": { "type": "array", "items": { "type": "string" } },
+          "owner": { "type": "string", "enum": ["swe_mechanism", "research_policy"], "description": "Vem äger fasens mekanik resp. policy (spec v2 §7)" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "capabilities": {
+      "type": "array",
+      "description": "Capabilities med artefaktbaserade bevis; utan bevis = unsupported; fail-closed via require_capability",
+      "items": {
+        "type": "object",
+        "required": ["name", "status", "evidence"],
+        "properties": {
+          "name": { "type": "string" },
+          "status": { "type": "string", "enum": ["supported", "unsupported", "blocked", "proposal"] },
+          "evidence": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Sökvägar/artefaktreferenser i out/; tom lista ENDAST vid status unsupported"
+          },
+          "reason": { "type": "string", "description": "Obligatorisk när status != supported" },
+          "fields": { "type": "array", "items": { "type": "string" } },
+          "fail_closed": { "type": "string", "description": "Typed UnsupportedCapabilityError vid require_capability; ingen syntes" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "identity": {
+      "type": "object",
+      "required": ["artifact_id"],
+      "properties": {
+        "artifact_id": { "type": "string" },
+        "source_url": { "type": "string" },
+        "fields": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Käll-specifika id-fält (videoSvtId, guid, arxiv_id+version+doi, pmcid+doi+pmid)"
+        }
+      },
+      "additionalProperties": true
+    },
+    "versions": {
+      "type": "object",
+      "required": ["fetch_time_independent", "source_versions"],
+      "properties": {
+        "artifact_sha256": { "type": "string", "description": "sha256 över bevarade råa bytes (§5 regel 1)" },
+        "content_hash": { "type": "string", "description": "sha256 över kanonisk innehålls-JSON (transcript_sha256/content_hash)" },
+        "fetch_time_independent": {
+          "type": "boolean",
+          "const": true,
+          "description": "fetched_at/updated/etag ingår aldrig i hashen"
+        },
+        "source_versions": {
+          "type": "array",
+          "description": "Per-version ledger: en SourceVersion per observerad version; ny signal => ny version, aldrig tyst överskrivning",
+          "items": {
+            "type": "object",
+            "required": ["version_id", "content_sha256"],
+            "properties": {
+              "version_id": { "type": "string", "description": "programVersionId / arxiv version / feed-updated-härledd id" },
+              "valid_from": { "type": "string", "description": "ISO-8601; SVT rights.validFrom" },
+              "valid_to": { "type": "string", "description": "ISO-8601; SVT rights.validTo" },
+              "content_sha256": { "type": "string", "description": "sha256 av bevarade bytes för versionen" },
+              "signals": { "type": "array", "items": { "type": "string" }, "description": "ETag/Last-Modified/feed-updated m.fl." },
+              "evidence": { "type": "array", "items": { "type": "string" } }
+            },
+            "additionalProperties": true
+          }
+        },
+        "has_version": {
+          "type": "object",
+          "description": "Projektion KnowledgeSource -HAS_VERSION-> SourceVersion; Research OverGraph äger noderna",
+          "properties": {
+            "from": { "type": "string", "const": "KnowledgeSource" },
+            "edge": { "type": "string", "const": "HAS_VERSION" },
+            "to": { "type": "string", "const": "SourceVersion" },
+            "projection_target": { "type": "string", "description": "Research OverGraph SourceVersion-nod (research_engine/graph.py)" }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "subscribe": {
+      "type": "object",
+      "required": ["supported", "mechanism"],
+      "properties": {
+        "supported": { "type": "boolean", "description": "false = explicit unsupported med orsak i unsupported_reason" },
+        "mechanism": {
+          "type": "string",
+          "description": "Host-paced re-drive av SWE WorkflowMachine (befintlig mekanism); ingen ny SWE-poller i v2"
+        },
+        "signals": { "type": "array", "items": { "type": "string" }, "description": "ETag, Last-Modified, feed-updated, programVersionId" },
+        "policy": {
+          "type": "object",
+          "description": "Research-domän: per-källa TTL/conditionals",
+          "properties": {
+            "ttl_ms": { "type": ["integer", "null"], "description": "null = ingen poll (unsupported)" },
+            "conditional_request": { "type": "boolean" },
+            "etag_never_alone_as_version": { "type": "boolean", "const": true },
+            "unchanged_rule": { "type": "string", "description": "ingen ny SourceVersion; aldrig tyst överskrivning" }
+          },
+          "additionalProperties": true
+        },
+        "unsupported_reason": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "rights": {
+      "type": "object",
+      "required": ["redistribution_allowed", "rights_status", "restrictions"],
+      "properties": {
+        "redistribution_allowed": { "type": ["boolean", "null"], "description": "null = ej fastställd (t.ex. licens undetermined)" },
+        "restrictions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Citat av källans villkor + konsekvenser (lokala artefakter, ingen återpublicering, ai_training)"
+        },
+        "license": { "type": ["string", "null"], "description": "cc by, cc_no, non-exclusive-distrib/1.0, undetermined, null" },
+        "license_source": { "type": "string" },
+        "terms_url": { "type": "string" },
+        "rights_status": { "type": "string", "const": "not_reviewed_discovery_only", "description": "Teknisk gräns, ej juridisk bedömning" },
+        "ai_training": { "type": "string" },
+        "robots_signals": { "type": "array", "items": { "type": "string" }, "description": "robots.txt Content-Signal/Allow/Disallow per origin; 404 tillåts per policy och noteras" },
+        "asr_opt_in": {
+          "type": "object",
+          "description": "Betalda anrop aldrig i koden; ASR endast opt-in och dokumenterat",
+          "properties": {
+            "allowed_scope": { "type": "string", "description": "endast svenska-podd-ASR-experimentet (<$5-godkännandet)" },
+            "enabled": { "type": "boolean", "const": false },
+            "documented_in": { "type": "string" }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "media_units": {
+      "type": "array",
+      "description": "MediaUnit = tidsförankrad enhet (cue/segment/episodfönster); Research-domäntyp (spec v2 §5/§7); SWE-engine lär sig aldrig typen",
+      "items": {
+        "type": "object",
+        "required": ["unit_id", "kind", "start_ms", "end_ms", "char_start", "char_end", "locator"],
+        "properties": {
+          "unit_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["subtitle_cue", "segment", "episode_slice"] },
+          "start_ms": { "type": "integer", "description": "exakt från HH:MM:SS.mmm" },
+          "end_ms": { "type": "integer" },
+          "start": { "type": "string", "description": "original tidsstämpeltext" },
+          "end": { "type": "string" },
+          "text": { "type": "string", "description": "exakt slice av artefakten (rå, inkl. källtaggar)" },
+          "char_start": { "type": "integer" },
+          "char_end": { "type": "integer" },
+          "cue_hash": { "type": "string", "description": "sha256(utf8 text)" },
+          "locator": { "type": "string", "pattern": "^chars:[0-9]+-[0-9]+$" },
+          "language": { "type": "string" },
+          "properties": { "type": "object", "additionalProperties": true }
+        },
+        "additionalProperties": true
+      }
+    },
+    "text_units": {
+      "type": "array",
+      "description": "TextUnit = flatläggning av ett span; union täcker spanet utan lucka; parent_id -> MediaUnit; Research-domäntyp",
+      "items": {
+        "type": "object",
+        "required": ["unit_id", "locator", "text_hash"],
+        "properties": {
+          "unit_id": { "type": "string" },
+          "span_id": { "type": "string" },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "quote": { "type": "string", "description": "exakt artefakt-slice" },
+          "text_hash": { "type": "string", "description": "sha256(quote)" },
+          "parent_id": { "type": "string" },
+          "locator": { "type": "string", "pattern": "^chars:[0-9]+(-|:)[0-9]+$" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "exact_provenance": {
+      "type": "object",
+      "description": "§5-reglerna, mekaniskt verifierade genom re-slice mot bevarade bytes; verifieraren är SWE-generisk mekanik (span_projection), typerna Research-domän",
+      "properties": {
+        "artifact_hash_matches_bytes": { "type": "boolean" },
+        "span_slice_matches_quote": { "type": "boolean" },
+        "hash_matches_quote": { "type": "boolean" },
+        "units_inside_span": { "type": "boolean" },
+        "units_cover_span_without_gap": { "type": "boolean" },
+        "verifier": { "type": "string", "description": "t.ex. edg.svt_play_vtt.verify/v1" },
+        "verification_claim": { "type": "string", "const": "UNVERIFIED", "description": "Självkontroll, ej bevispromovering" }
+      },
+      "additionalProperties": true
+    },
+    "blockers": {
+      "type": "array",
+      "description": "Typed blockers (fail-closed): blocker-artefakt + exit nonzero; ingen retry-loop runt blockad; fabricated alltid false",
+      "items": {
+        "type": "object",
+        "required": ["code", "stage", "fabricated"],
+        "properties": {
+          "code": { "type": "string" },
+          "stage": { "type": "string" },
+          "message": { "type": "string" },
+          "http_status": { "type": ["integer", "null"], "description": "numerisk när observerad, annars null" },
+          "attempts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["attempt"],
+              "properties": {
+                "attempt": { "type": "integer" },
+                "code": { "type": "string" },
+                "message": { "type": "string" }
+              },
+              "additionalProperties": true
+            }
+          },
+          "fabricated": { "type": "boolean", "const": false },
+          "reconstructed_from_report": { "type": "boolean" },
+          "reconstruction_note": { "type": "string" }
+        },
+        "additionalProperties": true
+      }
+    },
+    "cost": {
+      "type": "object",
+      "properties": {
+        "incurred_usd": { "type": "number", "description": "alltid 0 i de fyra spåren" },
+        "reference_rows": {
+          "type": "array",
+          "description": "Listpriser/referenspriser, märkta documented_without_call / reused+not_executed",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": { "type": "string" },
+              "amount_usd": { "type": "number" },
+              "source": { "type": "string" },
+              "executed": { "type": "boolean", "const": false }
+            },
+            "additionalProperties": true
+          }
+        },
+        "note": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "trust": {
+      "type": "object",
+      "required": ["experiment", "trust", "claim_role", "verification"],
+      "properties": {
+        "experiment": { "type": "string", "const": "experiment_discovery_only" },
+        "trust": { "type": "string", "const": "untrusted_discovery" },
+        "claim_role": { "type": "string", "const": "discovery_hint" },
+        "verification": { "type": "string", "const": "UNVERIFIED" }
+      },
+      "additionalProperties": false
+    },
+    "boundary": {
+      "type": "object",
+      "description": "Gränssnittshemvist per krävd utökning (spec v2 §7–§8)",
+      "properties": {
+        "swe_generic_reused": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "python/swe/graph_boundary.py, graph_operation.py, traverse_host.py, runtime.py, run_store.py — återanvänds oförändrat"
+        },
+        "swe_generic_new": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "source_contract.py (SourceVersion/valid_from/valid_to), span_projection.py (§5-verifierare), source_subscription.py, source_matrix.py"
+        },
+        "research_domain": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "TextUnit/MediaUnit (span/char-offsets/start_ms/end_ms/text_hash), SourceVersion→OverGraph, rights/unsupported-tabeller, subscribe-policy, trust_status"
+        },
+        "graph_seam": {
+          "type": "string",
+          "description": "ProvenanceEnvelope {source_uri, locator, content_sha256, media_type, observed_at, properties} — domänfält via locator+properties"
+        },
+        "evidence_seam": {
+          "type": "string",
+          "description": "Provenance {source_id, locator, content_hash, retrieved_at_ms, provider} + source_metadata (license/rights/robots)"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}
