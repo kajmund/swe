@@ -1,0 +1,318 @@
+{
+  "blockers": [],
+  "boundary": {
+    "evidence_seam": "Provenance {source_id, locator, content_hash, retrieved_at_ms, provider} + source_metadata (license undetermined, rights notes)",
+    "graph_seam": "ProvenanceEnvelope {source_uri, locator, content_sha256, media_type, observed_at, properties}; domain fields travel via locator + properties",
+    "research_domain": [
+      "MediaUnit/TextUnit exact schema (§5): projected here in normalized_document_payload, written only by the track CLI; the engine never learns the types",
+      "per-source rights/unsupported tables and subscribe policy (Research layer)"
+    ],
+    "swe_generic_new": [
+      "python/swe/usdi/source_contract.py (typed blocker, SourceVersion, cost rows)",
+      "python/swe/usdi/span_projection.py (§5 verifier, span/time projection)",
+      "python/swe/usdi/adapter.py (SourceAdapter seam)",
+      "python/swe/usdi/run_usdi_e2e.py (e2e harness, exit codes)"
+    ],
+    "swe_generic_reused": [
+      "python/swe/graph_boundary.py (capability gate, ProvenanceEnvelope)",
+      "python/swe/graph_operation.py (operation envelope pattern)",
+      "python/swe/runtime.py (host-paced re-drive)"
+    ]
+  },
+  "capabilities": [
+    {
+      "evidence": [
+        "e2e metrics phases.discovery (track listing)"
+      ],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [
+        "language_code",
+        "is_generated",
+        "is_translatable"
+      ],
+      "name": "caption_listing",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "e2e metrics phases.fetch (caption track fetch)"
+      ],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [
+        "snippets",
+        "cue_count",
+        "coverage"
+      ],
+      "name": "caption_fetch",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "e2e metrics phases.normalize (cue-level timed spans)"
+      ],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [
+        "kind",
+        "start_ms",
+        "end_ms",
+        "text",
+        "char_start",
+        "char_end",
+        "cue_hash",
+        "locator",
+        "language"
+      ],
+      "name": "cue_media_units",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "e2e metrics phases.normalize (§5 tiling units)"
+      ],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [
+        "unit_id",
+        "span_id",
+        "start",
+        "end",
+        "quote",
+        "text_hash",
+        "parent_id",
+        "locator"
+      ],
+      "name": "text_unit_projection",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "e2e metrics verification (§5 rules 1-3)"
+      ],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [
+        "artifact_sha256",
+        "text_hash",
+        "transcript_sha256"
+      ],
+      "name": "hashing",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "e2e metrics phases.normalize (coverage)"
+      ],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [
+        "full",
+        "partial",
+        "rejected",
+        "cue_ratio",
+        "char_ratio"
+      ],
+      "name": "coverage",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "e2e metrics phases.fetch (oEmbed title/author)"
+      ],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [
+        "title",
+        "author"
+      ],
+      "name": "metadata_oembed_limited",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "tests/test_usdi_source_youtube.py (hash excludes fetched_at/retrieved_at)"
+      ],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [
+        "transcript_sha256"
+      ],
+      "name": "transcript_hash_fetch_time_independent",
+      "status": "supported"
+    },
+    {
+      "evidence": [],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [],
+      "name": "asr_fallback",
+      "reason": "always false: no captions means rejected, never synthesized; no paid calls",
+      "status": "unsupported"
+    },
+    {
+      "evidence": [],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [],
+      "name": "license_determination",
+      "reason": "oEmbed exposes no license field; license=undetermined (per-video check required)",
+      "status": "unsupported"
+    },
+    {
+      "evidence": [],
+      "fail_closed": "require_capability raises swe.graph_boundary.UnsupportedCapabilityError",
+      "fields": [],
+      "name": "duration_metadata",
+      "reason": "not exposed by oEmbed; duration_ms=None",
+      "status": "unsupported"
+    }
+  ],
+  "contract_id": "youtube-captions-source",
+  "cost": {
+    "incurred_usd": 0.0,
+    "note": "list price USD 0.00 per official docs; quota-based: 50 units per captions.download, 50 per captions.list, 10,000 units/day default, extension via a free request. captions.download requires OAuth and works for videos the authorized user manages. Documented without any call; incurred cost of this track is USD 0.00.",
+    "reference_rows": [
+      {
+        "amount_usd": 0.0,
+        "executed": false,
+        "label": "YouTube Data API v3 captions.download (OAuth 2.0)",
+        "source": "https://developers.google.com/youtube/v3/guides/implementation/captions"
+      },
+      {
+        "amount_usd": 0.0,
+        "executed": false,
+        "label": "YouTube Data API v3 captions.list (OAuth 2.0)",
+        "source": "https://developers.google.com/youtube/v3/docs/captions/list"
+      }
+    ]
+  },
+  "exact_provenance": {
+    "artifact_hash_matches_bytes": true,
+    "hash_matches_quote": true,
+    "span_slice_matches_quote": true,
+    "units_cover_span_without_gap": true,
+    "units_inside_span": true,
+    "verification_claim": "UNVERIFIED",
+    "verifier": "swe.usdi.span_projection (verify_document + verify_unit_coverage)"
+  },
+  "format": "usdi.source_contract/v2",
+  "identity": {
+    "artifact_id": "track:ipVxxxqwBQw",
+    "fields": [
+      "video_id",
+      "language_code",
+      "is_generated"
+    ],
+    "source_url": "https://www.youtube.com/watch?v=ipVxxxqwBQw"
+  },
+  "media_units": [],
+  "phases": [
+    {
+      "evidence": [
+        "e2e metrics phases.discovery"
+      ],
+      "name": "discovery",
+      "owner": "swe_mechanism",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "e2e metrics phases.fetch"
+      ],
+      "name": "fetch",
+      "owner": "swe_mechanism",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "e2e metrics phases.normalize"
+      ],
+      "name": "normalize",
+      "owner": "swe_mechanism",
+      "status": "supported"
+    },
+    {
+      "evidence": [
+        "transcript_sha256 over canonical content JSON (video_id, language_code, is_generated, cues); fetch-time independent"
+      ],
+      "name": "version",
+      "owner": "swe_mechanism",
+      "status": "supported"
+    },
+    {
+      "evidence": [],
+      "name": "subscribe",
+      "owner": "research_policy",
+      "reason": "the public timedtext clients expose no version signals (no ETag/Last-Modified); host-paced re-drive compares transcript_sha256",
+      "status": "unsupported"
+    }
+  ],
+  "rights": {
+    "ai_training": "not_reviewed_discovery_only",
+    "asr_opt_in": {
+      "enabled": false
+    },
+    "license": "undetermined",
+    "license_source": "oEmbed (no license field); yt-dlp metadata never called by this adapter (documented hang, trace out/blocker_ytdlp_metadata.json)",
+    "redistribution_allowed": null,
+    "restrictions": [
+      "standard-license videos: no wholesale redistribution of the transcript; local experiment artifacts only",
+      "CC-licensed videos: the caption text inherits the video's Creative Commons license (BY / BY-SA / BY-NC / BY-NC-SA / BY-NC-ND); reuse requires attribution and the specific CC terms must be checked per video",
+      "short quotes for commentary/criticism with attribution are the only permitted external use of standard-license caption text",
+      "full transcripts are not redistributed as standalone assets for standard-license videos; artifacts stay local to this experiment repo",
+      "this track does not itself determine the license of the probed video; the video license must be checked before any reuse decision",
+      "MediaUnit/TextUnit rows are not embedded in this committed contract (wholesale transcript redistribution is not permitted for standard-license videos); their exact schema shapes are exercised offline by tests/test_usdi_source_youtube.py with the synthetic 3-cue fixture marked 'fixture, not a YouTube capture'"
+    ],
+    "rights_status": "not_reviewed_discovery_only",
+    "robots_signals": [],
+    "terms_url": "https://www.youtube.com/t/terms"
+  },
+  "source": {
+    "canonical_url": "https://www.youtube.com/watch?v=ipVxxxqwBQw",
+    "name": "youtube-captions (public captions, no login)",
+    "notes": [
+      "probe video ipVxxxqwBQw",
+      "no login, no user cookies, no proxy/VPN, no user-agent spoofing",
+      "IP-throttling sensitive: IpBlocked/HTTP 429 become a typed blocker with the numeric status, never a retry loop or bypass"
+    ],
+    "parser_primary": "youtube-transcript-api 1.2.5 (workspace-local _vendor)",
+    "reference_client": "youtube-transcript-api (listing + fetch); oEmbed (title/author)"
+  },
+  "status": "experiment_discovery_only",
+  "subscribe": {
+    "mechanism": "host-paced re-drive of swe.runtime.WorkflowRunner.run/.resume (python/swe/runtime.py:195/290/427); no new poller",
+    "policy": {
+      "conditional_request": false,
+      "etag_never_alone_as_version": true,
+      "ttl_ms": null,
+      "unchanged_rule": "unchanged transcript_sha256 means no new SourceVersion; never a silent overwrite"
+    },
+    "signals": [
+      "content_sha256"
+    ],
+    "supported": false,
+    "unsupported_reason": "no version signals via the public timedtext clients; subscribe is explicit unsupported (re-drive re-fetches and compares the hash)"
+  },
+  "text_units": [],
+  "trust": {
+    "claim_role": "discovery_hint",
+    "experiment": "experiment_discovery_only",
+    "trust": "untrusted_discovery",
+    "verification": "UNVERIFIED"
+  },
+  "versions": {
+    "artifact_sha256": "21ac935ca5e8260493292fbb311d155e93255df1f7e72e318678a34ad2f7b7ef",
+    "content_hash": "2bdcbcdda96976d3fd1612ac770949428dd21e1aa6801dddc6bc817505a86a2a",
+    "fetch_time_independent": true,
+    "has_version": {
+      "edge": "HAS_VERSION",
+      "from": "KnowledgeSource",
+      "projection_target": "research_engine OverGraph SourceVersion node (research_engine/graph.py); projected by the Research layer, not here",
+      "to": "SourceVersion"
+    },
+    "source_versions": [
+      {
+        "content_sha256": "2bdcbcdda96976d3fd1612ac770949428dd21e1aa6801dddc6bc817505a86a2a",
+        "evidence": [
+          "e2e run preserved artifact"
+        ],
+        "signals": [
+          "content_sha256"
+        ],
+        "version_id": "yt-ipVxxxqwBQw-en-2bdcbcdda969"
+      }
+    ]
+  }
+}
