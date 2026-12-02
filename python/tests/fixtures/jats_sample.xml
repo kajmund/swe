@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<article xmlns:xlink="http://www.w3.org/1999/xlink" article-type="research-article">
+  <front>
+    <article-meta>
+      <article-id pub-id-type="pmc">5751017</article-id>
+      <article-id pub-id-type="pmid">28792448</article-id>
+      <article-id pub-id-type="doi">10.3390/ijerph14090941</article-id>
+      <title-group>
+        <article-title>An Evidence-Based Review of Impacts, Strategies and Tools to Mitigate Urban Heat Islands</article-title>
+      </title-group>
+      <abstract>
+        <p>This is a sample abstract sentence for offline tests.</p>
+        <p>A second abstract paragraph with more words.</p>
+      </abstract>
+      <permissions>
+        <copyright-statement>© 2017 by the authors.</copyright-statement>
+        <license>
+          <license-p>This article is an open access article distributed under the terms and conditions of the Creative Commons Attribution (CC BY) license (http://creativecommons.org/licenses/by/4.0/).</license-p>
+        </license>
+      </permissions>
+    </article-meta>
+  </front>
+  <body>
+    <sec id="sec1">
+      <title>1. Introduction</title>
+      <p>Urban heat islands are a well-documented phenomenon in cities.</p>
+      <p>This review surveys mitigation strategies.</p>
+      <sec id="sec1-1">
+        <title>1.1. Scope of the Review</title>
+        <p>The review covers three continents of published evidence.</p>
+      </sec>
+    </sec>
+    <sec id="sec2">
+      <title>2. Methods</title>
+      <p>A systematic search of two databases was conducted.</p>
+    </sec>
+  </body>
+  <back>
+    <ref-list>
+      <ref id="r1"><mixed-citation>1. Author A. A sample reference. Journal. 2017.</mixed-citation></ref>
+      <ref id="r2"><mixed-citation>2. Author B. Another reference. Journal. 2016.</mixed-citation></ref>
+    </ref-list>
+  </back>
+</article>

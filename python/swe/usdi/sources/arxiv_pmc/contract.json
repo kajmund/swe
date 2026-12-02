@@ -1,0 +1,732 @@
+{
+ "format": "usdi.source_contract/v2 (per-source documents below)",
+ "contract_id": "usdi.arxiv_pmc.aggregate",
+ "status": "experiment_discovery_only",
+ "sources": {
+  "arxiv": {
+   "format": "usdi.source_contract/v2",
+   "contract_id": "usdi.arxiv_pmc.arxiv",
+   "source": {
+    "name": "arXiv",
+    "canonical_url": "https://arxiv.org/",
+    "parser_primary": "vendored feedparser 6.0.14 (workspace-local _vendor; stdlib ElementTree fallback)",
+    "reference_client": "stdlib urllib.request (polite, budgeted, typed blockers); no paid calls",
+    "notes": [
+     "Politeness: ~1 req/3 s (arXiv courtesy); 429/Retry-After honoured.",
+     "Text from PDF (pypdf) is lossy vs the rendered layout; coverage explicitly partial."
+    ]
+   },
+   "status": "experiment_discovery_only",
+   "phases": [
+    {
+     "name": "discovery",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/discovery_atom.xml",
+      "out/arxiv/discovery.json"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "fetch",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/<id>/abs.html",
+      "out/arxiv/<id>/v*/pdf_v*.bin"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "normalize",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/<id>/v*/units_v*.jsonl"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "version",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/<id>/abs.json",
+      "out/arxiv/<id>/version_delta.json"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "subscribe",
+     "status": "unsupported",
+     "reason": "pull-based version history via the abs page; no change-signal channel exercised — host-paced re-drive not exercised in this experiment",
+     "owner": "research_policy"
+    }
+   ],
+   "capabilities": [
+    {
+     "name": "discovery",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/discovery.json"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "search_discovery",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/discovery_atom.xml"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "feed_discovery",
+     "status": "supported",
+     "evidence": [
+      "rss.arxiv.org/rss/<category> (trace: out/arxiv/discovery_rss.xml)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "fulltext",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/<id>/v*/text_v*.txt (PDF-extracted, pypdf)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "versions",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/<id>/abs.json (submission-history parse)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "pdf",
+     "status": "supported",
+     "evidence": [
+      "out/arxiv/<id>/v*/pdf_v*.bin + sha256 in pdf_v*.json"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "source_archive",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "/e-print source exists only when authors uploaded LaTeX source; not exercised in this experiment",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "xml_fulltext",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "arXiv publishes no article XML; text must be extracted from PDF",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "pagination",
+     "status": "supported",
+     "evidence": [
+      "Atom start/max_results (+ opensearch:totalResults in raw xml)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "rights",
+     "status": "supported",
+     "evidence": [
+      "Atom rel=license link + abs page license note"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "identifiers",
+     "status": "supported",
+     "evidence": [
+      "arXiv id + version + DOI (Atom arxiv:doi / abs page)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "content_hash",
+     "status": "supported",
+     "evidence": [
+      "per-version sha256 over preserved bytes (pdf_v*.json)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    }
+   ],
+   "identity": {
+    "artifact_id": "arxiv:1810.04805",
+    "fields": [
+     "arxiv_id",
+     "version",
+     "doi"
+    ]
+   },
+   "versions": {
+    "fetch_time_independent": true,
+    "source_versions": [
+     {
+      "version_id": "v1",
+      "valid_from": "Thu, 11 Oct 2018 00:50:01 UTC",
+      "content_sha256": "58534a3c000cbcc60ed64e999a2d9ed839edc2d9894e4449e9d79e1118b5e5ba",
+      "signals": [
+       "feed_updated:Thu, 11 Oct 2018 00:50:01 UTC"
+      ],
+      "evidence": [
+       "out/arxiv/1810.04805/v1/pdf_v1.bin",
+       "out/arxiv/1810.04805/v1/text_v1.txt"
+      ]
+     },
+     {
+      "version_id": "v2",
+      "valid_from": "Fri, 24 May 2019 20:37:26 UTC",
+      "content_sha256": "5692a5514787a8c6727b4ff3b726a3385798bc68e12138d1d4af83947e2acf6e",
+      "signals": [
+       "feed_updated:Fri, 24 May 2019 20:37:26 UTC"
+      ],
+      "evidence": [
+       "out/arxiv/1810.04805/v2/pdf_v2.bin",
+       "out/arxiv/1810.04805/v2/text_v2.txt"
+      ]
+     }
+    ]
+   },
+   "subscribe": {
+    "supported": false,
+    "mechanism": "host-paced re-drive of the SWE runtime (swe.runtime.WorkflowRunner.run/.resume/resume_run) — no new poller, no background job",
+    "signals": [],
+    "unsupported_reason": "no push/change-signal channel exercised; a re-read of the abs page would re-derive the pull-based version list"
+   },
+   "rights": {
+    "redistribution_allowed": false,
+    "restrictions": [
+     "the submitter grants arXiv a non-exclusive license to distribute; reusers must respect the paper's own license",
+     "local artifacts only; nothing redistributed"
+    ],
+    "license": "non-exclusive-distrib/1.0",
+    "license_source": "Atom rel=license link + abs page (ARXIV_PMC.md §5)",
+    "terms_url": "http://arxiv.org/licenses/nonexclusive-distrib/1.0/",
+    "rights_status": "not_reviewed_discovery_only"
+   },
+   "exact_provenance": {
+    "artifact_hash_matches_bytes": true,
+    "span_slice_matches_quote": true,
+    "hash_matches_quote": true,
+    "units_inside_span": true,
+    "units_cover_span_without_gap": true,
+    "verifier": "swe.usdi.span_projection.verify_document + verify_unit_coverage",
+    "verification_claim": "UNVERIFIED"
+   },
+   "blockers": [],
+   "cost": {
+    "incurred_usd": 0.0,
+    "note": "all three sources are free; no paid API/model call exists in the code"
+   },
+   "trust": {
+    "experiment": "experiment_discovery_only",
+    "trust": "untrusted_discovery",
+    "claim_role": "discovery_hint",
+    "verification": "UNVERIFIED"
+   },
+   "boundary": {
+    "swe_generic_reused": [
+     "python/swe/graph_boundary.py (capability gate, ProvenanceEnvelope)",
+     "python/swe/usdi/adapter.py (SourceAdapter seam, typed blocker transport)",
+     "python/swe/usdi/run_usdi_e2e.py (harness, §5 verification, metrics)"
+    ],
+    "swe_generic_new": [
+     "python/swe/usdi/source_contract.py (SourceVersion, phases, fail-closed load)",
+     "python/swe/usdi/span_projection.py (§5 verifier, span/time projection)",
+     "python/swe/usdi/source_matrix.py (declared∩observed, VersionLedger)",
+     "python/swe/usdi/source_subscription.py (version signals, precedence)"
+    ],
+    "research_domain": [
+     "TextUnit/MediaUnit exact schema (§5) and SourceVersion→OverGraph projection stay in Research; this track emits source-neutral spans"
+    ],
+    "graph_seam": "ProvenanceEnvelope {source_uri, locator=chars:start-end, content_sha256, media_type, observed_at, properties}",
+    "evidence_seam": "per-version content_sha256 over preserved bytes (PDF/JATS/XML) + derived text artifact sha256; evidence paths in out/"
+   }
+  },
+  "medrxiv": {
+   "format": "usdi.source_contract/v2",
+   "contract_id": "usdi.arxiv_pmc.medrxiv",
+   "source": {
+    "name": "medRxiv",
+    "canonical_url": "https://www.medrxiv.org/",
+    "parser_primary": "stdlib json + ElementTree (JATS); no third-party parser",
+    "reference_client": "stdlib urllib.request (polite, budgeted, typed blockers); no paid calls",
+    "notes": [
+     "medRxiv ToS restrict bulk/machine reuse; only 1 small article fetched.",
+     "Version field is a string in the API payload; normalized to v<version>."
+    ]
+   },
+   "status": "experiment_discovery_only",
+   "phases": [
+    {
+     "name": "discovery",
+     "status": "supported",
+     "evidence": [
+      "out/medrxiv/pubs.json",
+      "out/medrxiv/<doi>/details_parsed.json"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "fetch",
+     "status": "supported",
+     "evidence": [
+      "out/medrxiv/<doi>/v*/fulltext_v*.xml (API jatsxml field)"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "normalize",
+     "status": "supported",
+     "evidence": [
+      "out/medrxiv/<doi>/v*/units_v*.jsonl"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "version",
+     "status": "supported",
+     "evidence": [
+      "out/medrxiv/<doi>/details_parsed.json (collection list)"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "subscribe",
+     "status": "unsupported",
+     "reason": "versions are re-read from the details API (pull); no change-signal channel exercised in this experiment",
+     "owner": "research_policy"
+    }
+   ],
+   "capabilities": [
+    {
+     "name": "discovery",
+     "status": "supported",
+     "evidence": [
+      "out/medrxiv/pubs.json (api.biorxiv.org/pubs window)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "search_discovery",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "api.medrxiv.org has no full-text search endpoint; listing is date-window based",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "feed_discovery",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "no RSS feed served by the API",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "fulltext",
+     "status": "supported",
+     "evidence": [
+      "out/medrxiv/<doi>/v*/text_v*.txt (from JATS)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "versions",
+     "status": "supported",
+     "evidence": [
+      "out/medrxiv/<doi>/details_parsed.json (collection list)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "pdf",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "API returns a pdf link, not the PDF; fetching the PDF is not exercised here (full text via JATS/HTML)",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "source_archive",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "no author-source archive for medRxiv preprints",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "xml_fulltext",
+     "status": "supported",
+     "evidence": [
+      "out/medrxiv/<doi>/v*/fulltext_v*.xml (API jatsxml field)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "pagination",
+     "status": "supported",
+     "evidence": [
+      "pubs endpoint cursor/numResults"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "rights",
+     "status": "supported",
+     "evidence": [
+      "details license field + medRxiv ToS (cited in ADAPTER_ARXIV_PMC.md)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "identifiers",
+     "status": "supported",
+     "evidence": [
+      "DOI + version + published DOI"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "content_hash",
+     "status": "supported",
+     "evidence": [
+      "per-version sha256 over preserved bytes"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    }
+   ],
+   "identity": {
+    "artifact_id": "medrxiv:10.1101/19004721",
+    "fields": [
+     "doi",
+     "version",
+     "published_doi"
+    ]
+   },
+   "versions": {
+    "fetch_time_independent": true,
+    "source_versions": [
+     {
+      "version_id": "v1",
+      "valid_from": "2019-09-23",
+      "content_sha256": "5df3bbf8dd7ea68730c338dea14f2b36b5423504c8ba076bb84d0a1de7448b79",
+      "signals": [
+       "feed_updated:2019-09-23"
+      ],
+      "evidence": [
+       "out/medrxiv/10.1101_19004721/v1/fulltext_v1.xml"
+      ]
+     },
+     {
+      "version_id": "v2",
+      "valid_from": "2019-11-05",
+      "content_sha256": "d188895593025fa40620ae03b9f93b409ca17a4a46a04156d7195a4bddf66b8c",
+      "signals": [
+       "feed_updated:2019-11-05"
+      ],
+      "evidence": [
+       "out/medrxiv/10.1101_19004721/v2/fulltext_v2.xml"
+      ]
+     }
+    ]
+   },
+   "subscribe": {
+    "supported": false,
+    "mechanism": "host-paced re-drive of the SWE runtime (swe.runtime.WorkflowRunner.run/.resume/resume_run) — no new poller, no background job",
+    "signals": [],
+    "unsupported_reason": "version changes surface through the details API collection only; no signal channel exercised"
+   },
+   "rights": {
+    "redistribution_allowed": false,
+    "restrictions": [
+     "medRxiv ToS/FAQ: 'terms selected by the author determine the parameters for reuse' — content used as experiment data only, not redistributed",
+     "chosen article license: cc_no (all rights reserved)"
+    ],
+    "license": "cc_no",
+    "license_source": "details API license field + JATS permissions (recorded, not VERIFIED)",
+    "terms_url": "https://www.medrxiv.org/about/FAQ",
+    "rights_status": "not_reviewed_discovery_only"
+   },
+   "exact_provenance": {
+    "artifact_hash_matches_bytes": true,
+    "span_slice_matches_quote": true,
+    "hash_matches_quote": true,
+    "units_inside_span": true,
+    "units_cover_span_without_gap": true,
+    "verifier": "swe.usdi.span_projection.verify_document + verify_unit_coverage",
+    "verification_claim": "UNVERIFIED"
+   },
+   "blockers": [],
+   "cost": {
+    "incurred_usd": 0.0,
+    "note": "all three sources are free; no paid API/model call exists in the code"
+   },
+   "trust": {
+    "experiment": "experiment_discovery_only",
+    "trust": "untrusted_discovery",
+    "claim_role": "discovery_hint",
+    "verification": "UNVERIFIED"
+   },
+   "boundary": {
+    "swe_generic_reused": [
+     "python/swe/graph_boundary.py (capability gate, ProvenanceEnvelope)",
+     "python/swe/usdi/adapter.py (SourceAdapter seam, typed blocker transport)",
+     "python/swe/usdi/run_usdi_e2e.py (harness, §5 verification, metrics)"
+    ],
+    "swe_generic_new": [
+     "python/swe/usdi/source_contract.py (SourceVersion, phases, fail-closed load)",
+     "python/swe/usdi/span_projection.py (§5 verifier, span/time projection)",
+     "python/swe/usdi/source_matrix.py (declared∩observed, VersionLedger)",
+     "python/swe/usdi/source_subscription.py (version signals, precedence)"
+    ],
+    "research_domain": [
+     "TextUnit/MediaUnit exact schema (§5) and SourceVersion→OverGraph projection stay in Research; this track emits source-neutral spans"
+    ],
+    "graph_seam": "ProvenanceEnvelope {source_uri, locator=chars:start-end, content_sha256, media_type, observed_at, properties}",
+    "evidence_seam": "per-version content_sha256 over preserved bytes (PDF/JATS/XML) + derived text artifact sha256; evidence paths in out/"
+   }
+  },
+  "epmc": {
+   "format": "usdi.source_contract/v2",
+   "contract_id": "usdi.arxiv_pmc.epmc",
+   "source": {
+    "name": "Europe PMC",
+    "canonical_url": "https://europepmc.org/",
+    "parser_primary": "stdlib json + ElementTree (JATS)",
+    "reference_client": "stdlib urllib.request (polite, budgeted, typed blockers); no paid calls",
+    "notes": [
+     "fullTextXML exists only for the OA subset; CC license recorded from API + JATS.",
+     "swe_full_doc local fixture (pmc5751017) reused for offline comparison; not refetched unnecessarily."
+    ]
+   },
+   "status": "experiment_discovery_only",
+   "phases": [
+    {
+     "name": "discovery",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/search_parsed.json"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "fetch",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/fulltext.xml (fullTextXML, OA-subset)"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "normalize",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/units.jsonl"
+     ],
+     "owner": "swe_mechanism"
+    },
+    {
+     "name": "version",
+     "status": "unsupported",
+     "reason": "Europe PMC REST exposes no article version history; only the published record (single version, id 'published')",
+     "owner": "research_policy"
+    },
+    {
+     "name": "subscribe",
+     "status": "unsupported",
+     "reason": "no version history exists to subscribe to",
+     "owner": "research_policy"
+    }
+   ],
+   "capabilities": [
+    {
+     "name": "discovery",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/search.json"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "search_discovery",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/search_parsed.json"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "feed_discovery",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "no RSS in the REST API used here",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "fulltext",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/text.txt (JATS-derived)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "versions",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "Europe PMC REST exposes no article version history; only the published record",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "pdf",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "REST links to publisher PDF only for some records; not fetched in this experiment",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "source_archive",
+     "status": "unsupported",
+     "evidence": [],
+     "reason": "no author-source archive for journal articles",
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "xml_fulltext",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/fulltext.xml"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "pagination",
+     "status": "supported",
+     "evidence": [
+      "cursorMark in search.json (nextCursorMark)"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "rights",
+     "status": "supported",
+     "evidence": [
+      "search license field + JATS permissions element"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "identifiers",
+     "status": "supported",
+     "evidence": [
+      "PMCID + DOI + PMID"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "content_hash",
+     "status": "supported",
+     "evidence": [
+      "sha256 over preserved fullTextXML bytes"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    }
+   ],
+   "identity": {
+    "artifact_id": "pmc:PMC5751017:jats",
+    "fields": [
+     "pmcid",
+     "doi",
+     "pmid"
+    ]
+   },
+   "versions": {
+    "fetch_time_independent": true,
+    "source_versions": [
+     {
+      "version_id": "published",
+      "content_sha256": "847249928aa958409a92de1461544aeaac2a2209765a703d5059cd5431b190be",
+      "signals": [],
+      "evidence": [
+       "out/epmc/pmc5751017/fulltext.xml"
+      ]
+     }
+    ]
+   },
+   "subscribe": {
+    "supported": false,
+    "mechanism": "host-paced re-drive of the SWE runtime (swe.runtime.WorkflowRunner.run/.resume/resume_run) — no new poller, no background job",
+    "signals": [],
+    "unsupported_reason": "Europe PMC REST exposes no article version history"
+   },
+   "rights": {
+    "redistribution_allowed": false,
+    "restrictions": [
+     "OA subset only; CC license recorded from REST license field and JATS permissions (neither VERIFIED)",
+     "local artifacts only; nothing redistributed"
+    ],
+    "license": "CC BY",
+    "license_source": "REST license field + JATS <permissions> (PMC5751017)",
+    "rights_status": "not_reviewed_discovery_only"
+   },
+   "exact_provenance": {
+    "artifact_hash_matches_bytes": true,
+    "span_slice_matches_quote": true,
+    "hash_matches_quote": true,
+    "units_inside_span": true,
+    "units_cover_span_without_gap": true,
+    "verifier": "swe.usdi.span_projection.verify_document + verify_unit_coverage",
+    "verification_claim": "UNVERIFIED"
+   },
+   "blockers": [],
+   "cost": {
+    "incurred_usd": 0.0,
+    "note": "all three sources are free; no paid API/model call exists in the code"
+   },
+   "trust": {
+    "experiment": "experiment_discovery_only",
+    "trust": "untrusted_discovery",
+    "claim_role": "discovery_hint",
+    "verification": "UNVERIFIED"
+   },
+   "boundary": {
+    "swe_generic_reused": [
+     "python/swe/graph_boundary.py (capability gate, ProvenanceEnvelope)",
+     "python/swe/usdi/adapter.py (SourceAdapter seam, typed blocker transport)",
+     "python/swe/usdi/run_usdi_e2e.py (harness, §5 verification, metrics)"
+    ],
+    "swe_generic_new": [
+     "python/swe/usdi/source_contract.py (SourceVersion, phases, fail-closed load)",
+     "python/swe/usdi/span_projection.py (§5 verifier, span/time projection)",
+     "python/swe/usdi/source_matrix.py (declared∩observed, VersionLedger)",
+     "python/swe/usdi/source_subscription.py (version signals, precedence)"
+    ],
+    "research_domain": [
+     "TextUnit/MediaUnit exact schema (§5) and SourceVersion→OverGraph projection stay in Research; this track emits source-neutral spans"
+    ],
+    "graph_seam": "ProvenanceEnvelope {source_uri, locator=chars:start-end, content_sha256, media_type, observed_at, properties}",
+    "evidence_seam": "per-version content_sha256 over preserved bytes (PDF/JATS/XML) + derived text artifact sha256; evidence paths in out/"
+   }
+  }
+ },
+ "trace": {
+  "track_report": "worktrees/arxiv-pmc/expansive_discovery/workstreams/arxiv_pmc/ARXIV_PMC.md",
+  "trace_contract": "usdi.source_boundary/v1 (worktrees/arxiv-pmc/expansive_discovery/workstreams/arxiv_pmc/contract.json)",
+  "branch": "exp-src/arxiv-pmc",
+  "policy_tags": {
+   "experiment": "experiment_discovery_only",
+   "trust": "untrusted_discovery",
+   "claim_role": "discovery_hint",
+   "verification": "UNVERIFIED"
+  }
+ },
+ "trust": {
+  "experiment": "experiment_discovery_only",
+  "trust": "untrusted_discovery",
+  "claim_role": "discovery_hint",
+  "verification": "UNVERIFIED"
+ }
+}
