@@ -1,0 +1,1227 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:psc="http://podlove.org/simple-chapters">
+  <channel>
+    <title>The Changelog: Software Development, Open Source</title>
+    <copyright>All rights reserved</copyright>
+    <link>https://changelog.com/podcast</link>
+    <atom:link type="application/rss+xml" rel="self" href="https://changelog.com/podcast/feed"/>
+    <atom:link type="text/html" rel="alternate" href="https://changelog.com/podcast"/>
+    <language>en-us</language>
+    <description>Software&apos;s best weekly news brief, deep technical interviews &amp; talk show.</description>
+    <itunes:summary>Software&apos;s best weekly news brief, deep technical interviews &amp; talk show.</itunes:summary>
+    <itunes:explicit>false</itunes:explicit>
+    <itunes:image href="https://cdn.changelog.com/static/images/podcasts/podcast-original-f16d0363067166f241d080ee2e2d4a28.png"/>
+    <itunes:author>Changelog Media</itunes:author>
+    <itunes:owner>
+      <itunes:name>Changelog Media</itunes:name>
+      <itunes:email>editors@changelog.com</itunes:email>
+    </itunes:owner>
+    <itunes:keywords>changelog, open source, software, development, code, programming, hacker, change log, software engineering</itunes:keywords>
+    <itunes:category text="Technology"/>
+    <podcast:funding url="https://changelog.com/++">Support our work by joining Changelog++</podcast:funding>
+    <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+    <item>
+      <title>Warp bets on the software factory (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2840</guid>
+      <link>https://changelog.com/podcast/693</link>
+      <pubDate>Tue, 24 Nov 2026 20:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="155714478" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/693/the-changelog-693.mp3"/>
+      <description>Zach Lloyd, founder and CEO of Warp, is back to talk about what he calls the company&apos;s primary bet: Warp Factories, open infrastructure for running a cloud software factory, which he calls the new version of CI/CD. He explains factory as code, what&apos;s inside an agent trace, why self-improving systems drift, and how his senior engineers went from guardians of the code to the biggest adopters once the models got good enough. Then he and Adam get into whether this is a pivot, why the best interface might be no new interface at all, coding as a team in Slack, and Adam&apos;s case for continuous flow.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>1:48:01</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/J3gOn/avatar_large.jpg?v=63816488332" href="https://changelog.com/person/zachlloyd">Zach Lloyd</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/693/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome to The Changelog"/>
+        <psc:chapter start="65" title="Sponsor: ClickHouse Observability" href="https://clickhouse.com/observability"/>
+        <psc:chapter start="283" title="Zach is back!"/>
+        <psc:chapter start="455" title="Factories are the new CI/CD"/>
+        <psc:chapter start="674" title="Meta-engineering is still engineering"/>
+        <psc:chapter start="864" title="I feel bad for GitHub"/>
+        <psc:chapter start="942" title="I don't use GitHub anymore"/>
+        <psc:chapter start="1144" title="If GitHub were API-first"/>
+        <psc:chapter start="1269" title="What is Warp Factories?"/>
+        <psc:chapter start="1578" title="Sponsor: Deepgram" href="https://deepgram.com"/>
+        <psc:chapter start="1686" title="Factory as code"/>
+        <psc:chapter start="1826" title="Build, learn, refine, repeat"/>
+        <psc:chapter start="1935" title="Git at any scale"/>
+        <psc:chapter start="2077" title="Own your intelligence stack"/>
+        <psc:chapter start="2227" title="Git or Git-adjacent?"/>
+        <psc:chapter start="2378" title="What is an agent trace?"/>
+        <psc:chapter start="2548" title="Context about your context"/>
+        <psc:chapter start="2714" title="Drift happens a lot"/>
+        <psc:chapter start="2949" title="Sponsor: Fingerprint" href="https://fingerprint.com/"/>
+        <psc:chapter start="3055" title="Engineers need to feel it"/>
+        <psc:chapter start="3250" title="The fear of B-minus software"/>
+        <psc:chapter start="3400" title="We've always had slop"/>
+        <psc:chapter start="3505" title="We're all digital gods now"/>
+        <psc:chapter start="3659" title="The guardians of the code"/>
+        <psc:chapter start="3949" title="Opus 4.5 changed everything"/>
+        <psc:chapter start="4104" title="No point building for the old way"/>
+        <psc:chapter start="4338" title="Show me your bloody knuckles"/>
+        <psc:chapter start="4516" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="4654" title="Is this a pivot?"/>
+        <psc:chapter start="4795" title="There is no UI"/>
+        <psc:chapter start="5021" title="Talk a product into existence"/>
+        <psc:chapter start="5189" title="Coding as a group in Slack"/>
+        <psc:chapter start="5392" title="The overheard water cooler"/>
+        <psc:chapter start="5513" title="Laptop dev is for the birds"/>
+        <psc:chapter start="5635" title="Margin positive, not profitable"/>
+        <psc:chapter start="5767" title="It's not CI, it's continuous flow"/>
+        <psc:chapter start="5904" title="The neutral, open player"/>
+        <psc:chapter start="6089" title="Platform engineers, please come try it"/>
+        <psc:chapter start="6356" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <content:encoded><![CDATA[<p>Zach Lloyd, founder and CEO of Warp, is back to talk about what he calls the company’s primary bet: Warp Factories, open infrastructure for running a cloud software factory, which he calls the new version of CI/CD. He explains factory as code, what’s inside an agent trace, why self-improving systems drift, and how his senior engineers went from guardians of the code to the biggest adopters once the models got good enough. Then he and Adam get into whether this is a pivot, why the best interface might be no new interface at all, coding as a team in Slack, and Adam’s case for continuous flow.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 11 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://clickhouse.com/observability">ClickHouse Observability</a> – Fully managed observability for SREs and their agents. Send OpenTelemetry to a managed OTLP endpoint; ClickHouse runs ingestion, schema, scaling. Full-fidelity logs, metrics and traces (no sampling), no separate cardinality charge. Public beta: $0.10/GB logs and traces, $0.05 per million metric points (half of standard), 30-day retention.
+</li>
+<li><a href="https://deepgram.com">Deepgram</a> – Speech-to-text, text-to-speech, and voice agent APIs for developers building voice AI applications.
+</li>
+<li><a href="https://fingerprint.com/">Fingerprint</a> – Detect threats, AI agents, and bots with device intelligence.
+</li>
+<li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Computers for agents, from sandboxes to production. Give your agent its own hardware-isolated Linux computer. Deploy what it builds without changing platforms.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Zach Lloyd &ndash; <a href="https://github.com/zachlloyd" rel="external ugc">GitHub</a>, <a href="https://x.com/zachlloydtweets" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><ul>
+<li><a href="https://www.warp.dev">Warp</a></li>
+<li><a href="https://www.warp.dev/blog/open-infrastructure-for-building-a-software-factory">Introducing Warp Factories</a></li>
+<li><a href="https://www.warp.dev/blog/warp-is-now-open-source">Warp is now open-source</a></li>
+<li><a href="https://code.storage/">code.storage</a></li>
+<li><a href="https://cursor.com/blog/git-at-any-scale">Git at any scale (Cursor)</a></li>
+<li><a href="https://entire.com">Entire</a></li>
+<li><a href="https://zed.dev/blog/introducing-deltadb">Software Is Made Between Commits (Zed’s DeltaDB)</a></li>
+<li><a href="https://www.warp.dev/blog/why-is-it-taking-so-long-for-cloud-dev-environments-to-catch-on">Why is it taking so long for cloud dev environments to catch on?</a></li>
+<li><a href="https://changelog.com/podcast/678">Opus 4.5 changed everything (Changelog Interviews #678)</a></li>
+<li><a href="https://changelog.com/podcast/555">Back to the terminal of the future (Changelog Interviews #555)</a></li>
+<li><a href="https://changelog.com/podcast/487">Warp wants to be the terminal of the future (Changelog Interviews #487)</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-693.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>A seminal moment in computing (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2839</guid>
+      <link>https://changelog.com/podcast/692</link>
+      <pubDate>Fri, 20 Nov 2026 20:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="105658851" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/692/the-changelog-692.mp3"/>
+      <description>MG, founder and CEO of WorkOS, is back to talk about leading a company through what DHH called a seminal moment in computing. He explains Atlas, the AI coworker WorkOS built for itself and then launched, why agents will soon choose and sign up for your tech stack, and why this moment feels closer to fire than to the iPhone. Then he gets practical: starting a company is easier than ever, but product-market fit is harder, so be a heat-seeking missile for pain, pick customers you like, and stop calling yourself non-technical.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>1:13:16</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/j4dD0/avatar_large.jpg?v=63850538382" href="https://changelog.com/person/grinich">Michael Grinich</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/692/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome to The Changelog"/>
+        <psc:chapter start="73" title="Sponsor: ClickHouse Observability" href="https://clickhouse.com/observability"/>
+        <psc:chapter start="292" title="MG is back!"/>
+        <psc:chapter start="424" title="Meet Atlas, the AI coworker"/>
+        <psc:chapter start="831" title="Engineers building for engineers"/>
+        <psc:chapter start="906" title="Drinking from the fire hose"/>
+        <psc:chapter start="1212" title="Sponsor: Deepgram" href="https://deepgram.com"/>
+        <psc:chapter start="1320" title="A seminal moment in computing"/>
+        <psc:chapter start="1474" title="A day in the life of MG"/>
+        <psc:chapter start="1734" title="Agents will choose your stack"/>
+        <psc:chapter start="1938" title="We all work for Tech Co"/>
+        <psc:chapter start="2043" title="Sponsor: Fingerprint" href="https://fingerprint.com/"/>
+        <psc:chapter start="2148" title="Agents need an identity"/>
+        <psc:chapter start="2387" title="The steering wheel is a debug port"/>
+        <psc:chapter start="2474" title="Better living through technology"/>
+        <psc:chapter start="2710" title="The best tutor ever built"/>
+        <psc:chapter start="2944" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="3083" title="It's closer to fire"/>
+        <psc:chapter start="3324" title="Bring computers closer to people"/>
+        <psc:chapter start="3415" title="Product-market fit is harder than ever"/>
+        <psc:chapter start="3566" title="A heat-seeking missile for pain"/>
+        <psc:chapter start="3784" title="Non-technical cofounder is cope"/>
+        <psc:chapter start="3951" title="Selling is helping"/>
+        <psc:chapter start="4007" title="An infinite appetite for software"/>
+        <psc:chapter start="4193" title="Come try Atlas"/>
+        <psc:chapter start="4271" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117651312663696341"/>
+      <content:encoded><![CDATA[<p>MG, founder and CEO of WorkOS, is back to talk about leading a company through what DHH called a seminal moment in computing. He explains Atlas, the AI coworker WorkOS built for itself and then launched, why agents will soon choose and sign up for your tech stack, and why this moment feels closer to fire than to the iPhone. Then he gets practical: starting a company is easier than ever, but product-market fit is harder, so be a heat-seeking missile for pain, pick customers you like, and stop calling yourself non-technical.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 11 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://clickhouse.com/observability">ClickHouse Observability</a> – Fully managed observability for SREs and their agents. Send OpenTelemetry to a managed OTLP endpoint; ClickHouse runs ingestion, schema, scaling. Full-fidelity logs, metrics and traces (no sampling), no separate cardinality charge. Public beta: $0.10/GB logs and traces, $0.05 per million metric points (half of standard), 30-day retention.
+</li>
+<li><a href="https://deepgram.com">Deepgram</a> – Speech-to-text, text-to-speech, and voice agent APIs for developers building voice AI applications.
+</li>
+<li><a href="https://fingerprint.com/">Fingerprint</a> – Detect threats, AI agents, and bots with device intelligence.
+</li>
+<li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Computers for agents, from sandboxes to production. Give your agent its own hardware-isolated Linux computer. Deploy what it builds without changing platforms.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Michael Grinich &ndash; <a href="https://workos.com" rel="external ugc">Website</a>, <a href="https://github.com/grinich" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/grinich" rel="external ugc">LinkedIn</a>, <a href="https://x.com/grinich" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><ul>
+<li><a href="https://workos.com">WorkOS</a></li>
+<li><a href="https://workos.com/atlas">WorkOS Atlas</a></li>
+<li><a href="https://workos.com/airlock">Airlock</a></li>
+<li><a href="https://workos.com/auth-md">auth.md</a></li>
+<li><a href="https://workos.com/customers">WorkOS customers</a></li>
+<li><a href="https://omarchy.org">Omarchy</a></li>
+<li><a href="https://changelog.com/founderstalk/96">Selling to Enterprise (Founders Talk #96)</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-692.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Orbin&apos; with Amp (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2838</guid>
+      <link>https://changelog.com/podcast/691</link>
+      <pubDate>Wed, 18 Nov 2026 20:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="121646011" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/691/the-changelog-691.mp3"/>
+      <description>Quinn Slack is back and we&apos;re talking about the next level for Amp. Agents write the code, they review the code, and they can push it to main (like our friends at Amp). But where should your agents live? Who remembers what you actually asked them to do? Amp is now its own company, and Quinn has a lot to say about orbs, threads that last forever, and why code review as we know it is fading. He explains why the model matters less than it used to, and why he worries we could lose the open source commons. Quinn even built a feature request live on the show to solve my tailnet problem.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>1:24:22</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/V1gX/avatar_large.jpg?v=63798852091" href="https://changelog.com/person/sqs">Quinn Slack</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/691/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome to The Changelog"/>
+        <psc:chapter start="70" title="Sponsor: Parallel" href="https://parallel.ai"/>
+        <psc:chapter start="182" title="Quinn is back!"/>
+        <psc:chapter start="459" title="Meet Amp Runner"/>
+        <psc:chapter start="629" title="Jellyware is softer than software"/>
+        <psc:chapter start="852" title="Vibe code it live, Quinn"/>
+        <psc:chapter start="1170" title="There is something better"/>
+        <psc:chapter start="1381" title="Threads are forever"/>
+        <psc:chapter start="1566" title="Every thought is precious"/>
+        <psc:chapter start="1748" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="1842" title="Better than root cause"/>
+        <psc:chapter start="1968" title="The billion-dollar guarantee"/>
+        <psc:chapter start="2222" title="Pushing to main with SOC 2"/>
+        <psc:chapter start="2599" title="The model matters less now"/>
+        <psc:chapter start="2785" title="Economy seats aren't subsidies"/>
+        <psc:chapter start="2979" title="From CEO back to code"/>
+        <psc:chapter start="3143" title="Sponsor: Deepgram" href="https://deepgram.com"/>
+        <psc:chapter start="3250" title="Letting go of the editor"/>
+        <psc:chapter start="3350" title="Editors die with a whimper"/>
+        <psc:chapter start="3489" title="Who keeps the commons?"/>
+        <psc:chapter start="3798" title="Ejecting from GitHub"/>
+        <psc:chapter start="3924" title="Out of the bunker"/>
+        <psc:chapter start="4116" title="Stay at the frontier"/>
+        <psc:chapter start="4335" title="Why they're called orbs"/>
+        <psc:chapter start="4528" title="Agents need a home"/>
+        <psc:chapter start="4751" title="It's orbin' time"/>
+        <psc:chapter start="4904" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117639784162859390"/>
+      <content:encoded><![CDATA[<p>Quinn Slack is back and we’re talking about the next level for Amp. Agents write the code, they review the code, and they can push it to main (like our friends at Amp). But where should your agents live? Who remembers what you actually asked them to do? Amp is now its own company, and Quinn has a lot to say about orbs, threads that last forever, and why code review as we know it is fading. He explains why the model matters less than it used to, and why he worries we could lose the open source commons. Quinn even built a feature request live on the show to solve my tailnet problem.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 6 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://parallel.ai">Parallel</a> – Web infrastructure for AI to search, extract, monitor, and reason over the world’s information.
+</li>
+<li><a href="https://deepgram.com">Deepgram</a> – Speech-to-text, text-to-speech, and voice agent APIs for developers building voice AI applications.
+</li>
+<li><a href="https://workos.com">WorkOS</a> – WorkOS is building the infrastructure for the AI era. Explore three new product previews: Airlock for secure AI agent permissions, Atlas for deploying AI-built internal apps, and Passport for seamless, passwordless access to work apps. See the announcements, demos, and highlights in the <a href="https://workos.com/blog/init-2026-recap">WorkOS init() 2026 recap</a>.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Computers for agents, from sandboxes to production. Give your agent its own hardware-isolated Linux computer. Deploy what it builds without changing platforms.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Quinn Slack &ndash; <a href="https://sourcegraph.com/" rel="external ugc">Website</a>, <a href="https://github.com/sqs" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/quinnslack" rel="external ugc">LinkedIn</a>, <a href="https://x.com/sqs" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><ul>
+<li><a href="https://ampcode.com/">Amp</a></li>
+<li><a href="https://sourcegraph.com/blog/why-sourcegraph-and-amp-are-becoming-independent-companies">Why Sourcegraph and Amp are becoming independent companies</a></li>
+<li><a href="https://ampcode.com/docs/orbs">Amp Orbs</a></li>
+<li><a href="https://ampcode.com/docs/threads">Amp Threads</a></li>
+<li><a href="https://ampcode.com/news/the-dial">The Dial</a></li>
+<li><a href="https://ampcode.com/notes/thats-not-soc-2-compliant">“That’s not SOC 2 compliant”</a></li>
+<li><a href="https://zed.dev">Zed</a></li>
+<li><a href="https://tailscale.com">Tailscale</a></li>
+<li><a href="https://about.gitea.com">Gitea</a></li>
+<li><a href="https://changelog.com/podcast/580">Leading in the era of AI code intelligence (The Changelog #580)</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-691.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>All your packages are belong to us (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2837</guid>
+      <link>https://changelog.com/podcast/690</link>
+      <pubDate>Fri, 13 Nov 2026 03:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="201299181" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/690/the-changelog-690.mp3"/>
+      <description>AI agents can write the code, choose the packages, and run the install. Who&apos;s checking what they just invited onto your machine? This week I&apos;m joined by Ahmad Nassri, CTO of Socket and former CTO of npm. We get into the trust built into a package install, the new ways attackers are using agents, and what it takes to keep building without handing over the keys or your wallet.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>2:19:41</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/zOk/avatar_large.jpg?v=63766371285" href="https://changelog.com/person/ahmadnassri">Ahmad Nassri</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/690/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome to The Changelog"/>
+        <psc:chapter start="59" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="156" title="Ahmad is back!"/>
+        <psc:chapter start="240" title="Keyboards and side quests"/>
+        <psc:chapter start="648" title="npm at agent scale"/>
+        <psc:chapter start="934" title="Inside npm"/>
+        <psc:chapter start="1343" title="Why not just lock it down?"/>
+        <psc:chapter start="1737" title="Which registry gets security right?"/>
+        <psc:chapter start="1904" title="Can packages have permissions?"/>
+        <psc:chapter start="2226" title="One registry, every kind of package"/>
+        <psc:chapter start="2626" title="Cooldowns and false confidence"/>
+        <psc:chapter start="3050" title="Sponsor: Parallel" href="https://parallel.ai"/>
+        <psc:chapter start="3165" title="Who protects the vibe coder?"/>
+        <psc:chapter start="3625" title="A supply-chain attack every morning"/>
+        <psc:chapter start="4121" title="MCP and the @latest trap"/>
+        <psc:chapter start="4319" title="How a dependency becomes a worm"/>
+        <psc:chapter start="4625" title="Enterprise can’t sit this out"/>
+        <psc:chapter start="4897" title="Security at every entry point"/>
+        <psc:chapter start="5284" title="Socket for the solo developer"/>
+        <psc:chapter start="5632" title="Sponsor: Deepgram" href="https://deepgram.com"/>
+        <psc:chapter start="5742" title="Security beyond one laptop"/>
+        <psc:chapter start="5991" title="Can we build our way out?"/>
+        <psc:chapter start="6545" title="I still read every line"/>
+        <psc:chapter start="7121" title="What happens to the next generation?"/>
+        <psc:chapter start="7418" title="The last hand-written generation?"/>
+        <psc:chapter start="7748" title="Where security careers are heading"/>
+        <psc:chapter start="8100" title="Until the next vulnerability"/>
+        <psc:chapter start="8236" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117608079193984101"/>
+      <content:encoded><![CDATA[<p>AI agents can write the code, choose the packages, and run the install. Who’s checking what they just invited onto your machine? This week I’m joined by Ahmad Nassri, CTO of Socket and former CTO of npm. We get into the trust built into a package install, the new ways attackers are using agents, and what it takes to keep building without handing over the keys or your wallet.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members get a bonus 6 minutes at the end of this episode and zero ads. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://workos.com">WorkOS</a> – WorkOS is building the infrastructure for the AI era. Explore three new product previews: Airlock for secure AI agent permissions, Atlas for deploying AI-built internal apps, and Passport for seamless, passwordless access to work apps. See the announcements, demos, and highlights in the <a href="https://workos.com/blog/init-2026-recap">WorkOS init() 2026 recap</a>.
+</li>
+<li><a href="https://parallel.ai">Parallel</a> – Web infrastructure for AI to search, extract, monitor, and reason over the world’s information.
+</li>
+<li><a href="https://deepgram.com">Deepgram</a> – Speech-to-text, text-to-speech, and voice agent APIs for developers building voice AI applications.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Computers for agents, from sandboxes to production. Give your agent its own hardware-isolated Linux computer. Deploy what it builds without changing platforms.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Ahmad Nassri &ndash; <a href="https://www.ahmadnassri.com/" rel="external ugc">Website</a>, <a href="https://github.com/AhmadNassri" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/AhmadNassri" rel="external ugc">LinkedIn</a>, <a href="https://x.com/AhmadNassri" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><ul>
+<li><a href="https://socket.dev/blog/hidden-blast-radius-of-the-axios-compromise">The Hidden Blast Radius of the Axios Compromise</a></li>
+<li><a href="https://socket.dev/features/firewall">Socket Firewall</a></li>
+<li><a href="https://docs.npmjs.com/trusted-publishers/">npm trusted publishing</a></li>
+<li><a href="https://socket.dev/glossary/shai-hulud">Shai-Hulud</a></li>
+<li><a href="https://zerodayclock.com/">Zero Day Clock</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-690.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>We now have Kerr’s Law (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2835</guid>
+      <link>https://changelog.com/podcast/689</link>
+      <pubDate>Wed, 04 Nov 2026 21:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="211934258" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/689/the-changelog-689.mp3"/>
+      <description>Dave Kerr created hacker laws, and now he finds himself reviewing agent-written code for them. Back on the show after six years, Dave names what he sees limiting teams today: keeping everyone’s mental model in sync with what’s actually been built. Adam declares it Kerr’s Law on the spot. We get into why Dave’s team treats code review as a deliberate slowdown, how Shellwright lets agents bring evidence to a pull request, and what living with bipolar disorder has taught Dave about noticing when the excitement of these tools stops being healthy.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>2:27:04</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/2qZm/avatar_large.jpg?v=63961035634" href="https://changelog.com/person/dwmkerr">Dave Kerr</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/689/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome to The Changelog"/>
+        <psc:chapter start="87" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="228" title="Welcome back, Dave Kerr!"/>
+        <psc:chapter start="568" title="Gall’s law and starting simple"/>
+        <psc:chapter start="937" title="How much code should we read?"/>
+        <psc:chapter start="1351" title="Effective Shell meets agents"/>
+        <psc:chapter start="1465" title="Linux is the foundation"/>
+        <psc:chapter start="1982" title="Agents on Kubernetes"/>
+        <psc:chapter start="2346" title="An agent in YAML"/>
+        <psc:chapter start="2625" title="What open source means now"/>
+        <psc:chapter start="3231" title="Sponsor: KubeCon + CloudNativeCon" href="https://events.linuxfoundation.org/kubecon-cloudnativecon-north-america/?utm_source=changelog&amp;utm_medium=podcast&amp;utm_campaign=kcnachangelog"/>
+        <psc:chapter start="3358" title="Kerr’s Law"/>
+        <psc:chapter start="3630" title="AI and healthy boundaries"/>
+        <psc:chapter start="4514" title="Experience still counts"/>
+        <psc:chapter start="4820" title="From dotfiles to a system agent"/>
+        <psc:chapter start="5384" title="What we still design by hand"/>
+        <psc:chapter start="5770" title="READMEs are for people"/>
+        <psc:chapter start="5971" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="6068" title="Sponsor: Fingerprint" href="https://fingerprint.com/"/>
+        <psc:chapter start="6181" title="Let the agents cook"/>
+        <psc:chapter start="6436" title="When agents hit a wall"/>
+        <psc:chapter start="7016" title="Show me the evidence with Shellwright"/>
+        <psc:chapter start="7657" title="Flow or decision fatigue?"/>
+        <psc:chapter start="8077" title="Don’t be an island"/>
+        <psc:chapter start="8429" title="Do what’s fun"/>
+        <psc:chapter start="8752" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117561487210439068"/>
+      <content:encoded><![CDATA[<p>Dave Kerr created hacker laws, and now he finds himself reviewing agent-written code for them. Back on the show after six years, Dave names what he sees limiting teams today: keeping everyone’s mental model in sync with what’s actually been built. Adam declares it Kerr’s Law on the spot. We get into why Dave’s team treats code review as a deliberate slowdown, how Shellwright lets agents bring evidence to a pull request, and what living with bipolar disorder has taught Dave about noticing when the excitement of these tools stops being healthy.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 9 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://events.linuxfoundation.org/kubecon-cloudnativecon-north-america/?utm_source=changelog&utm_medium=podcast&utm_campaign=kcnachangelog">KubeCon + CloudNativeCon</a> – Get a generous discount by using <code>changelogpod</code> (think Earlybird pricing!). <a href="https://events.linuxfoundation.org/kubecon-cloudnativecon-north-america/?utm_source=changelog&amp;utm_medium=podcast&amp;utm_campaign=kcnachangelog">Learn more and register</a>.
+</li>
+<li><a href="https://workos.com">WorkOS</a> – WorkOS is building the infrastructure for the AI era. Explore three new product previews: Airlock for secure AI agent permissions, Atlas for deploying AI-built internal apps, and Passport for seamless, passwordless access to work apps. See the announcements, demos, and highlights in the <a href="https://workos.com/blog/init-2026-recap">WorkOS init() 2026 recap</a>.
+</li>
+<li><a href="https://fingerprint.com/">Fingerprint</a> – Detect threats, AI agents, and bots with device intelligence.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Dave Kerr &ndash; <a href="https://www.dwmkerr.com/" rel="external ugc">Website</a>, <a href="https://github.com/dwmkerr" rel="external ugc">GitHub</a>, <a href="https://x.com/dwmkerr" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><p><strong>Kerr’s Law</strong> — A team’s ability to scale is limited by its ability to keep a shared mental model in sync with the system it builds.</p>
+<ul>
+<li><a href="https://dwmkerr.com/">Dave Kerr’s website</a></li>
+<li><a href="https://hackerlaws.dev/">Hacker Laws</a></li>
+<li><a href="https://effective-shell.com/">Effective Shell</a></li>
+<li><a href="https://github.com/mckinsey/agents-at-scale-ark">Ark (Agents at Scale)</a></li>
+<li><a href="https://github.com/dwmkerr/shellwright">Shellwright</a></li>
+<li><a href="https://tailscale.com/">Tailscale</a></li>
+<li><a href="https://playwright.dev/">Playwright</a></li>
+<li><a href="https://github.com/asciinema/asciinema">asciinema</a></li>
+<li><a href="https://k9scli.io/">k9s</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-689.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>The future is Postgres (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2832</guid>
+      <link>https://changelog.com/podcast/688</link>
+      <pubDate>Wed, 28 Oct 2026 15:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="153248014" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/688/the-changelog-688.mp3"/>
+      <description>Craig Kerstiens returns to talk about the ever-expanding world of Postgres: a deliberately boring core, a thriving extension ecosystem, and pg_lake bringing DuckDB and Iceberg into the mix. We dig into the pain of ETL, what Craig is watching in Postgres 19, the impact of AI on open source maintainers, and why the database still has plenty of room to grow.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>1:46:19</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/3L62/avatar_large.jpg?v=63708212610" href="https://changelog.com/person/craigkerstiens">Craig Kerstiens</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/688/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="This week on Changelog"/>
+        <psc:chapter start="83" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="223" title="Craig Kerstiens is back!"/>
+        <psc:chapter start="342" title="Python vs Ruby, Postgres vs MySQL"/>
+        <psc:chapter start="493" title="Oracle, Heroku, funding, and mailing-list governance"/>
+        <psc:chapter start="634" title="Extensions: boring core, innovation in user land"/>
+        <psc:chapter start="762" title="PostGIS and pg_lake's twelve extensions"/>
+        <psc:chapter start="937" title="OLTP vs OLAP and the evil of ETL"/>
+        <psc:chapter start="1214" title="DuckDB, Parquet, and Iceberg explained"/>
+        <psc:chapter start="1602" title="Postgres as a data platform runtime"/>
+        <psc:chapter start="1936" title="Postgres 19! Biggest release since JSONB."/>
+        <psc:chapter start="2435" title="Autovacuum, graph queries, GROUP BY ALL"/>
+        <psc:chapter start="2711" title="Sponsor: KubeCon + CloudNativeCon" href="https://events.linuxfoundation.org/kubecon-cloudnativecon-north-america/?utm_source=changelog&amp;utm_medium=podcast&amp;utm_campaign=kcnachangelog"/>
+        <psc:chapter start="2833" title="AI contributions and Postgres maintainers"/>
+        <psc:chapter start="3268" title="DBAgeddon: The coming shortage of DBAs"/>
+        <psc:chapter start="3550" title="Rewriting Postgres in Rust and memory safety"/>
+        <psc:chapter start="3895" title="How Postgres gets battle tested"/>
+        <psc:chapter start="4076" title="Responsible disclosure and open source security"/>
+        <psc:chapter start="4492" title="AI models, cybersecurity guardrails, and identity"/>
+        <psc:chapter start="4937" title="Sponsor: Fingerprint" href="https://fingerprint.com/"/>
+        <psc:chapter start="5049" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="5141" title="Predictions and getting started with pg_lake"/>
+        <psc:chapter start="5370" title="Snowflake's Postgres bet and database mirroring"/>
+        <psc:chapter start="5794" title="Learning Postgres via mailing lists and commitfests"/>
+        <psc:chapter start="6004" title="Supabase, PlanetScale, and the new Postgres crowd"/>
+        <psc:chapter start="6307" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117519751110908374"/>
+      <content:encoded><![CDATA[<p>Craig Kerstiens returns to talk about the ever-expanding world of Postgres: a deliberately boring core, a thriving extension ecosystem, and pg_lake bringing DuckDB and Iceberg into the mix. We dig into the pain of ETL, what Craig is watching in Postgres 19, the impact of AI on open source maintainers, and why the database still has plenty of room to grow.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 9 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://events.linuxfoundation.org/kubecon-cloudnativecon-north-america/?utm_source=changelog&utm_medium=podcast&utm_campaign=kcnachangelog">KubeCon + CloudNativeCon</a> – Get a generous discount by using <code>changelogpod</code> (think Earlybird pricing!). <a href="https://events.linuxfoundation.org/kubecon-cloudnativecon-north-america/?utm_source=changelog&amp;utm_medium=podcast&amp;utm_campaign=kcnachangelog">Learn more and register</a>.
+</li>
+<li><a href="https://fingerprint.com/">Fingerprint</a> – Detect threats, AI agents, and bots with device intelligence.
+</li>
+<li><a href="https://workos.com">WorkOS</a> – WorkOS is building the infrastructure for the AI era. Explore three new product previews: Airlock for secure AI agent permissions, Atlas for deploying AI-built internal apps, and Passport for seamless, passwordless access to work apps. See the announcements, demos, and highlights in the <a href="https://workos.com/blog/init-2026-recap">WorkOS init() 2026 recap</a>.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Craig Kerstiens &ndash; <a href="http://www.craigkerstiens.com" rel="external ugc">Website</a>, <a href="https://github.com/craigkerstiens" rel="external ugc">GitHub</a>, <a href="https://x.com/craigkerstiens" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><ul>
+<li><a href="https://iceberg.apache.org/">Iceberg</a></li>
+<li><a href="https://parquet.apache.org/">Parquet</a></li>
+<li><a href="https://www.heroku.com/">Heroku</a></li>
+<li><a href="https://supabase.com">Supabase</a></li>
+<li><a href="https://planetscale.com">PlanetScale</a></li>
+<li><a href="https://www.postgresql.org">PostgreSQL</a></li>
+<li><a href="https://github.com/Snowflake-Labs/pg_lake">pg_lake</a></li>
+<li><a href="https://duckdb.org/">DuckDB</a></li>
+<li><a href="https://www.postgresql.org/list/pgsql-hackers/">pgsql-hackers mailing list</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-688.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Building what&apos;s next (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2833</guid>
+      <link>https://changelog.com/podcast/687</link>
+      <pubDate>Thu, 22 Oct 2026 16:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="173473836" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/687/the-changelog-687.mp3"/>
+      <description>This week I&apos;m talking with Zeno Rocha, CEO of Resend, about scaling &quot;boring&quot; email to 3 million users, the secret Go rewrite behind it, and building for agents. We cover pricing.md, MCP, spam gangs, and why Resend keeps what&apos;s next for email.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>2:00:21</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/mwy/avatar_large.jpg?v=63959909188" href="https://changelog.com/person/zenorocha">Zeno Rocha</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/687/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome back!"/>
+        <psc:chapter start="83" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="264" title="Zeno Rocha is back!"/>
+        <psc:chapter start="375" title="Why email? Lessons from boring businesses."/>
+        <psc:chapter start="520" title="Stripe as inspiration: Email for developers."/>
+        <psc:chapter start="855" title="Innovation tokens and Resend's architecture"/>
+        <psc:chapter start="1224" title="Rewriting the sending pipe in Go"/>
+        <psc:chapter start="1768" title="Three million users and the official CLI"/>
+        <psc:chapter start="2305" title="Receiving email and building inbound"/>
+        <psc:chapter start="2662" title="Sponsor: Buildkite" href="https://buildkite.com/"/>
+        <psc:chapter start="2830" title="Identity, adjacency, and staying in lane"/>
+        <psc:chapter start="3072" title="Twilio, multichannel, and becoming a utility"/>
+        <psc:chapter start="3403" title="Who counts as a developer now"/>
+        <psc:chapter start="3970" title="Defending the free tier against abuse"/>
+        <psc:chapter start="4292" title="Pricing, positioning, and the pricing page"/>
+        <psc:chapter start="4585" title="Making pricing readable for agents"/>
+        <psc:chapter start="5038" title="What agent experience really requires"/>
+        <psc:chapter start="5268" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="5455" title="AX = Agent Experience"/>
+        <psc:chapter start="5768" title="Building a CLI for humans and agents"/>
+        <psc:chapter start="5983" title="Build versus buy for auth"/>
+        <psc:chapter start="6193" title="Trusted agents and paid sign-ups"/>
+        <psc:chapter start="6491" title="AI adoption and shifting bottlenecks"/>
+        <psc:chapter start="6733" title="Challenging how you work and hiring"/>
+        <psc:chapter start="7008" title="Dracula theme and developer joy"/>
+        <psc:chapter start="7148" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117485804759585535"/>
+      <content:encoded><![CDATA[<p>This week I’m talking with Zeno Rocha, CEO of Resend, about scaling “boring” email to 3 million users, the secret Go rewrite behind it, and building for agents. We cover pricing.md, MCP, spam gangs, and why Resend keeps what’s next for email.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 10 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://workos.com">WorkOS</a> – Auth for CLI with AuthKit from WorkOS — Bring secure browser-based login to your terminal apps using the OAuth Device Flow, with the same polished AuthKit experience plus SSO, MFA, and passkeys. Learn more at <a href="https://workos.com/">WorkOS.com</a> and <a href="https://www.authkit.com">AuthKit.com</a>
+</li>
+<li><a href="https://buildkite.com/">Buildkite</a> – You deserve better CI. Buildkite is engineered for frontier scale and trusted by the teams setting the pace.
+</li>
+<li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Deploy your apps close to your users — global Anycast load-balancing, zero-configuration private networking, hardware isolation, and instant WireGuard VPN connections. Push-button deployments that scale to thousands of instances. <a href="https://fly.io/speedrun/">Check out the speedrun</a> to get started in minutes.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Zeno Rocha &ndash; <a href="https://zenorocha.com" rel="external ugc">Website</a>, <a href="https://github.com/zenorocha" rel="external ugc">GitHub</a>, <a href="https://x.com/zenorocha" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><ul>
+<li><a href="https://resend.com">Resend</a></li>
+<li><a href="https://resend.com/products/inboxes">Resend Inboxes</a></li>
+<li><a href="https://resend.com/features/cli">Resend CLI</a></li>
+<li><a href="https://draculatheme.com">Dracula</a></li>
+<li><a href="https://draculatheme.com/pro">Dracula Pro</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-687.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>From zero to NanoClaw (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2834</guid>
+      <link>https://changelog.com/podcast/686</link>
+      <pubDate>Fri, 09 Oct 2026 19:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="234654580" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/686/the-changelog-686.mp3"/>
+      <description>Gavriel Cohen, creator of NanoClaw and co-founder of NanoCo, joins Adam to explain how a 40-hour weekend project became a viral open source hit and the foundation of an enterprise AI company. Gavriel describes the security concerns that led him to build a small, container-isolated alternative to OpenClaw, why he released it under the MIT license, and why the project&apos;s community and credibility are more valuable than keeping its code private.
+
+They explore the shift from writing code to architecting the environments in which agents work, NanoClaw&apos;s &quot;skills over features&quot; approach, the approval and governance layers required inside large companies, and a future where every worker manages agents without surrendering human judgment. They close with the technical simplicity behind NanoClaw, containers, TypeScript, SQLite, and a two-database design, and Adam&apos;s case for durable Agent Flow artifacts that keep organizational context from disappearing into chat.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>2:42:51</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/5OEbY/avatar_large.jpg?v=63958808786" href="https://twitter.com/Gavriel_Cohen">Gavriel Cohen</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/686/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Changelog time!"/>
+        <psc:chapter start="77" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="264" title="Start the show!"/>
+        <psc:chapter start="650" title="From developer-manager to agent architect"/>
+        <psc:chapter start="1143" title="The 40-hour weekend that launched NanoClaw"/>
+        <psc:chapter start="1528" title="Giving away the crown jewels under MIT"/>
+        <psc:chapter start="1980" title="Turning open source trust into a business"/>
+        <psc:chapter start="2393" title="Building an enterprise agent factory"/>
+        <psc:chapter start="2640" title="Skills, recipes, and maintainable forks"/>
+        <psc:chapter start="2807" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="2942" title="Agents at home and work"/>
+        <psc:chapter start="3389" title="Context sharing and approval gates"/>
+        <psc:chapter start="3772" title="The security onion"/>
+        <psc:chapter start="4119" title="Designing the human-agent workflow"/>
+        <psc:chapter start="4567" title="Keeping humans at the center"/>
+        <psc:chapter start="4831" title="When agents become business-critical"/>
+        <psc:chapter start="5428" title="Open source core, enterprise control plane"/>
+        <psc:chapter start="5755" title="Keeping coding agents on the path"/>
+        <psc:chapter start="6145" title="Contribute skills, not code"/>
+        <psc:chapter start="6280" title="Sponsor: Buildkite" href="https://buildkite.com/"/>
+        <psc:chapter start="6448" title="Remixing NanoClaw into new businesses"/>
+        <psc:chapter start="7003" title="A partner ecosystem for vertical agents"/>
+        <psc:chapter start="7223" title="Docker, Apple containers, and isolation"/>
+        <psc:chapter start="7651" title="The many flavors of personal agents"/>
+        <psc:chapter start="8053" title="The Linux of agents"/>
+        <psc:chapter start="8416" title="SQLite, WAL, and Turso"/>
+        <psc:chapter start="8739" title="Agent comments and Agent Flow"/>
+        <psc:chapter start="9130" title="Durable context beyond chat"/>
+        <psc:chapter start="9544" title="Wrapping up"/>
+        <psc:chapter start="9662" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117414223653094307"/>
+      <content:encoded><![CDATA[<p>Gavriel Cohen, creator of NanoClaw and co-founder of NanoCo, joins Adam to explain how a 40-hour weekend project became a viral open source hit and the foundation of an enterprise AI company. Gavriel describes the security concerns that led him to build a small, container-isolated alternative to OpenClaw, why he released it under the MIT license, and why the project’s community and credibility are more valuable than keeping its code private.</p>
+<p>They explore the shift from writing code to architecting the environments in which agents work, NanoClaw’s “skills over features” approach, the approval and governance layers required inside large companies, and a future where every worker manages agents without surrendering human judgment. They close with the technical simplicity behind NanoClaw, containers, TypeScript, SQLite, and a two-database design, and Adam’s case for durable Agent Flow artifacts that keep organizational context from disappearing into chat.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 9 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://workos.com">WorkOS</a> – Auth for CLI with AuthKit from WorkOS — Bring secure browser-based login to your terminal apps using the OAuth Device Flow, with the same polished AuthKit experience plus SSO, MFA, and passkeys. Learn more at <a href="https://workos.com/">WorkOS.com</a> and <a href="https://www.authkit.com">AuthKit.com</a>
+</li>
+<li><a href="https://buildkite.com/">Buildkite</a> – You deserve better CI. Buildkite is engineered for frontier scale and trusted by the teams setting the pace.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Deploy your apps close to your users — global Anycast load-balancing, zero-configuration private networking, hardware isolation, and instant WireGuard VPN connections. Push-button deployments that scale to thousands of instances. <a href="https://fly.io/speedrun/">Check out the speedrun</a> to get started in minutes.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Gavriel Cohen &ndash; <a href="https://www.linkedin.com/in/gavrielco" rel="external ugc">LinkedIn</a>, <a href="https://x.com/Gavriel_Cohen" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><h4>NanoClaw and NanoCo</h4>
+<ul>
+<li><a href="https://nanoclaw.dev/">NanoClaw</a></li>
+<li><a href="https://github.com/nanocoai/nanoclaw">NanoClaw on GitHub</a></li>
+<li><a href="https://github.com/nanocoai/nanoclaw#philosophy">NanoClaw design philosophy and README</a></li>
+<li><a href="https://github.com/nanocoai/nanoclaw/blob/main/docs/customizing.md">NanoClaw customization with skills and recipes</a></li>
+<li><a href="https://github.com/nanocoai/nanoclaw/blob/main/docs/db-session.md">NanoClaw v2 two-database session design</a></li>
+<li><a href="https://nanoco.ai/">NanoCo</a></li>
+</ul>
+<h4>Agent projects and models</h4>
+<ul>
+<li><a href="https://openclaw.ai/">OpenClaw</a></li>
+<li><a href="https://github.com/openclaw/openclaw">OpenClaw on GitHub</a></li>
+<li><a href="https://github.com/NousResearch/hermes-agent">Hermes Agent</a></li>
+<li><a href="https://www.anthropic.com/claude/fable">Claude Fable 5</a></li>
+</ul>
+<h4>Containers and databases</h4>
+<ul>
+<li><a href="https://github.com/apple/container">Apple container</a></li>
+<li><a href="https://docs.docker.com/ai/sandboxes/">Docker Sandboxes</a></li>
+<li><a href="https://sqlite.org/wal.html">SQLite write-ahead logging</a></li>
+<li><a href="https://turso.tech/">Turso</a></li>
+<li><a href="https://github.com/tursodatabase/libsql">libSQL</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-686.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Forking Cal.com to closed source (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2836</guid>
+      <link>https://changelog.com/podcast/685</link>
+      <pubDate>Thu, 03 Sep 2026 20:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="165091080" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/685/the-changelog-685.mp3"/>
+      <description>This week I&apos;m joined by Peer Richelsen, co-founder of Cal.com. What if the majority of open source repositories are already compromised and we just don&apos;t know it yet? That&apos;s the theory Peer brings to the table this week. We dig into how AI has flattened the knowledge graph to the point that a 16-year-old can vibe hack a power station just as easily as their mom can vibe code an iOS app, why the reporting culture that has kept open source safe all these years is collapsing under AI generated noise, Cal.com&apos;s move to fork its own codebase and take the sensitive parts private, and the eye opening reality that shipping &quot;$1 of AI tokens for pennies on the dollar&quot; is now a common startup business model.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>1:54:32</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/0PXPe/avatar_large.jpg?v=63955690029" href="https://changelog.com/person/peer">Peer Richelsen</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/685/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="It's The Changelog!"/>
+        <psc:chapter start="83" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="270" title="It's about time"/>
+        <psc:chapter start="421" title="AI reshuffles the startup playbook"/>
+        <psc:chapter start="795" title="Slop is overwhelming maintainers"/>
+        <psc:chapter start="1062" title="The security pendulum swings back"/>
+        <psc:chapter start="1538" title="Most open source repos are compromised"/>
+        <psc:chapter start="1841" title="Commercial open source as a target"/>
+        <psc:chapter start="2176" title="Sponsor: Buildkite" href="https://buildkite.com/"/>
+        <psc:chapter start="2343" title="Forking Cal.com's code private"/>
+        <psc:chapter start="2770" title="Other COSS companies struggling"/>
+        <psc:chapter start="3131" title="Prescription: go private, patch vulnerabilities"/>
+        <psc:chapter start="3272" title="Is GitHub at risk?"/>
+        <psc:chapter start="3615" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="3750" title="Mitchell Hashimoto's GitHub fix"/>
+        <psc:chapter start="3902" title="The AI coding landscape"/>
+        <psc:chapter start="4267" title="The autonomous agent future"/>
+        <psc:chapter start="4561" title="Cal.com's growth story"/>
+        <psc:chapter start="4674" title="Burning money to grow"/>
+        <psc:chapter start="5149" title="Growing SaaS without AI"/>
+        <psc:chapter start="5281" title="The reschedule UX problem"/>
+        <psc:chapter start="5546" title="Racing toward 10 million ARR"/>
+        <psc:chapter start="6053" title="Closed source and the tldraw license"/>
+        <psc:chapter start="6515" title="Open source isn't dead, it's changing"/>
+        <psc:chapter start="6695" title="Wrapping up"/>
+        <psc:chapter start="6763" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117209400941424910"/>
+      <content:encoded><![CDATA[<p>This week I’m joined by Peer Richelsen, co-founder of Cal.com. What if the majority of open source repositories are already compromised and we just don’t know it yet? That’s the theory Peer brings to the table this week. We dig into how AI has flattened the knowledge graph to the point that a 16-year-old can vibe hack a power station just as easily as their mom can vibe code an iOS app, why the reporting culture that has kept open source safe all these years is collapsing under AI generated noise, Cal.com’s move to fork its own codebase and take the sensitive parts private, and the eye opening reality that shipping “$1 of AI tokens for pennies on the dollar” is now a common startup business model.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 10 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://buildkite.com/">Buildkite</a> – You deserve better CI. Buildkite is engineered for frontier scale and trusted by the teams setting the pace.
+</li>
+<li><a href="https://workos.com">WorkOS</a> – Auth for CLI with AuthKit from WorkOS — Bring secure browser-based login to your terminal apps using the OAuth Device Flow, with the same polished AuthKit experience plus SSO, MFA, and passkeys. Learn more at <a href="https://workos.com/">WorkOS.com</a> and <a href="https://www.authkit.com">AuthKit.com</a>
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Deploy your apps close to your users — global Anycast load-balancing, zero-configuration private networking, hardware isolation, and instant WireGuard VPN connections. Push-button deployments that scale to thousands of instances. <a href="https://fly.io/speedrun/">Check out the speedrun</a> to get started in minutes.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Peer Richelsen &ndash; <a href="https://cal.com/peer" rel="external ugc">Website</a>, <a href="https://github.com/PeerRich" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/peer-richelsen-221233138" rel="external ugc">LinkedIn</a>, <a href="https://x.com/peer_rich" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><p>Editorial disclosure: Adam states in the episode that he is a small seed investor in Cal.com.</p>
+<h4>Cal.com and Cal.diy</h4>
+<ul>
+<li><a href="https://cal.com/blog/cal-com-goes-closed-source-why">Cal.com is going closed source — here’s why</a></li>
+<li><a href="https://cal.com/blog/cal-diy-open-source-to-closed-source">Moving to closed-source: the technical changes</a></li>
+<li><a href="https://github.com/calcom/cal.diy">Cal.diy on GitHub</a></li>
+<li><a href="https://github.com/calcom/cal.diy/blob/main/CONTRIBUTING.md">Cal.diy contributing guide</a></li>
+<li><a href="https://cal.com/">Cal.com</a></li>
+</ul>
+<h4>Open source, agents, and contribution workflows</h4>
+<ul>
+<li><a href="https://swamp-club.com/">Swamp Club</a></li>
+<li><a href="https://openclaw.ai/">OpenClaw</a></li>
+<li><a href="https://mitchellh.com/writing/non-trivial-vibing">Mitchell Hashimoto: Vibing a Non-Trivial Ghostty Feature</a></li>
+<li><a href="https://github.blog/ai-and-ml/automate-repository-tasks-with-github-agentic-workflows/">GitHub Agentic Workflows</a></li>
+<li><a href="https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/manage-rationale-confidence-approvals">GitHub issue-intent, rationale, confidence, and approvals</a></li>
+</ul>
+<h4>AI-assisted security</h4>
+<ul>
+<li><a href="https://blog.mozilla.org/en/firefox/hardening-firefox-anthropic-red-team/">Mozilla: Hardening Firefox with Anthropic’s Red Team</a></li>
+<li><a href="https://blog.mozilla.org/en/firefox/ai-security-zero-day-vulnerabilities/">Mozilla: The zero-days are numbered</a></li>
+<li><a href="https://www.anthropic.com/news/mozilla-firefox-security">Anthropic and Mozilla’s Firefox security collaboration</a></li>
+<li><a href="https://nextjs.org/blog">Next.js security advisories</a></li>
+<li><a href="https://github.com/BerriAI/litellm/issues/24512">LiteLLM issue: malicious package and credential stealer</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-685.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Postgres at PlanetScale (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2831</guid>
+      <link>https://changelog.com/podcast/684</link>
+      <pubDate>Tue, 25 Aug 2026 19:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="147459633" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/684/the-changelog-684.mp3"/>
+      <description>Sam Lambert is back after 4 years and he does not hold back! We cover $5 PlanetScale Postgres, the Neki &quot;do-over&quot; of Vitess, agents shipping schema changes through deploy requests, rolling back a 500TB table in seconds, and the very real question of whether to open source any of it. Plus: why he thinks the sleeping, lazy giants should be broken up.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>1:42:17</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/m1aol/avatar_large.png?v=63954950206" href="https://changelog.com/person/isamlambert">Sam Lambert</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/684/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="It's The Changelog!"/>
+        <psc:chapter start="79" title="Sponsor: Buildkite" href="https://buildkite.com/"/>
+        <psc:chapter start="243" title="Sam is an old friend"/>
+        <psc:chapter start="791" title="Agents optimizing databases via MCP"/>
+        <psc:chapter start="1098" title="Deploy requests and safety gates"/>
+        <psc:chapter start="1191" title="Neki: Sharded Postgres arrives"/>
+        <psc:chapter start="1467" title="Whether to open source Neki"/>
+        <psc:chapter start="1766" title="Capitalism and breaking up big tech"/>
+        <psc:chapter start="2018" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="2204" title="Open source the crown jewels?"/>
+        <psc:chapter start="2301" title="Moving fast and making mistakes"/>
+        <psc:chapter start="2768" title="It's been a year for Adam (buying out a partner)"/>
+        <psc:chapter start="3059" title="Competing with Amazon's scale"/>
+        <psc:chapter start="3200" title="Bare-metal on the hyperscalers"/>
+        <psc:chapter start="3633" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="3768" title="Silicon Valley and stolen secrets"/>
+        <psc:chapter start="4066" title="X/Twitter as a lead source"/>
+        <psc:chapter start="4531" title="Out-engineering with the Postgres benchmark"/>
+        <psc:chapter start="4821" title="The minimalist website story"/>
+        <psc:chapter start="4943" title="Supabase, multigres, and competition"/>
+        <psc:chapter start="5339" title="Building Neki with AI"/>
+        <psc:chapter start="5743" title="MySQL versus Postgres"/>
+        <psc:chapter start="5841" title="Grateful to be back"/>
+        <psc:chapter start="6031" title="So much glazing"/>
+        <psc:chapter start="6048" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/117158369461731238"/>
+      <content:encoded><![CDATA[<p>Sam Lambert is back after 4 years and he does not hold back! We cover $5 PlanetScale Postgres, the Neki “do-over” of Vitess, agents shipping schema changes through deploy requests, rolling back a 500TB table in seconds, and the very real question of whether to open source any of it. Plus: why he thinks the sleeping, lazy giants should be broken up.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 9 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://buildkite.com/">Buildkite</a> – You deserve better CI. Buildkite is engineered for frontier scale and trusted by the teams setting the pace.
+</li>
+<li><a href="https://workos.com">WorkOS</a> – Auth for CLI with AuthKit from WorkOS — Bring secure browser-based login to your terminal apps using the OAuth Device Flow, with the same polished AuthKit experience plus SSO, MFA, and passkeys. Learn more at <a href="https://workos.com/">WorkOS.com</a> and <a href="https://www.authkit.com">AuthKit.com</a>
+</li>
+<li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Deploy your apps close to your users — global Anycast load-balancing, zero-configuration private networking, hardware isolation, and instant WireGuard VPN connections. Push-button deployments that scale to thousands of instances. <a href="https://fly.io/speedrun/">Check out the speedrun</a> to get started in minutes.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Sam Lambert &ndash; <a href="https://planetscale.com" rel="external ugc">Website</a>, <a href="https://github.com/samlambert" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/isamlambert" rel="external ugc">LinkedIn</a>, <a href="https://x.com/isamlambert" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><h4>PlanetScale products and features</h4>
+<ul>
+<li><a href="https://planetscale.com/postgres">PlanetScale Postgres</a></li>
+<li><a href="https://planetscale.com/docs/metal">PlanetScale Metal</a></li>
+<li><a href="https://planetscale.com/neki">Neki</a></li>
+<li><a href="https://vitess.io/">Vitess</a></li>
+<li><a href="https://planetscale.com/docs/postgres/branching">Database branching</a></li>
+<li><a href="https://planetscale.com/docs/vitess/schema-changes">Non-blocking schema changes</a></li>
+<li><a href="https://planetscale.com/docs/vitess/schema-changes/deploy-requests">Deploy requests</a></li>
+<li><a href="https://planetscale.com/docs/vitess/schema-changes/deploy-requests#revert-a-schema-change">Schema reverts</a></li>
+<li><a href="https://planetscale.com/docs/postgres/traffic-control">Database Traffic Control</a></li>
+<li><a href="https://planetscale.com/docs/postgres/monitoring/query-insights">Query Insights</a></li>
+<li><a href="https://planetscale.com/docs/connect/mcp">PlanetScale MCP server</a></li>
+<li><a href="https://github.com/planetscale/skills">PlanetScale Skills</a></li>
+<li><a href="https://planetscale.com/blog/benchmarking-postgres">Benchmarking Postgres</a></li>
+</ul>
+<h4>Databases and infrastructure</h4>
+<ul>
+<li><a href="https://www.postgresql.org/">PostgreSQL</a></li>
+<li><a href="https://www.mysql.com/">MySQL</a></li>
+<li><a href="https://nvmexpress.org/">NVM Express (NVMe)</a></li>
+<li><a href="https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless.html">Amazon Aurora PostgreSQL Limitless Database</a></li>
+<li><a href="https://aws.amazon.com/">Amazon Web Services</a></li>
+<li><a href="https://cloud.google.com/">Google Cloud</a></li>
+</ul>
+<h4>Companies and tools</h4>
+<ul>
+<li><a href="https://cursor.com/">Cursor</a></li>
+<li><a href="https://www.ycombinator.com/">Y Combinator</a></li>
+<li><a href="https://kick.com/">Kick</a></li>
+<li><a href="https://squareup.com/us/en">Square</a></li>
+<li><a href="https://cash.app/">Cash App</a></li>
+<li><a href="https://github.com/">GitHub</a></li>
+<li><a href="https://pierre.computer/">Pierre</a></li>
+<li><a href="https://www.salesforce.com/?bc=HL">Salesforce</a></li>
+<li><a href="https://supabase.com/">Supabase</a></li>
+<li><a href="https://github.com/multigres/multigres">Multigres</a></li>
+</ul>
+<h4>Talks and prior episodes</h4>
+<ul>
+<li><a href="https://cursor.com/compile">Sam Lambert: Agents and Infrastructure — Cursor Compile 2026</a></li>
+<li><a href="https://changelog.com/founderstalk/85">Making the last database you’ll ever need — Founders Talk #85</a></li>
+<li><a href="https://changelog.com/podcast/651">Bringing Vitess to Postgres — Changelog Interviews #651</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-684.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Canary tokens and digital tripwires (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2823</guid>
+      <link>https://changelog.com/podcast/683</link>
+      <pubDate>Tue, 21 Jul 2026 19:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="182749707" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/683/the-changelog-683.mp3"/>
+      <description>Haroon Meer is back! Haroon is the Founder of Thinkst, the ~50-person bootstrapped company behind Canary and Canarytokens — honeypots and tripwires you sprinkle inside your network and forget about until an attacker touches one. We talk about the AWS API key token attackers just can&apos;t resist trying, the real credit card token backed by an actual bank partnership, Breadcrumbs (their brand-new feature that leads intruders straight to your canaries), a live demo where a hardware Canary becomes a Synology NAS in one click, and how a company with zero outbound sales and no price increase in ten years quietly passed $22.5 million in ARR.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>2:06:48</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/0PmRk/avatar_large.jpg?v=63861888623" href="https://changelog.com/person/haroonmeer">Haroon Meer</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/683/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome back Haroon!"/>
+        <psc:chapter start="130" title="Fifty people, zero outbound sales, 22.5M ARR"/>
+        <psc:chapter start="247" title="Honeypots inside the network, not research toys"/>
+        <psc:chapter start="427" title="The AWS API key attackers can't resist"/>
+        <psc:chapter start="560" title="Hosting Canarytokens free for the world"/>
+        <psc:chapter start="693" title="Ten years without a price increase"/>
+        <psc:chapter start="972" title="A Python shop and a self-hosted token server"/>
+        <psc:chapter start="1237" title="Real credit card as a tripwire"/>
+        <psc:chapter start="1373" title="Dragging attacks into molasses"/>
+        <psc:chapter start="1615" title="Demo: Synology NAS in one click (watch on YouTube)"/>
+        <psc:chapter start="2196" title="WireGuard tokens, QR codes, and dumpster divers"/>
+        <psc:chapter start="2447" title="Sponsor: Buildkite" href="https://buildkite.com/"/>
+        <psc:chapter start="2615" title="Securing the canaries themselves"/>
+        <psc:chapter start="2746" title="$7.5K to start, million-dollar customers"/>
+        <psc:chapter start="2940" title="Airport ads, padel, and quality swag"/>
+        <psc:chapter start="3290" title="Open Canary, the free little brother"/>
+        <psc:chapter start="3388" title="Self-hosting and sovereignty in the agent era"/>
+        <psc:chapter start="3727" title="Divergent codebases and DNS-tunneled updates"/>
+        <psc:chapter start="4103" title="A first acquisition and open source PRs"/>
+        <psc:chapter start="4402" title="Breadcrumbs lead attackers to canaries"/>
+        <psc:chapter start="4754" title="Tokens in binaries, catching reverse engineers!!"/>
+        <psc:chapter start="4942" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="5078" title="Why Python still pays the bills"/>
+        <psc:chapter start="5619" title="Don't overthink it. Just deploy."/>
+        <psc:chapter start="6093" title="GPL, clean rooms, and playing with other vendors"/>
+        <psc:chapter start="6275" title="Growth without jet fuel"/>
+        <psc:chapter start="6665" title="canary.love, law enforcement, NVIDIA, and Grafana"/>
+        <psc:chapter start="7366" title="Wrapping up...canary.tools and canarytokens.org"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/116960448053871678"/>
+      <content:encoded><![CDATA[<p>Haroon Meer is back! Haroon is the Founder of Thinkst, the ~50-person bootstrapped company behind Canary and Canarytokens — honeypots and tripwires you sprinkle inside your network and forget about until an attacker touches one. We talk about the AWS API key token attackers just can’t resist trying, the real credit card token backed by an actual bank partnership, Breadcrumbs (their brand-new feature that leads intruders straight to your canaries), a live demo where a hardware Canary becomes a Synology NAS in one click, and how a company with zero outbound sales and no price increase in ten years quietly passed $22.5 million in ARR.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members get a bonus 4 minutes at the end of this episode and zero ads. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://buildkite.com/">Buildkite</a> – You deserve better CI. Buildkite is engineered for frontier scale and trusted by the teams setting the pace.
+</li>
+<li><a href="https://workos.com">WorkOS</a> – Auth for CLI with AuthKit from WorkOS — Bring secure browser-based login to your terminal apps using the OAuth Device Flow, with the same polished AuthKit experience plus SSO, MFA, and passkeys. Learn more at <a href="https://workos.com/">WorkOS.com</a> and <a href="https://www.authkit.com">AuthKit.com</a>
+</li>
+</ul></p><p>Featuring:</p><ul><li>Haroon Meer &ndash; <a href="https://thinkst.com" rel="external ugc">Website</a>, <a href="https://www.linkedin.com/in/haroonmeer" rel="external ugc">LinkedIn</a>, <a href="https://x.com/haroonmeer" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><ul>
+<li><a href="https://thinkst.com">Thinkst</a></li>
+<li><a href="https://canary.tools">Thinkst Canary</a></li>
+<li><a href="https://canary.tools/security">Thinkst Canary Security</a></li>
+<li><a href="https://canarytokens.org/nest/">Canary Tokens</a></li>
+<li><a href="https://docs.canarytokens.org/guide/">Canary Tokens Docs</a></li>
+<li><a href="https://github.com/thinkst/canarytokens">Canary Tokens on GitHub</a></li>
+<li><a href="https://github.com/thinkst/opencanary">OpenCanary on GitHub</a></li>
+<li><a href="https://opencanary.readthedocs.io/">OpenCanary Docs</a></li>
+<li><a href="https://techcrunch.com/2025/05/29/a-decade-in-bootstrapped-thinkst-canary-reaches-20m-in-arr-without-vc-funding/">TechCrunch: A decade in, bootstrapped Thinkst Canary reaches $20M in ARR without VC funding</a></li>
+<li><a href="https://grafana.com/blog/canary-tokens-learn-all-about-the-unsung-heroes-of-security-at-grafana-labs/">Grafana Labs: Canary Tokens, the unsung heroes of security</a></li>
+<li><a href="https://canary.tools/love">Canary Love</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-683.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>From open source hits to OpenAI (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2829</guid>
+      <link>https://changelog.com/podcast/682</link>
+      <pubDate>Fri, 05 Jun 2026 19:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="153465091" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/682/the-changelog-682.mp3"/>
+      <description>This week I&apos;m talking with Max Stoiber, currently working on ChatGPT&apos;s plugin directory and app platform at OpenAI. We discuss the hundreds of open source projects nobody remembers alongside the big ones like react-boilerplate and styled-components, how Spectrum became part of GitHub and eventually helped shape GitHub Discussions, the founder growth that came from building Stellate, the GraphQL cache that turned into a dual acquisition by Shopify and The Guild, and why ChatGPT apps feel like a new surface for software.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>1:46:28</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://secure.gravatar.com/avatar/48619fc17b3ab68472aebd56c0106278.jpg?s=600&amp;d=mm" href="https://changelog.com/person/mxstbr">Max Stoiber</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/682/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="This week on The Changelog"/>
+        <psc:chapter start="52" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="249" title="Start the show!"/>
+        <psc:chapter start="348" title="Max's drive to make things to solve his own problems"/>
+        <psc:chapter start="494" title="Why for free instead of charging?"/>
+        <psc:chapter start="614" title="Does it still make sense to share work for free in the current world?"/>
+        <psc:chapter start="868" title="Even if the value isn't in writing code, it's still worth it to share things with the world"/>
+        <psc:chapter start="885" title="Building things is still hard work"/>
+        <psc:chapter start="1116" title="The history of Spectrum and Spec.fm"/>
+        <psc:chapter start="1389" title="Sponsor: WorkOS" href="https://workos.com"/>
+        <psc:chapter start="1572" title="How Max joined the Spectrum team"/>
+        <psc:chapter start="1864" title="Joining GitHub and the origins of GitHub Discussions"/>
+        <psc:chapter start="1985" title="Any regrets about the outcome of Spectrum and Github Discussions?"/>
+        <psc:chapter start="2193" title="Exploring the idea of buying Spectrum back"/>
+        <psc:chapter start="2325" title="Reflecting on the time spent working at GitHub"/>
+        <psc:chapter start="2408" title="What Max worked on after GitHub"/>
+        <psc:chapter start="2675" title="The challenges of building a good team"/>
+        <psc:chapter start="2978" title="Learning how to provide good critical feedback"/>
+        <psc:chapter start="3005" title="Using the COINS framework for feedback"/>
+        <psc:chapter start="3233" title="The benefits of providing better feedback"/>
+        <psc:chapter start="3360" title="Building Stellate"/>
+        <psc:chapter start="3800" title="Sponsor: Notion" href="http://notion.com/changelog"/>
+        <psc:chapter start="3903" title="Why Stellate's caching worked so well: Partial Query Caching deep dive"/>
+        <psc:chapter start="4057" title="Is GraphQL still popular?"/>
+        <psc:chapter start="4156" title="The danger of building a good product for a undersized market"/>
+        <psc:chapter start="4407" title="Managing a dual aquisition for Stellate"/>
+        <psc:chapter start="4794" title="Moving from Stellate to Shopify and discovering the right role"/>
+        <psc:chapter start="4985" title="Why Max chose to work on Shopify's Liquid Storefronts"/>
+        <psc:chapter start="5194" title="Why Max decided to join OpenAI"/>
+        <psc:chapter start="5372" title="What Max is working on at OpenAI"/>
+        <psc:chapter start="5627" title="MCP Apps deep dive (MCP server for UI)"/>
+        <psc:chapter start="5852" title="Are MCP Apps a potential replacement for building a website?"/>
+        <psc:chapter start="6165" title="Max's closing thoughts"/>
+        <psc:chapter start="6313" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/116700083978892648"/>
+      <content:encoded><![CDATA[<p>This week I’m talking with Max Stoiber, currently working on ChatGPT’s plugin directory and app platform at OpenAI. We discuss the hundreds of open source projects nobody remembers alongside the big ones like react-boilerplate and styled-components, how Spectrum became part of GitHub and eventually helped shape GitHub Discussions, the founder growth that came from building Stellate, the GraphQL cache that turned into a dual acquisition by Shopify and The Guild, and why ChatGPT apps feel like a new surface for software.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 9 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://workos.com">WorkOS</a> – Auth for CLI with AuthKit from WorkOS — Bring secure browser-based login to your terminal apps using the OAuth Device Flow, with the same polished AuthKit experience plus SSO, MFA, and passkeys. Learn more at <a href="https://workos.com/">WorkOS.com</a> and <a href="https://www.authkit.com">AuthKit.com</a>
+</li>
+<li><a href="http://notion.com/changelog">Notion</a> – Custom Agents that automate the busywork so your team can focus on real work. Try them free at <a href="http://notion.com/changelog">notion.com/changelog</a>
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Deploy your apps close to your users — global Anycast load-balancing, zero-configuration private networking, hardware isolation, and instant WireGuard VPN connections. Push-button deployments that scale to thousands of instances. <a href="https://fly.io/speedrun/">Check out the speedrun</a> to get started in minutes.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Max Stoiber &ndash; <a href="https://mxstbr.com/" rel="external ugc">Website</a>, <a href="https://github.com/mxstbr" rel="external ugc">GitHub</a>, <a href="https://x.com/mxstbr" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><h4>Featured</h4>
+<ul>
+<li><a href="https://mxstbr.com/">Max Stoiber</a></li>
+<li><a href="https://github.com/mxstbr">Max Stoiber on GitHub</a></li>
+<li><a href="https://openai.com/">OpenAI</a></li>
+<li><a href="https://chatgpt.com/">ChatGPT</a></li>
+<li><a href="https://openai.com/index/developers-can-now-submit-apps-to-chatgpt/">Developers can now submit apps to ChatGPT</a></li>
+<li><a href="https://developers.openai.com/api/docs/guides/developer-mode">ChatGPT Developer mode</a></li>
+<li><a href="https://github.com/openai/openai-apps-sdk-examples">OpenAI Apps SDK examples</a></li>
+<li><a href="https://github.com/openai/apps-sdk-ui">OpenAI Apps SDK UI</a></li>
+<li><a href="https://modelcontextprotocol.io/">Model Context Protocol</a></li>
+</ul>
+<h4>Max’s open source and community path</h4>
+<ul>
+<li><a href="https://styled-components.com/">styled-components</a></li>
+<li><a href="https://github.com/styled-components/styled-components">styled-components on GitHub</a></li>
+<li><a href="https://github.com/react-boilerplate/react-boilerplate">react-boilerplate</a></li>
+<li><a href="https://mxstbr.com/oss">Max’s open source projects</a></li>
+<li><a href="https://spec.fm/">Spec.fm</a></li>
+<li><a href="https://www.packtpub.com/en-es/learning/tech-news/github-acquires-spectrum-a-community-centric-conversational-platform">GitHub acquires Spectrum</a></li>
+<li><a href="https://github.com/features/discussions">GitHub Discussions</a></li>
+<li><a href="https://slack.com/">Slack</a></li>
+<li><a href="https://circle.so/">Circle</a></li>
+</ul>
+<h4>GraphQL and Stellate</h4>
+<ul>
+<li><a href="https://stellate.co/">Stellate</a></li>
+<li><a href="https://stellate.co/blog/announcing-stellate">Announcing Stellate, the CDN for GraphQL APIs</a></li>
+<li><a href="https://stellate.co/blog/graphcdn-is-now-stellate">GraphCDN is now Stellate and we’ve raised $30M</a></li>
+<li><a href="https://the-guild.dev/graphql/hive/blog/stellate-acquisition">The Guild acquires Stellate</a></li>
+<li><a href="https://graphql.org/">GraphQL</a></li>
+<li><a href="https://the-guild.dev/graphql/hive">GraphQL Hive</a></li>
+<li><a href="https://the-guild.dev/graphql/yoga-server">GraphQL Yoga</a></li>
+<li><a href="https://graphql.org/swapi-graphql/">GraphiQL</a></li>
+<li><a href="https://firebase.google.com/">Firebase</a></li>
+<li><a href="https://vercel.com/">Vercel</a></li>
+<li><a href="https://rethinkdb.com/">RethinkDB</a></li>
+<li><a href="https://www.apollographql.com/docs/react/">Apollo Client</a></li>
+<li><a href="https://commerce.nearform.com/open-source/urql/docs/">urql</a></li>
+<li><a href="https://github.com/graphql/dataloader">DataLoader</a></li>
+</ul>
+<h4>Shopify and storefronts</h4>
+<ul>
+<li><a href="https://www.shopify.com/">Shopify</a></li>
+<li><a href="https://shopify.dev/docs/api/liquid/">Shopify Liquid reference</a></li>
+<li><a href="https://themes.shopify.com/">Shopify themes</a></li>
+<li><a href="https://changelog.shopify.com/posts/horizon-10-new-free-themes-by-shopify">Horizon: 10 new free themes by Shopify</a></li>
+<li><a href="https://shopify-horizon.mintlify.app/">Horizon documentation</a></li>
+<li><a href="https://www.shopify.com/news/winter-26-edition-agentic-storefronts">Shopify Agentic Storefronts</a></li>
+</ul>
+<h4>ChatGPT apps and MCP</h4>
+<ul>
+<li><a href="https://platform.openai.com/docs/mcp/">Building MCP servers for ChatGPT and API integrations</a></li>
+<li><a href="https://help.openai.com/en/articles/12515353-build-with-the-apps-sdk">Build with the Apps SDK</a></li>
+<li><a href="https://help.openai.com/en/articles/11487775-connectors-in-chatgpt">Apps in ChatGPT</a></li>
+<li><a href="https://www.mcp-framework.com/docs/apps/overview">MCP Apps overview</a></li>
+<li><a href="https://www.zillow.com/">Zillow</a></li>
+<li><a href="https://www.expedia.com/">Expedia</a></li>
+</ul>
+<h4>Leadership and founder references</h4>
+<ul>
+<li><a href="https://frameworkforest.com/coin/">COIN feedback framework</a></li>
+<li><a href="https://www.gatsbyjs.com/">Gatsby</a></li>
+<li><a href="https://github.com/">GitHub</a></li>
+<li><a href="https://the-guild.dev/">The Guild</a></li>
+<li><a href="https://shopify.engineering/">Shopify Engineering</a></li>
+</ul>
+<h4>Tools, platforms, and companies mentioned</h4>
+<ul>
+<li><a href="https://nodejs.org/">Node.js</a></li>
+<li><a href="https://www.typescriptlang.org/">TypeScript</a></li>
+<li><a href="https://bun.sh/">Bun</a></li>
+<li><a href="https://zed.dev/">Zed</a></li>
+<li><a href="https://ghostty.org/">Ghostty</a></li>
+<li><a href="https://fly.io/">Fly.io</a></li>
+<li><a href="https://getdx.com/">DX</a></li>
+<li><a href="https://incident.io/">Incident.io</a></li>
+<li><a href="https://clerk.com/">Clerk</a></li>
+<li><a href="https://www.raycast.com/">Raycast</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-682.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>MCP on Code Mode (Interview)</title>
+      <guid isPermaLink="false">changelog.com/1/2826</guid>
+      <link>https://changelog.com/podcast/681</link>
+      <pubDate>Fri, 15 May 2026 21:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="165576140" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/podcast/681/the-changelog-681.mp3"/>
+      <description>This week I&apos;m talking with Matt Carey about Code Mode and how most of us have been thinking about MCP all wrong. Matt works on the Agents SDK and MCP at Cloudflare — we discuss how server-side Code Mode lets one MCP server expose all ~2,500 Cloudflare API endpoints in about 1,000 tokens of context, the dynamic Worker loader that runs model-written code safely in a V8 isolate, Matt&apos;s own workflow with Claude, where memory fits into the future of agents, and his Zaggy git wrapper that keeps agents from force-pushing his repos.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-interviews-original.png?v=63848368174"/>
+      <itunes:duration>1:54:52</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/m1j3g/avatar_large?v=63946346730" href="https://changelog.com/person/mattzcarey">Matt Carey</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/podcast/681/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome to The Changelog"/>
+        <psc:chapter start="49" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="236" title="It's Matt Carey from Cloudflare!"/>
+        <psc:chapter start="315" title="Are we holding MCP wrong?"/>
+        <psc:chapter start="531" title="MCP (Model Context Protocol) explained"/>
+        <psc:chapter start="694" title="The breakthrough with typescript vs tool calling"/>
+        <psc:chapter start="915" title="The idea behind Code Mode"/>
+        <psc:chapter start="1198" title="Mapping MCP to a large API via Code Mode"/>
+        <psc:chapter start="1475" title="Implementing the search-and-execute pattern in MCP"/>
+        <psc:chapter start="1665" title="Matt's workflow with Claude"/>
+        <psc:chapter start="2166" title="Balancing innovation with security"/>
+        <psc:chapter start="2261" title="Sponsor: Tailscale" href="https://tailscale.com"/>
+        <psc:chapter start="2416" title="Working alone vs working with a team"/>
+        <psc:chapter start="2638" title="How do you choose which projects to prioritize?"/>
+        <psc:chapter start="2935" title="How are you managing work/life balance?"/>
+        <psc:chapter start="3030" title="Life before and after agents"/>
+        <psc:chapter start="3435" title="Adam's flow with agents"/>
+        <psc:chapter start="3743" title="Prompting via voice"/>
+        <psc:chapter start="3944" title="Devs who are not using AI..."/>
+        <psc:chapter start="4322" title="Granola is changing note taking"/>
+        <psc:chapter start="4575" title="Sponsor: RWX" href="https://www.rwx.com"/>
+        <psc:chapter start="4736" title="Let's talk about memory for agents"/>
+        <psc:chapter start="5323" title="Taking inspiration from Homelabs"/>
+        <psc:chapter start="5419" title="Unleashing my agents on my own cloud (Proxmox and Swamp Club)"/>
+        <psc:chapter start="5763" title="Running local models"/>
+        <psc:chapter start="5936" title="Teasing DNShole (more)"/>
+        <psc:chapter start="6137" title="Key indicators of nefarious traffic"/>
+        <psc:chapter start="6292" title="Getting started with code mode"/>
+        <psc:chapter start="6543" title="Try this: --agent"/>
+        <psc:chapter start="6818" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/116597088951215008"/>
+      <content:encoded><![CDATA[<p>This week I’m talking with Matt Carey about Code Mode and how most of us have been thinking about MCP all wrong. Matt works on the Agents SDK and MCP at Cloudflare — we discuss how server-side Code Mode lets one MCP server expose all ~2,500 Cloudflare API endpoints in about 1,000 tokens of context, the dynamic Worker loader that runs model-written code safely in a V8 isolate, Matt’s own workflow with Claude, where memory fits into the future of agents, and his Zaggy git wrapper that keeps agents from force-pushing his repos.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/456187-interviews">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 9 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://tailscale.com">Tailscale</a> – <strong>Adam loves Tailscale!</strong> Easy, secure, identity-based access to anything. Tailscale deploys quickly and enables Zero Trust access to any resource on your network. From CI/CD runners across multi-cloud environments, to SaaS tools and infrastructure, Tailscale connects it all, seamlessly.
+</li>
+<li><a href="https://www.rwx.com">RWX</a> – CI/CD platform for high velocity teams. When agents help developers write code in minutes, validation becomes your bottleneck. RWX gives agents programmatic control, sub-second cached builds, and semantic outputs they can act on. No commit required. Just iterate until CI passes, then push.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Deploy your apps close to your users — global Anycast load-balancing, zero-configuration private networking, hardware isolation, and instant WireGuard VPN connections. Push-button deployments that scale to thousands of instances. <a href="https://fly.io/speedrun/">Check out the speedrun</a> to get started in minutes.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Matt Carey &ndash; <a href="https://mattzcarey.com" rel="external ugc">Website</a>, <a href="https://github.com/mattzcarey" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/mattzcarey" rel="external ugc">LinkedIn</a>, <a href="https://x.com/mattzcarey" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><h4>Featured</h4>
+<ul>
+<li><a href="https://blog.cloudflare.com/author/matt-carey/">Matt Carey on the Cloudflare blog</a></li>
+<li><a href="https://bad-agent.transistor.fm/">You’ve Been a Bad Agent</a></li>
+<li><a href="https://www.cloudflare.com/">Cloudflare</a></li>
+<li><a href="https://blog.cloudflare.com/code-mode-mcp">Code Mode: give agents an entire API in 1,000 tokens</a></li>
+<li><a href="https://blog.cloudflare.com/code-mode/">Code Mode: the better way to use MCP</a></li>
+<li><a href="https://github.com/cloudflare/mcp">Cloudflare MCP Server</a></li>
+<li><a href="https://developers.cloudflare.com/agents/">Cloudflare Agents SDK</a></li>
+<li><a href="https://github.com/cloudflare/agents">Cloudflare Agents SDK on GitHub</a></li>
+</ul>
+<h4>Cloudflare platform</h4>
+<ul>
+<li><a href="https://developers.cloudflare.com/dynamic-workers/">Dynamic Workers</a></li>
+<li><a href="https://developers.cloudflare.com/workers/">Cloudflare Workers</a></li>
+<li><a href="https://developers.cloudflare.com/durable-objects/">Durable Objects</a></li>
+<li><a href="https://developers.cloudflare.com/ai-gateway/">AI Gateway</a></li>
+<li><a href="https://developers.cloudflare.com/vectorize/">Vectorize</a></li>
+</ul>
+<h4>MCP and code-mode references</h4>
+<ul>
+<li><a href="https://modelcontextprotocol.io/">Model Context Protocol</a></li>
+<li><a href="https://www.anthropic.com/news/model-context-protocol">Introducing the Model Context Protocol</a></li>
+<li><a href="https://www.anthropic.com/engineering/code-execution-with-mcp">Code execution with MCP</a></li>
+<li><a href="https://huggingface.co/papers/2402.01030">CodeAct paper</a></li>
+<li><a href="https://github.com/github/github-mcp-server">GitHub MCP Server</a></li>
+<li><a href="https://docs.datadoghq.com/bits_ai/mcp_server/">Datadog MCP Server</a></li>
+<li><a href="https://pydantic.dev/articles/pydantic-monty">Pydantic Monty</a></li>
+</ul>
+<h4>Coding agents and tools</h4>
+<ul>
+<li><a href="https://docs.anthropic.com/en/docs/claude-code/overview">Claude Code</a></li>
+<li><a href="https://code.claude.com/docs/en/voice-dictation">Claude Code voice dictation</a></li>
+<li><a href="https://opencode.ai/">OpenCode</a></li>
+<li><a href="https://www.cursor.com/">Cursor</a></li>
+<li><a href="https://developers.openai.com/codex/cli">OpenAI Codex CLI</a></li>
+<li><a href="https://github.com/changesets/changesets">Changesets</a></li>
+<li><a href="https://github.com/cjpais/Handy">Handy</a></li>
+</ul>
+<h4>Agent memory and personal AI</h4>
+<ul>
+<li><a href="https://www.granola.ai/">Granola</a></li>
+<li><a href="https://www.letta.com/">Letta</a></li>
+<li><a href="https://mastra.ai/agents">Mastra</a></li>
+<li><a href="https://supermemory.ai/">Supermemory</a></li>
+<li><a href="https://poke.com/">Poke</a></li>
+<li><a href="https://pi.dev/">Pi coding agent</a></li>
+</ul>
+<h4>Homelab and infrastructure</h4>
+<ul>
+<li><a href="https://swamp.club/">Swamp Club</a></li>
+<li><a href="https://www.proxmox.com/en/proxmox-ve">Proxmox VE</a></li>
+<li><a href="https://tailscale.com/">Tailscale</a></li>
+<li><a href="https://1password.com/">1Password</a></li>
+<li><a href="https://docs.k3s.io/">K3s</a></li>
+<li><a href="https://www.pi-hole.net/">Pi-hole</a></li>
+<li><a href="https://duckdb.org/">DuckDB</a></li>
+<li><a href="https://parquet.apache.org/">Apache Parquet</a></li>
+<li><a href="https://clickhouse.com/">ClickHouse</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/podcast/the-changelog-681.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Automation at the speed of Swamp (Friends)</title>
+      <guid isPermaLink="false">changelog.com/17/2824</guid>
+      <link>https://changelog.com/friends/130</link>
+      <pubDate>Wed, 13 May 2026 21:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="210396936" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/friends/130/changelog--friends-130.mp3"/>
+      <description>This week I&apos;m talking with Adam Jacob, founder of System Initiative and creator of Swamp, about what happens when AI agents change the entire shape of software development. We discuss how he went from an 18-person team down to five and shipped Swamp 900 times in four weeks, why he brought User Acceptance Testing (UAT) testing back from the 90s, why software architecture (and domain-driven design) suddenly matters more than knowing how to write code, the live demo where I pointed Swamp at my Proxmox box and watched it write its own automation (blew my mind!!), and why he&apos;ll never accept a pull request to Swamp, ever.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog--friends-original.png?v=63848361609"/>
+      <itunes:duration>2:26:00</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:person role="guest" img="https://cdn.changelog.com/uploads/avatars/people/njJ2/avatar_large.jpg?v=63780797950" href="https://changelog.com/person/adamhjk">Adam Jacob</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/friends/130/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Welcome to The Changelog"/>
+        <psc:chapter start="38" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="226" title="Reconnecting with Adam Jacob"/>
+        <psc:chapter start="399" title="AI is changing what's possible in software"/>
+        <psc:chapter start="743" title="Abstration layers are increasing"/>
+        <psc:chapter start="913" title="How do I know if I did a good job today?"/>
+        <psc:chapter start="1039" title="What happens when key system contraints change dramatically?"/>
+        <psc:chapter start="1283" title="From a team of 18 to a team of 5 with AI"/>
+        <psc:chapter start="1670" title="The loop from implementation planning to user acceptance testing"/>
+        <psc:chapter start="1710" title="Why did you bring back UAT?"/>
+        <psc:chapter start="1853" title="Implementation Plan Walkthrough"/>
+        <psc:chapter start="2070" title="Writing specs vs writing design docs"/>
+        <psc:chapter start="2237" title="Swamp.club!"/>
+        <psc:chapter start="2461" title="What Swamp does"/>
+        <psc:chapter start="2742" title="Would you call Swamp an AI harness?"/>
+        <psc:chapter start="2787" title="Who is Swamp for?"/>
+        <psc:chapter start="2829" title="How would Swamp build automation for Proxmox?"/>
+        <psc:chapter start="3128" title="What capabilites for Swamp are you exploring next?"/>
+        <psc:chapter start="3296" title="Sponsor: Tailscale" href="https://tailscale.com"/>
+        <psc:chapter start="3451" title="Why did you name it Swamp?"/>
+        <psc:chapter start="3534" title="How do you level up in Swamp?"/>
+        <psc:chapter start="3597" title="How do I get started with Swamp?"/>
+        <psc:chapter start="3876" title="Adam tries Swamp live"/>
+        <psc:chapter start="4579" title="What tools like Swamp mean for the future of automation"/>
+        <psc:chapter start="4659" title="Are there any limitations to what Swamp can automate?"/>
+        <psc:chapter start="4721" title="Nerding out on what these tools mean for the future of software"/>
+        <psc:chapter start="5122" title="Why Adam Jacob is excited about the future with Swamp"/>
+        <psc:chapter start="5150" title="Is Swamp anything like OpenClaw?"/>
+        <psc:chapter start="5178" title="What are some unusual things you can ask Swamp to do?"/>
+        <psc:chapter start="5420" title="Using Swamp to deploy software to different cloud platforms"/>
+        <psc:chapter start="5507" title="How do you convince people that Swamp is production ready?"/>
+        <psc:chapter start="5875" title="Sponsor: RWX" href="https://www.rwx.com"/>
+        <psc:chapter start="6037" title="What part of the software lifecycle will be compressed/collapsed by Swamp?"/>
+        <psc:chapter start="6373" title="Things are feeling pretty uncomfortable"/>
+        <psc:chapter start="6632" title="Adam Jacob's advice for navigating the future of software engineering"/>
+        <psc:chapter start="6863" title="Software development isn't dead. It's just changing very fast."/>
+        <psc:chapter start="6911" title="Book recommendations!!"/>
+        <psc:chapter start="7167" title="Swamp IS NOT open to contributions"/>
+        <psc:chapter start="7405" title="How will agentic development impact team sizes? "/>
+        <psc:chapter start="7784" title="Speculation on the future of the software industry"/>
+        <psc:chapter start="7988" title="Building for people outside of Silicon Valley"/>
+        <psc:chapter start="8146" title="Everything is being reinvented. Opportunities are out there."/>
+        <psc:chapter start="8647" title="We're out"/>
+        <psc:chapter start="8685" title="Closing thoughts and stuff"/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/116574368937201738"/>
+      <content:encoded><![CDATA[<p>This week I’m talking with Adam Jacob, founder of System Initiative and creator of Swamp, about what happens when AI agents change the entire shape of software development. We discuss how he went from an 18-person team down to five and shipped Swamp 900 times in four weeks, why he brought User Acceptance Testing (UAT) testing back from the 90s, why software architecture (and domain-driven design) suddenly matters more than knowing how to write code, the live demo where I pointed Swamp at my Proxmox box and watched it write its own automation (blew my mind!!), and why he’ll never accept a pull request to Swamp, ever.</p>
+<p><a href="https://changelog.zulipchat.com/#narrow/stream/455613-friends">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 9 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+<li><a href="https://tailscale.com">Tailscale</a> – <strong>Adam loves Tailscale!</strong> Easy, secure, identity-based access to anything. Tailscale deploys quickly and enables Zero Trust access to any resource on your network. From CI/CD runners across multi-cloud environments, to SaaS tools and infrastructure, Tailscale connects it all, seamlessly.
+</li>
+<li><a href="https://www.rwx.com">RWX</a> – CI/CD platform for high velocity teams. When agents help developers write code in minutes, validation becomes your bottleneck. RWX gives agents programmatic control, sub-second cached builds, and semantic outputs they can act on. No commit required. Just iterate until CI passes, then push.
+</li>
+<li><a href="https://fly.io/">Fly.io</a> – <strong>The home of Changelog.com</strong> — Deploy your apps close to your users — global Anycast load-balancing, zero-configuration private networking, hardware isolation, and instant WireGuard VPN connections. Push-button deployments that scale to thousands of instances. <a href="https://fly.io/speedrun/">Check out the speedrun</a> to get started in minutes.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Adam Jacob &ndash; <a href="https://www.systeminit.com" rel="external ugc">Website</a>, <a href="https://github.com/adamhjk" rel="external ugc">GitHub</a>, <a href="https://x.com/adamhjk" rel="external ugc">X</a></li><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p><p>Show Notes:</p><p><h4>Featured</h4>
+<ul>
+<li><a href="https://swamp.club/">Swamp Club</a></li>
+<li><a href="https://swamp.club/manual">Swamp manual</a></li>
+<li><a href="https://swamp.club/extensions">Swamp extensions</a></li>
+<li><a href="https://swamp.club/leaderboard">Swamp leaderboard</a></li>
+<li><a href="https://github.com/systeminit/swamp">Swamp on GitHub</a></li>
+<li><a href="https://github.com/systeminit/swamp-extensions">Swamp extensions on GitHub</a></li>
+<li><a href="https://www.systeminit.com/">System Initiative</a></li>
+<li><a href="https://github.com/systeminit/si">System Initiative on GitHub</a></li>
+</ul>
+<h4>AI coding tools</h4>
+<ul>
+<li><a href="https://www.anthropic.com/claude-code">Claude Code</a></li>
+<li><a href="https://docs.anthropic.com/en/docs/claude-code/overview">Claude Code docs</a></li>
+<li><a href="https://developers.openai.com/codex/cli">OpenAI Codex CLI</a></li>
+<li><a href="https://github.com/openai/codex">Codex on GitHub</a></li>
+</ul>
+<h4>Infrastructure and automation</h4>
+<ul>
+<li><a href="https://www.chef.io/products/chef-infra/">Chef Infra</a></li>
+<li><a href="https://www.proxmox.com/en/proxmox-virtual-environment/overview">Proxmox VE</a></li>
+<li><a href="https://www.qemu.org/">QEMU</a></li>
+<li><a href="https://grafana.com/grafana/">Grafana</a></li>
+<li><a href="https://www.honeycomb.io/">Honeycomb</a></li>
+<li><a href="https://www.better-auth.com/">Better Auth</a></li>
+<li><a href="https://www.typescriptlang.org/">TypeScript</a></li>
+<li><a href="https://www.talos.dev/">Talos Linux</a></li>
+<li><a href="https://ui.com/">Ubiquiti</a></li>
+<li><a href="https://www.digitalocean.com/">DigitalOcean</a></li>
+<li><a href="https://www.hetzner.com/cloud/">Hetzner Cloud</a></li>
+<li><a href="https://aws.amazon.com/s3/">Amazon S3</a></li>
+<li><a href="https://linuxcontainers.org/incus/">Incus</a></li>
+<li><a href="https://kubernetes.io/">Kubernetes</a></li>
+</ul>
+<h4>Developer platforms and companies</h4>
+<ul>
+<li><a href="https://github.com/">GitHub</a></li>
+<li><a href="https://about.gitlab.com/">GitLab</a></li>
+<li><a href="https://block.xyz/">Block</a></li>
+</ul>
+<h4>Related Changelog episodes</h4>
+<ul>
+<li><a href="https://changelog.com/podcast/545">Rebuilding DevOps from the ground up</a></li>
+<li><a href="https://changelog.com/friends/55">From Chef to System Initiative</a></li>
+<li><a href="https://changelog.com/podcast/655">From Chef to System Initiative (remastered)</a></li>
+<li><a href="https://changelog.com/podcast/353">The war for the soul of open source</a></li>
+<li><a href="https://www.oreilly.com/conferences/oscon.html">OSCON</a></li>
+</ul>
+</p><p>Something missing or broken? <a href="https://github.com/thechangelog/show-notes/blob/master/friends/changelog--friends-130.md">PRs welcome!</a></p>]]></content:encoded>
+    </item>
+    <item>
+      <title>Bitwarden CLI compromised (News)</title>
+      <guid isPermaLink="false">changelog.com/16/2828</guid>
+      <link>https://changelog.com/news/185</link>
+      <pubDate>Wed, 29 Apr 2026 15:00:00 +0000</pubDate>
+      <enclosure type="audio/mpeg" length="12477662" url="https://op3.dev/e/https://pscrb.fm/rss/p/https://cdn.changelog.com/uploads/news/185/changelog-news-185.mp3"/>
+      <description>Bitwarden&apos;s CLI got hit by the Checkmarx supply-chain campaign, TypeScript 7.0 beta lands with the Go-rewritten compiler running ~10x faster than 6.0, and pgBackRest lost its maintainer of thirteen years leaving anyone running production Postgres with a real dependency-trust task this week. We&apos;ve also got Ubuntu 26.04 LTS shipping with TPM-backed full-disk encryption, and Matz dropping Spinel as an AOT path that takes Ruby to native binaries. This week was a good reminder that the tools we depend on are all moving at once. Security, performance, and maintenance aren&apos;t isolated threads.</description>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:image href="https://cdn.changelog.com/uploads/covers/changelog-news-original.png?v=63848365621"/>
+      <itunes:duration>08:33</itunes:duration>
+      <itunes:explicit>false</itunes:explicit>
+      <podcast:person role="host" img="https://cdn.changelog.com/uploads/avatars/people/Qo/avatar_large.jpg?v=63760280419" href="https://changelog.com/person/adamstac">Adam Stacoviak</podcast:person>
+      <podcast:chapters type="application/json+chapters" url="https://changelog.com/news/185/chapters"/>
+      <psc:chapters version="1.1" xmlns="http://podlove.org/simple-chapters">
+        <psc:chapter start="0" title="Warp is now open-source"/>
+        <psc:chapter start="47" title="Bitwarden CLI compromised"/>
+        <psc:chapter start="119" title="TypeScript 7.0 Beta"/>
+        <psc:chapter start="175" title="Ubuntu 26.04 LTS"/>
+        <psc:chapter start="226" title="Sponsor: Coder.com" href="https://coder.com/"/>
+        <psc:chapter start="341" title="Spinel compiles Ruby to native binaries"/>
+        <psc:chapter start="405" title="pgBackRest is no longer being maintained"/>
+        <psc:chapter start="476" title="End of show."/>
+      </psc:chapters>
+      <podcast:socialInteract protocol="activitypub" uri="https://changelog.social/@changelog/116488588858864326"/>
+      <content:encoded><![CDATA[<p>Bitwarden’s CLI got hit by the Checkmarx supply-chain campaign, TypeScript 7.0 beta lands with the Go-rewritten compiler running ~10x faster than 6.0, and pgBackRest lost its maintainer of thirteen years leaving anyone running production Postgres with a real dependency-trust task this week. We’ve also got Ubuntu 26.04 LTS shipping with TPM-backed full-disk encryption, and Matz dropping Spinel as an AOT path that takes Ruby to native binaries. This week was a good reminder that the tools we depend on are all moving at once. Security, performance, and maintenance aren’t isolated threads.</p>
+<p><a href="https://changelog.com/news/185/email">View the newsletter</a></p><p><a href="https://changelog.zulipchat.com/#narrow/stream/455469-news">Join the discussion</a></p><p><a href="https://changelog.com/++" rel="payment">Changelog++</a> members save 2 minutes on this episode because they made the ads disappear. Join today!</p><p>Sponsors:</p><p><ul><li><a href="https://coder.com/">Coder.com</a> – Secure environments where devs and agents work in parallel. Open by design. Secure by default.
+</li>
+</ul></p><p>Featuring:</p><ul><li>Adam Stacoviak &ndash; <a href="https://adamstacoviak.com/" rel="external ugc">Website</a>, <a href="https://github.com/adamstac" rel="external ugc">GitHub</a>, <a href="https://www.linkedin.com/in/adamstacoviak" rel="external ugc">LinkedIn</a>, <a href="https://changelog.social/@adam" rel="external ugc">Mastodon</a>, <a href="https://x.com/adamstac" rel="external ugc">X</a></li></ul></p>]]></content:encoded>
+    </item></channel>
+</rss>

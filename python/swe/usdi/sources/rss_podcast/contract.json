@@ -1,0 +1,269 @@
+{
+ "format": "usdi.source_contract/v2",
+ "contract_id": "rss-podcast-source",
+ "source": {
+  "name": "Podcast RSS 2.0 + Podcasting 2.0",
+  "canonical_url": "https://podnews.net/rss",
+  "parser_primary": "feedparser 6.0.14 (workspace-vendored, python/swe/usdi/sources/_vendor)",
+  "reference_client": "urllib polite client (UA edg-podcast-usdi/1.0, IPv4-first, one attempt, no retry)",
+  "notes": [
+   "Portad med attribution från verifierat spår podcasts-transcripts (a6f55e4): pt_core.py + pt_fetch.py + out/ (4 flöden: SR P3 Dokumentär, SR Sommar & Vinter i P1, Podnews Daily, Changelog)",
+   "Live E2E 2026-12-02 mot https://podnews.net/rss: 3 nätverksanrop (feed + robots.txt + 1 VTT-artefakt), bevarade bytes byte-identiska med spårets (feed 1433ab9c…, VTT 7aa9361d…)"
+  ]
+ },
+ "status": "experiment_discovery_only",
+ "phases": [
+  {
+   "name": "discovery",
+   "status": "supported",
+   "evidence": [
+    "Live E2E 2026-12-02: https://podnews.net/rss → 151 avsnitt → 150 transcript-artefakter (1 avsnitt utan podcast:transcript rapporterat explicit)",
+    "Spår (4 flöden): SR P3 Dokumentär 674 avsnitt, SR Sommar & Vinter i P1 20, Podnews Daily 151, Changelog 1022"
+   ],
+   "owner": "swe_mechanism"
+  },
+  {
+   "name": "fetch",
+   "status": "supported",
+   "evidence": [
+    "Live E2E 2026-12-02: 1 VTT-artefakt hämtad (7174 bytes, robots.txt konsulterad, sha256 7aa9361d05b814c0f026d63cf1e95577aa7bed2218adc76994079b5533e76776)"
+   ],
+   "owner": "swe_mechanism"
+  },
+  {
+   "name": "normalize",
+   "status": "supported",
+   "evidence": [
+    "Live E2E 2026-12-02: 95 cues / 4124 tecken / 95 spans, §5-regler 1–3 95/95 exakta (verify_document), coverage full"
+   ],
+   "owner": "swe_mechanism"
+  },
+  {
+   "name": "version",
+   "status": "supported",
+   "evidence": [
+    "Podnews: feed-updated 'Wed, 02 Dec 2026 11:00:15 +0000' + ETag observerad; version föredrar feed-updated, fallback till content hash (Changelog saknar feed-updated); fetched_at aldrig i hashen; etag aldrig ensam version"
+   ],
+   "owner": "swe_mechanism"
+  },
+  {
+   "name": "subscribe",
+   "status": "not_exercised",
+   "reason": "feed-updated-signalen deklarerad; ingen re-drive utövad i detta slice (mekanism = befintlig host-paced SWE WorkflowRunner re-invoke; policy = Research)",
+   "owner": "research_policy"
+  }
+ ],
+ "capabilities": [
+  {
+   "name": "feed.discovery",
+   "status": "supported",
+   "evidence": ["Live E2E 2026-12-02 (Podnews Daily) + spår: 4/4 flöden tolkade (feedparser, ingen bozo-fallout)"],
+   "fields": ["feed_url", "title", "language", "rights", "podcast_guid", "updated", "episodes"]
+  },
+  {
+   "name": "podcast.transcript",
+   "status": "supported",
+   "evidence": [
+    "Podnews Daily: podcast:transcript type=text/vtt rel=captions; 1 artefakt hämtad och normaliserad (95 cues, coverage full)",
+    "Spår: 5/5 samplade Podnews-avsnitt bär podcast:transcript; SR 0/5; Changelog endast text/html (ej timed) → räknas unsupported per flöde"
+   ],
+   "fields": ["transcript_url", "transcript_type", "transcript_language"],
+   "fail_closed": "flöde utan timed podcast:transcript ger ingen artefakt; gapet rapporteras explicit (no_transcript-tag), aldrig syntes"
+  },
+  {
+   "name": "podcast.chapters",
+   "status": "supported",
+   "evidence": [
+    "Changelog: podcast:chapters type=application/json+chapters; 1 artefakt (39 kapitel, Podcastindex 1.2) tolkad; 39 timed spans §5-verifierade",
+    "Spår: 5/5 samplade Changelog-avsnitt bär podcast:chapters; Podnews och SR 0"
+   ],
+   "fields": ["chapters_url", "chapters_type"],
+   "fail_closed": "sista kapitlet utan endTime och utan efterföljare vägras (chapters_missing_end); pre-roll/pauser rapporteras explicit"
+  },
+  {
+   "name": "podcast.guid",
+   "status": "supported",
+   "evidence": [
+    "Podnews: feed-level podcast:guid 9b024349-ccf0-5f69-a609-6b82873eab3c + episod-guid (permalink-URL); spår 5/5 samplade avsnitt har guid på alla fyra flöden"
+   ],
+   "fields": ["guid"],
+   "fail_closed": "avsnitt utan guid vägras för identitet (missing_episode_guid); identitet aldrig härledd ur fetched_at"
+  },
+  {
+   "name": "podcast.enclosure",
+   "status": "supported",
+   "evidence": ["Podnews 5/5, Changelog 5/5, SR P3 Dokumentär 5/5; SR Sommar-programflöde 0/5 (saknar enclosure-element)"],
+   "fields": ["enclosure_url", "enclosure_type", "enclosure_length"],
+   "fail_closed": "enclosure-frånvaro registreras som null; ljud laddas aldrig ner i detta slice"
+  },
+  {
+   "name": "podcast.version",
+   "status": "supported",
+   "evidence": [
+    "Podnews feed-updated 2026-12-02T11:00:15Z + ETag b5a868…; Changelog/SR P3 Dokumentär saknar feed-updated → content-hash-fallback"
+   ],
+   "fields": ["updated", "etag", "content_hash"],
+   "fail_closed": "version föredrar feed-updated, fallback till content hash, aldrig fetched_at; etag registreras men är aldrig ensam version"
+  },
+  {
+   "name": "podcast.license",
+   "status": "unsupported",
+   "evidence": [],
+   "reason": "0/4 probade flöden bär podcast:license (feed- eller episodnivå); rättighetsraden bevaras i stället ordagrant (Podnews '2026 Podnews LLC', Changelog 'All rights reserved', SR 'Copyright Sveriges Radio 2026. All rights reserved.') och license projiceras som null — inget infereras",
+   "fail_closed": "license=null; rights_statement ordagrant; ingen licensjuridik (rights_status not_reviewed_discovery_only)"
+  },
+  {
+   "name": "asr_fallback",
+   "status": "unsupported",
+   "evidence": [],
+   "reason": "Ingen syntes av saknade transkript; RSS 2.0/Podcasting 2.0 levererar ingen ASR. Svenska avsnitt utan podcast:transcript har en dokumenterad coverage-gap. ASR är en separat opt-in-probe (out/asr_probe.json, <$5-godkännandet), aldrig en fallback i adaptern",
+   "fail_closed": "inget transcript-tag ⇒ coverage-gap dokumenterad ärligt; inget betalt anrop i adapterkoden"
+  }
+ ],
+ "identity": {
+  "artifact_id": "episode:guid:<episode guid>",
+  "source_url": "https://podnews.net/rss",
+  "fields": ["feed_id (feed:guid:<podcast:guid> | feed:url:<sha256[:32] av kanonisk feed-URL>)", "episode_guid", "content_hash"]
+ },
+ "versions": {
+  "artifact_sha256": "7aa9361d05b814c0f026d63cf1e95577aa7bed2218adc76994079b5533e76776",
+  "content_hash": "b6a94a9ea2926acea88f4aeae974fdb5bae13ce150cf0819b62f8071f4ad9206",
+  "fetch_time_independent": true,
+  "source_versions": [
+   {
+    "version_id": "source-version:3dd80a0960722cc58bf8eaeaa578c2a9",
+    "content_sha256": "1433ab9c8cb513706012bc7037c3f88827d5a4d35b9138d9f9fd55618ac33e89",
+    "signals": ["feed_updated", "etag"],
+    "evidence": [
+     "out/raw/feed_https_podnews_net_rss.xml (2331183 bytes, bevarad vid live-E2E 2026-12-02; byte-identisk med spårfixturen)",
+     "feed_updated: Wed, 02 Dec 2026 11:00:15 +0000; etag: \"b5a868247481a567b0d51a6af5a06a9a\""
+    ]
+   }
+  ],
+  "has_version": {
+   "from": "KnowledgeSource",
+   "edge": "HAS_VERSION",
+   "to": "SourceVersion",
+   "projection_target": "Research OverGraph SourceVersion-nod (research_engine/graph.py); projiceras av Research-lagret, ej skriven i detta spår"
+  }
+ },
+ "subscribe": {
+  "supported": true,
+  "mechanism": "host_paced_redrive (befintlig SWE WorkflowRunner.run/.resume/resume_run; ingen ny poller i v2)",
+  "signals": ["feed_updated", "etag"],
+  "policy": {
+   "ttl_ms": null,
+   "conditional_request": true,
+   "etag_never_alone_as_version": true,
+   "unchanged_rule": "oförändrad feed-updated + oförändrat content hash ⇒ unchanged; ny signal ⇒ ny SourceVersion, aldrig tyst överskrivning"
+  }
+ },
+ "rights": {
+  "redistribution_allowed": false,
+  "restrictions": [
+   "Rättighetsrader bevarade ordagrant: Podnews '2026 Podnews LLC', Changelog 'All rights reserved', SR 'Copyright Sveriges Radio 2026. All rights reserved.'",
+   "podcast:license saknas (0/4 flöden); license projiceras som null, ingen licens infereras",
+   "Transcript-/chapters-artefakter är lokala experimentdata; ingen återpublicering av transkript",
+   "SR-villkor (https://sverigesradio.se/artikel/anvandarvillkor): feed-metadata och personligt lyssnande publiceras öppet; återdistribution av ljud/text kräver SR:s tillstånd — spåret lagrar endast metadata + en transcript-artefakt lokalt",
+   "ai_training: inget anspråk observerat i flödena; not_claimed_by_source"
+  ],
+  "license": null,
+  "license_source": "podcast:license-tag saknas på alla probade flöden",
+  "terms_url": "https://sverigesradio.se/artikel/anvandarvillkor",
+  "rights_status": "not_reviewed_discovery_only",
+  "ai_training": "not_claimed_by_source",
+  "robots_signals": [
+   "podnews.net: robots.txt konsulterad vid live-E2E (tillåtet); transcript-fetch nekad ⇒ typed blocker robots_disallow, ingen kringgång"
+  ],
+  "asr_opt_in": {
+   "allowed_scope": "endast svenska-podd-ASR-experimentet: EN whisper-1-transkription av ett kort svenskt klipp (≤4 min), totalt <$5, ägargodkänt (USDI_SPEC_v2 §9)",
+   "enabled": false,
+   "documented_in": "ADAPTER_PODCASTS.md + out/asr_probe.json (default false; körs aldrig implicit)"
+  }
+ },
+ "media_units": [
+  {
+   "unit_id": "mu-0000",
+   "kind": "subtitle_cue",
+   "start_ms": 660,
+   "end_ms": 4970,
+   "start": "00:00:00.660",
+   "end": "00:00:04.970",
+   "text": "From our free daily newsletter, the latest from podnews.net with",
+   "char_start": 0,
+   "char_end": 64,
+   "cue_hash": "b013dce0259d4d15618164ab37d4a066ed03bbe8070332b9ac5b34ad6276673e",
+   "locator": "chars:0-64",
+   "language": "en",
+   "properties": {}
+  }
+ ],
+ "text_units": [
+  {
+   "unit_id": "mu-0000.unit:0",
+   "span_id": "span:chars:0-64",
+   "start": 0,
+   "end": 64,
+   "quote": "From our free daily newsletter, the latest from podnews.net with",
+   "text_hash": "b013dce0259d4d15618164ab37d4a066ed03bbe8070332b9ac5b34ad6276673e",
+   "parent_id": "mu-0000",
+   "locator": "chars:0-64"
+  }
+ ],
+ "exact_provenance": {
+  "artifact_hash_matches_bytes": true,
+  "span_slice_matches_quote": true,
+  "hash_matches_quote": true,
+  "units_inside_span": true,
+  "units_cover_span_without_gap": true,
+  "verifier": "swe.usdi.span_projection.verify_document/v1 (regel 1–3) + verify_unit_coverage (regel 4–5)",
+  "verification_claim": "UNVERIFIED"
+ },
+ "blockers": [],
+ "cost": {
+  "incurred_usd": 0.0,
+  "reference_rows": [
+   {
+    "label": "whisper-1 referens sv-jordens-inre-06 (sv, 288.4 s ljud): 58 segment / 4057 tecken / $0.0288392",
+    "amount_usd": 0.0288392,
+    "source": "expansive_discovery/workstreams/asr_external/ASR_EXTERNAL.md (återanvänd referens, ej utförd)",
+    "executed": false
+   },
+   {
+    "label": "ASR-probe sv-rodeby (sv, 147.758 s, CC BY-SA 3.0) listpris whisper-1 $0.006/min ≈ $0.0147758",
+    "amount_usd": 0.0147758,
+    "source": "out/asr_probe.json (blockerad: ingen OPENAI_API_KEY i miljön; listpris noterat, ej fakturerat)",
+    "executed": false
+   }
+  ],
+  "note": "Live-E2E 2026-12-02: 3 gratis nätverksanrop (feed + robots.txt + 1 VTT-artefakt). Inga betalda anrop i detta slice; ASR-proben är opt-in och blockerad utan nyckel."
+ },
+ "trust": {
+  "experiment": "experiment_discovery_only",
+  "trust": "untrusted_discovery",
+  "claim_role": "discovery_hint",
+  "verification": "UNVERIFIED"
+ },
+ "boundary": {
+  "swe_generic_reused": [
+   "swe.graph_boundary capability-gate (UnsupportedCapabilityError)",
+   "swe.graph_operation operation-envelopp-mönster",
+   "swe.runtime host-paced re-drive (WorkflowRunner.run/.resume/resume_run)"
+  ],
+  "swe_generic_new": [
+   "swe.usdi.source_contract (SourceCapabilities/faser/SourceVersion/typed blocker)",
+   "swe.usdi.span_projection (SpanRef/TimeRange/§5-verifierare)",
+   "swe.usdi.source_subscription (versionssignaler/precedens)",
+   "swe.usdi.source_matrix (declared∩observed, per-version ledger)",
+   "swe.usdi.adapter (SourceAdapter-protokoll) + swe.usdi.run_usdi_e2e (harness)"
+  ],
+  "research_domain": [
+   "TextUnit/MediaUnit exakt schema §5 (start_ms/end_ms/char-offsets/text_hash/locator)",
+   "SourceVersion→OverGraph-projektion (HAS_VERSION)",
+   "per-källa rights/unsupported-tabeller + subscribe-policy + trust_status",
+   "källval + Tavily-as-hint"
+  ],
+  "graph_seam": "ProvenanceEnvelope {source_uri, locator, content_sha256, media_type, observed_at, properties} — domänfält via locator+properties",
+  "evidence_seam": "Provenance {source_id, locator, content_hash, retrieved_at_ms, provider} + source_metadata (license/rights/robots)"
+ }
+}
