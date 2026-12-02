@@ -1,0 +1,74 @@
+{
+  "artifact_id": "svt.KwqqzNn.sv",
+  "blockers": [],
+  "capabilities": [
+    "discovery",
+    "fetch",
+    "normalize",
+    "rights.geo_flag",
+    "rights.window",
+    "subtitle.discovery",
+    "subtitle.fetch.anon",
+    "version.signals",
+    "video.metadata"
+  ],
+  "elapsed_ms": 10436,
+  "error": null,
+  "format": "usdi.e2e_metrics/v1",
+  "phases": {
+    "discovery": {
+      "artifacts": 1,
+      "truncated": false,
+      "unsupported": [
+        "subtitle.fetch.video: video bytes are never fetched (videoReferences ignored)",
+        "subtitle.fetch.audio: no audio track fetch",
+        "duration_in_vtt: WebVTT carries no media duration (API contentDuration only)",
+        "published_iso: video API has no ISO publication timestamp (rights.validFrom only)",
+        "subtitle.auto_vs_manual: source does not unambiguously declare per-file provenance",
+        "speaker_diarization: no speaker ids (only <c.*> color classes)",
+        "redistribution: SVT Play terms forbid use outside SVT Play (redistribution_allowed=false)",
+        "ai_training: no (svtplay.se robots Content-Signal ai-train=no)"
+      ]
+    },
+    "fetch": {
+      "artifact_id": "svt.KwqqzNn.sv",
+      "bytes": 9792,
+      "content_sha256": "bfbaeb299e18c467ff5ddbe72219a62b89b67cd7763c73ba69a02b6e975a292f",
+      "media_type": "text/vtt",
+      "retrieved_at": "2026-12-02T22:35:23Z",
+      "signals": [
+        "etag:\"262d8d24a0d0a929220bea202160375a:1796249687.996525\"",
+        "last_modified:Wed, 02 Dec 2026 22:14:47 GMT",
+        "program_version_id:1415171-336A"
+      ]
+    },
+    "normalize": {
+      "artifact_id": "svt.KwqqzNn.sv",
+      "characters": 9608,
+      "spans": 60,
+      "unsupported": [
+        "subtitle.fetch.video: video bytes are never fetched (videoReferences ignored)",
+        "subtitle.fetch.audio: no audio track fetch",
+        "duration_in_vtt: WebVTT carries no media duration (API contentDuration only)",
+        "published_iso: video API has no ISO publication timestamp (rights.validFrom only)",
+        "subtitle.auto_vs_manual: source does not unambiguously declare per-file provenance",
+        "speaker_diarization: no speaker ids (only <c.*> color classes)",
+        "redistribution: SVT Play terms forbid use outside SVT Play (redistribution_allowed=false)",
+        "ai_training: no (svtplay.se robots Content-Signal ai-train=no)"
+      ]
+    }
+  },
+  "projected_envelopes": 60,
+  "source_id": "svt-play-vtt",
+  "spans_total": 60,
+  "spans_verified": 60,
+  "status": "ok",
+  "verification": {
+    "artifact_hash_matches_bytes": true,
+    "hash_matches_quote": true,
+    "span_slice_matches_quote": true,
+    "spans_total": 60,
+    "spans_verified": 60,
+    "verification_claim": "UNVERIFIED"
+  }
+}
