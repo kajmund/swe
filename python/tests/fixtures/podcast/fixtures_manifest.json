@@ -1,0 +1,14 @@
+{
+ "origin": "/Users/erikfremred/research-swe-experiments/worktrees/podcasts-transcripts/expansive_discovery/workstreams/podcasts_transcripts/out/raw/",
+ "origin_files": {
+  "feed_https_podnews_net_rss.xml": "podnews_feed.xml",
+  "feed_https_changelog_com_podcast_feed.xml": "changelog_feed.xml",
+  "transcript_https_podnews_net_audio_podnews261202_mp3_vtt": "podnews_transcript.vtt",
+  "chapters_https_changelog_com_podcast_693_chapters.json": "changelog_chapters.json"
+ },
+ "original_sha256": {
+  "podnews_feed.xml": "1433ab9c8cb513706012bc7037c3f88827d5a4d35b9138d9f9fd55618ac33e89",
+  "changelog_feed.xml": "b32e21058fd02ead908d357ae126a5d0063e6d40ab725ee60fc456b6cfaacf9f"
+ },
+ "note": "podnews_feed.xml and changelog_feed.xml are byte-identical prefixes of the preserved trace artifacts (first 20 / 15 <item> elements kept, then the original </channel></rss> tail), so feedparser projections and hashes of retained episodes match the verified trace. podnews_transcript.vtt and changelog_chapters.json are byte-identical full copies."
+}

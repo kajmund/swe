@@ -1,0 +1,23 @@
+{
+  "asset": {
+    "asset_id": "sv-rodeby",
+    "duration_s": 147.758,
+    "language": "sv",
+    "license": "CC BY-SA 3.0 (file); article text also CC BY-SA"
+  },
+  "blocker": {
+    "code": "edg.podcast.asr_blocker/v1:no_openai_api_key",
+    "message": "OPENAI_API_KEY is not present in the environment; the paid probe is refused. Set it and re-run with --execute to make the one owner-approved call."
+  },
+  "cost": {
+    "actual_usd": null,
+    "list_price_usd": 0.0,
+    "note": "no provider call made; list price shown for the refused call"
+  },
+  "executed": false,
+  "fabricated": false,
+  "format": "edg.podcast.asr_probe/v1",
+  "generated_at_utc": "2026-12-02T22:38:24Z",
+  "model": "whisper-1",
+  "status": "blocked"
+}

@@ -1,0 +1,59 @@
+{
+  "artifact_id": "transcript:https://podnews.net/update/acast-acquires-libsyn",
+  "blockers": [],
+  "capabilities": [
+    "discovery",
+    "feed.discovery",
+    "fetch",
+    "normalize",
+    "podcast.chapters",
+    "podcast.enclosure",
+    "podcast.guid",
+    "podcast.transcript",
+    "podcast.version"
+  ],
+  "elapsed_ms": 9105,
+  "error": null,
+  "format": "usdi.e2e_metrics/v1",
+  "phases": {
+    "discovery": {
+      "artifacts": 150,
+      "truncated": false,
+      "unsupported": [
+        "podcast.transcript: 1 episode(s) carry no podcast:transcript tag; coverage gap documented, never synthesized",
+        "podcast.license: 0/1 feeds carry podcast:license; feed-level rights preserved verbatim: '2026 Podnews LLC'",
+        "asr_fallback: unsupported (no synthesis, no paid fallback); ASR is a separate opt-in probe, see out/asr_probe.json"
+      ]
+    },
+    "fetch": {
+      "artifact_id": "transcript:https://podnews.net/update/acast-acquires-libsyn",
+      "bytes": 7174,
+      "content_sha256": "7aa9361d05b814c0f026d63cf1e95577aa7bed2218adc76994079b5533e76776",
+      "media_type": "text/vtt",
+      "retrieved_at": "2026-12-02T22:36:25Z",
+      "signals": [
+        "etag:\"b5a868247481a567b0d51a6af5a06a9a\"",
+        "feed_updated:Wed, 02 Dec 2026 11:00:15 +0000"
+      ]
+    },
+    "normalize": {
+      "artifact_id": "transcript:https://podnews.net/update/acast-acquires-libsyn",
+      "characters": 4124,
+      "spans": 95,
+      "unsupported": []
+    }
+  },
+  "projected_envelopes": 95,
+  "source_id": "rss_podcast",
+  "spans_total": 95,
+  "spans_verified": 95,
+  "status": "ok",
+  "verification": {
+    "artifact_hash_matches_bytes": true,
+    "hash_matches_quote": true,
+    "span_slice_matches_quote": true,
+    "spans_total": 95,
+    "spans_verified": 95,
+    "verification_claim": "UNVERIFIED"
+  }
+}
