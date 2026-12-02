@@ -1,0 +1,1496 @@
+"""Observable, journaled graph operations over the generic graph boundary.
+
+This module owns one versioned operation, ``graph.map_candidates.v1``.  It is
+the SWE-side execution envelope around a working graph: it validates inputs,
+checks authorization and capability, meters a host budget, appends a durable
+mark before the adapter call, records the exact result and ordered execution
+events, and replays a recorded result without touching the adapter again.
+
+The graph backend is always the merged :class:`swe.graph_boundary.GraphBoundary`.
+OverGraph and Traverse stay adapters supplied by the host; this module imports
+neither.  There is no GUI here, no second ledger, and no new runtime: events use
+the existing ``GraphBoundary`` and ``RuntimeBudget`` contracts, and the optional
+``RunStoreOperationJournal`` reuses an existing ``RunStore`` journal under a
+separate namespace so it never mixes with the runtime's journal v1 event list.
+
+``OperationEnvelope.auth_scope`` is asserted by the trusted host layer that
+builds the envelope.  This module enforces that the asserted scope is in the
+runner's allowed set; it is not an authentication mechanism.  An optional event
+sink is observability only: a sink failure is recorded on the runner and never
+changes the operation's journal or budget state.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Protocol
+
+from swe.budget import (
+    BudgetError,
+    BudgetExceeded,
+    BudgetOutcome,
+    BudgetRequest,
+    BudgetReservation,
+    RuntimeBudget,
+)
+from swe.canonicalize import sha256_hex
+from swe.graph_boundary import (
+    MAX_LIMIT,
+    GraphBoundary,
+    NodePattern,
+    PropertyFilter,
+    UnsupportedCapabilityError,
+)
+from swe.runtime_errors import SweRuntimeError
+from swe.runtime_thaw import thaw_json
+from swe.runtime_validate import is_json_value
+
+OPERATION_NAME = "graph.map_candidates"
+OPERATION_VERSION = 1
+OPERATION_ID = f"{OPERATION_NAME}.v{OPERATION_VERSION}"
+
+#: Journal field that stores the operation idempotency key in a ``RunStore``.
+JOURNAL_KEY_FIELD = "idempotency_key"
+
+#: Suffix for the operation's own RunStore journal namespace.  Operation events
+#: must never enter the runtime's journal v1 list, whose vocabulary is closed.
+GRAPH_OPERATION_JOURNAL_NAMESPACE = "graph_operation"
+
+#: Execution event kinds.  ``result`` is the replay commit point; ``completed``
+#: follows settlement so a GUI can show the operation as fully closed.
+EVENT_AUTHORIZED = "authorized"
+EVENT_AUTHORIZATION_DENIED = "authorization_denied"
+EVENT_GRAPH_MISMATCH = "graph_mismatch"
+EVENT_BUDGET_RESERVED = "budget_reserved"
+EVENT_BUDGET_FREE = "budget_free"
+EVENT_BUDGET_REFUSED = "budget_refused"
+EVENT_BUDGET_SETTLED = "budget_settled"
+EVENT_BUDGET_FAILED = "budget_failed"
+EVENT_STARTED = "started"
+EVENT_ADAPTER_COMPLETED = "adapter_completed"
+EVENT_ADAPTER_FAILED = "adapter_failed"
+EVENT_CAPABILITY_MISMATCH = "capability_mismatch"
+EVENT_CANCELLED = "cancelled"
+EVENT_RESULT = "result"
+EVENT_COMPLETED = "completed"
+
+_POST_START_EVENTS = frozenset(
+    {
+        EVENT_ADAPTER_COMPLETED,
+        EVENT_ADAPTER_FAILED,
+        EVENT_BUDGET_SETTLED,
+        EVENT_BUDGET_FAILED,
+        EVENT_RESULT,
+        EVENT_COMPLETED,
+    }
+)
+_INPUT_FIELDS = frozenset(
+    {"graph_id", "candidate_ids", "candidate_field", "kinds", "limit"}
+)
+_RESULT_FIELDS = frozenset(
+    {"graph_id", "candidate_ids", "matches", "unmatched", "returned_nodes", "pages"}
+)
+_MATCH_FIELDS = frozenset({"candidate_id", "node_ids"})
+
+
+class GraphOperationError(SweRuntimeError):
+    """Base error for the graph-operation envelope."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "graph_operation",
+        path: str = "",
+    ) -> None:
+        super().__init__(message, kind=kind, path=path)
+
+
+class OperationInputError(GraphOperationError):
+    """The operation inputs or a recorded value are malformed."""
+
+    def __init__(self, message: str, *, path: str = "inputs") -> None:
+        super().__init__(message, kind="input", path=path)
+
+
+class OperationUnsupportedError(GraphOperationError):
+    """The envelope names an operation/version this module does not implement."""
+
+    def __init__(self, message: str, *, path: str = "operation") -> None:
+        super().__init__(message, kind="unsupported", path=path)
+
+
+class OperationAuthorizationError(GraphOperationError):
+    """The caller's authorization scope is not allowed to run the operation."""
+
+    def __init__(self, message: str, *, path: str = "auth_scope") -> None:
+        super().__init__(message, kind="authorization", path=path)
+
+
+class OperationGraphMismatchError(GraphOperationError):
+    """The envelope names a graph the open boundary is not querying."""
+
+    def __init__(self, message: str, *, path: str = "graph_id") -> None:
+        super().__init__(message, kind="graph", path=path)
+
+
+class OperationCapabilityError(UnsupportedCapabilityError, GraphOperationError):
+    """The adapter lacks a capability the operation requires.
+
+    It is both a graph-boundary capability error and a graph-operation error,
+    so callers at either layer catch it.  The adapter is never called without
+    the capability and there is no fallback.
+    """
+
+    def __init__(
+        self,
+        capability: str,
+        *,
+        adapter: str,
+        operation: str = OPERATION_NAME,
+    ) -> None:
+        UnsupportedCapabilityError.__init__(self, capability, adapter=adapter)
+        self.kind = "capability"
+        self.path = ""
+        self.operation = operation
+
+
+class OperationCancelled(GraphOperationError):
+    """Cooperative cancellation was observable before the adapter effect."""
+
+    def __init__(
+        self, message: str = "graph operation cancelled", *, path: str = ""
+    ) -> None:
+        super().__init__(message, kind="cancelled", path=path)
+
+
+class OperationReplayError(GraphOperationError):
+    """A recorded effect has no result, or its result cannot be replayed."""
+
+    def __init__(self, message: str, *, path: str = "journal") -> None:
+        super().__init__(message, kind="replay", path=path)
+
+
+class OperationJournalError(GraphOperationError):
+    """The append-before-effect journal could not be read or written."""
+
+    def __init__(self, message: str, *, path: str = "journal") -> None:
+        super().__init__(message, kind="journal", path=path)
+
+
+class OperationLimitError(GraphOperationError):
+    """Pagination did not finish inside the operation's bounded page count."""
+
+    def __init__(self, message: str, *, path: str = "pages") -> None:
+        super().__init__(message, kind="limit", path=path)
+
+
+class OperationAdapterError(GraphOperationError):
+    """The adapter returned a value that violates the operation contract."""
+
+    def __init__(self, message: str, *, path: str = "adapter") -> None:
+        super().__init__(message, kind="adapter", path=path)
+
+
+class OperationBudgetRefused(BudgetExceeded):
+    """The operation budget is exhausted or outside the envelope authorization."""
+
+    def __init__(self, message: str, *, path: str = "budget") -> None:
+        super().__init__(message, path=path)
+
+
+def _require_text(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise OperationInputError(
+            f"{field_name} must be a non-empty string", path=field_name
+        )
+    return value
+
+
+def _require_int(value: object, field_name: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise OperationInputError(
+            f"{field_name} must be an integer >= {minimum}", path=field_name
+        )
+    return value
+
+
+def _require_json(value: object, field_name: str) -> Any:
+    try:
+        if not is_json_value(value):
+            raise OperationInputError(
+                f"{field_name} must be a JSON value", path=field_name
+            )
+    except RecursionError as exc:
+        raise OperationInputError(
+            f"{field_name} is too deeply nested", path=field_name
+        ) from exc
+    return thaw_json(value)
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {str(key): _freeze(item) for key, item in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def _freeze_mapping(value: Mapping[str, Any], field_name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise OperationInputError(f"{field_name} must be a mapping", path=field_name)
+    return _freeze(dict(value))
+
+
+def _names(value: object, field_name: str) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise OperationInputError(
+            f"{field_name} must be a sequence of strings", path=field_name
+        )
+    return tuple(sorted({_require_text(item, field_name) for item in value}))
+
+
+@dataclass(frozen=True, slots=True)
+class OperationBudget:
+    """Budget authorization carried by the envelope.
+
+    ``account`` must match the runner's :class:`RuntimeBudget`.  ``limit_milli``
+    is an optional envelope ceiling: a policy reservation above it is released
+    before the adapter is called and refused.
+    """
+
+    account: str
+    limit_milli: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "account", _require_text(self.account, "account"))
+        if self.limit_milli is not None:
+            object.__setattr__(
+                self,
+                "limit_milli",
+                _require_int(self.limit_milli, "limit_milli", minimum=0),
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {"account": self.account, "limit_milli": self.limit_milli}
+
+    @classmethod
+    def from_json(cls, value: object) -> OperationBudget:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("budget must be a mapping", path="budget")
+        unknown = set(value) - {"account", "limit_milli"}
+        if unknown:
+            raise OperationInputError(
+                f"budget has unknown fields: {sorted(unknown)}", path="budget"
+            )
+        return cls(
+            account=value.get("account"),  # type: ignore[arg-type]
+            limit_milli=value.get("limit_milli"),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MapCandidatesInputs:
+    """Inputs for ``graph.map_candidates.v1``.
+
+    Candidate ids are matched against the node property ``candidate_field``.
+    ``kinds`` is an inclusion filter.  ``limit`` bounds one adapter page; a
+    larger result is read through the boundary's opaque pagination cursor.
+    """
+
+    graph_id: str
+    candidate_ids: tuple[str, ...]
+    candidate_field: str = "candidate_id"
+    kinds: tuple[str, ...] = ()
+    limit: int = 100
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(
+            self, "candidate_ids", _names(self.candidate_ids, "candidate_ids")
+        )
+        object.__setattr__(
+            self,
+            "candidate_field",
+            _require_text(self.candidate_field, "candidate_field"),
+        )
+        object.__setattr__(self, "kinds", _names(self.kinds, "kinds"))
+        _require_int(self.limit, "limit", minimum=1)
+        if self.limit > MAX_LIMIT:
+            raise OperationInputError(
+                f"limit must be at most {MAX_LIMIT}", path="limit"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "candidate_ids": list(self.candidate_ids),
+            "candidate_field": self.candidate_field,
+            "kinds": list(self.kinds),
+            "limit": self.limit,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> MapCandidatesInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "candidate_ids"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            candidate_ids=value["candidate_ids"],  # type: ignore[arg-type]
+            candidate_field=value.get("candidate_field", "candidate_id"),  # type: ignore[arg-type]
+            kinds=value.get("kinds", ()),  # type: ignore[arg-type]
+            limit=value.get("limit", 100),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateMatch:
+    """One candidate id and the ordered graph node ids it resolves to."""
+
+    candidate_id: str
+    node_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "candidate_id", _require_text(self.candidate_id, "candidate_id")
+        )
+        node_ids = tuple(self.node_ids)
+        if not node_ids:
+            raise OperationInputError(
+                "a candidate match requires at least one node id", path="matches"
+            )
+        for node_id in node_ids:
+            _require_text(node_id, "node_ids")
+        object.__setattr__(self, "node_ids", tuple(sorted(set(node_ids))))
+
+    def to_json(self) -> dict[str, Any]:
+        return {"candidate_id": self.candidate_id, "node_ids": list(self.node_ids)}
+
+    @classmethod
+    def from_json(cls, value: object) -> CandidateMatch:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("a match must be a mapping", path="matches")
+        if set(value) - _MATCH_FIELDS:
+            raise OperationInputError(
+                "a match has unknown fields", path="matches"
+            )
+        node_ids = value.get("node_ids")
+        if isinstance(node_ids, str) or not isinstance(node_ids, Sequence):
+            raise OperationInputError(
+                "a match requires a node_ids sequence", path="matches"
+            )
+        return cls(
+            candidate_id=value.get("candidate_id"),  # type: ignore[arg-type]
+            node_ids=tuple(node_ids),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MapCandidatesResult:
+    """Exact, JSON-serializable result of one candidate mapping."""
+
+    graph_id: str
+    candidate_ids: tuple[str, ...]
+    matches: tuple[CandidateMatch, ...]
+    unmatched: tuple[str, ...]
+    returned_nodes: int
+    pages: int = 1
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(
+            self, "candidate_ids", _names(self.candidate_ids, "candidate_ids")
+        )
+        object.__setattr__(self, "matches", tuple(self.matches))
+        object.__setattr__(
+            self, "unmatched", _names(self.unmatched, "unmatched")
+        )
+        _require_int(self.returned_nodes, "returned_nodes", minimum=0)
+        _require_int(self.pages, "pages", minimum=1)
+        candidate_set = set(self.candidate_ids)
+        matched_ids = [match.candidate_id for match in self.matches]
+        if len(set(matched_ids)) != len(matched_ids):
+            raise OperationInputError("matches repeat a candidate id", path="matches")
+        if set(matched_ids) & set(self.unmatched):
+            raise OperationInputError(
+                "a candidate is both matched and unmatched", path="matches"
+            )
+        if set(matched_ids) | set(self.unmatched) != candidate_set:
+            raise OperationInputError(
+                "matches and unmatched must partition candidate_ids", path="matches"
+            )
+
+    @property
+    def mapping(self) -> Mapping[str, tuple[str, ...]]:
+        return MappingProxyType(
+            {match.candidate_id: match.node_ids for match in self.matches}
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "candidate_ids": list(self.candidate_ids),
+            "matches": [match.to_json() for match in self.matches],
+            "unmatched": list(self.unmatched),
+            "returned_nodes": self.returned_nodes,
+            "pages": self.pages,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> MapCandidatesResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - _RESULT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = _RESULT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        matches = value["matches"]
+        if isinstance(matches, str) or not isinstance(matches, Sequence):
+            raise OperationInputError("matches must be a sequence", path="matches")
+        unmatched = value["unmatched"]
+        if isinstance(unmatched, str) or not isinstance(unmatched, Sequence):
+            raise OperationInputError(
+                "unmatched must be a sequence", path="unmatched"
+            )
+        candidate_ids = value["candidate_ids"]
+        if isinstance(candidate_ids, str) or not isinstance(
+            candidate_ids, Sequence
+        ):
+            raise OperationInputError(
+                "candidate_ids must be a sequence", path="candidate_ids"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            candidate_ids=tuple(candidate_ids),
+            matches=tuple(CandidateMatch.from_json(item) for item in matches),
+            unmatched=tuple(unmatched),
+            returned_nodes=value["returned_nodes"],  # type: ignore[arg-type]
+            pages=value["pages"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OperationEnvelope:
+    """Observable identity and inputs for one operation invocation.
+
+    The idempotency key names the logical delivery
+    (``operation/version/run/invocation/auth_scope``).  Inputs are recorded
+    separately on the result marker and must match exactly on replay; a
+    different input under the same key fails closed instead of running twice.
+    """
+
+    inputs: Mapping[str, Any] | MapCandidatesInputs
+    auth_scope: str
+    run_id: str
+    invocation_id: str
+    name: str = OPERATION_NAME
+    version: int = OPERATION_VERSION
+    budget: OperationBudget | Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", _require_text(self.name, "name"))
+        if (
+            isinstance(self.version, bool)
+            or not isinstance(self.version, int)
+            or self.name != OPERATION_NAME
+            or self.version != OPERATION_VERSION
+        ):
+            raise OperationUnsupportedError(
+                f"only {OPERATION_ID} is implemented, "
+                f"got {self.name}.v{self.version}"
+            )
+        object.__setattr__(
+            self, "auth_scope", _require_text(self.auth_scope, "auth_scope")
+        )
+        object.__setattr__(
+            self, "run_id", _require_text(self.run_id, "run_id")
+        )
+        object.__setattr__(
+            self,
+            "invocation_id",
+            _require_text(self.invocation_id, "invocation_id"),
+        )
+        parsed = self.parsed_inputs
+        object.__setattr__(
+            self, "inputs", _freeze_mapping(parsed.to_json(), "inputs")
+        )
+        if isinstance(self.budget, Mapping):
+            object.__setattr__(
+                self, "budget", OperationBudget.from_json(self.budget)
+            )
+        elif self.budget is not None and not isinstance(
+            self.budget, OperationBudget
+        ):
+            raise OperationInputError(
+                "budget must be an OperationBudget or mapping", path="budget"
+            )
+
+    @property
+    def parsed_inputs(self) -> MapCandidatesInputs:
+        inputs = self.inputs
+        if isinstance(inputs, MapCandidatesInputs):
+            return inputs
+        return MapCandidatesInputs.from_json(thaw_json(inputs))
+
+    @property
+    def operation(self) -> str:
+        return f"{self.name}.v{self.version}"
+
+    @property
+    def input_digest(self) -> str:
+        return sha256_hex(thaw_json(self.inputs))
+
+    @property
+    def idempotency_key(self) -> str:
+        return sha256_hex(
+            {
+                "operation": self.operation,
+                "run_id": self.run_id,
+                "invocation_id": self.invocation_id,
+                "auth_scope": self.auth_scope,
+            }
+        )
+
+    @classmethod
+    def map_candidates(
+        cls,
+        inputs: MapCandidatesInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        budget = (
+            self.budget.to_json()
+            if isinstance(self.budget, OperationBudget)
+            else None
+        )
+        return {
+            "name": self.name,
+            "version": self.version,
+            "operation": self.operation,
+            "inputs": thaw_json(self.inputs),
+            "auth_scope": self.auth_scope,
+            "run_id": self.run_id,
+            "invocation_id": self.invocation_id,
+            "idempotency_key": self.idempotency_key,
+            "input_digest": self.input_digest,
+            "budget": budget,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class OperationEvent:
+    """One ordered execution event suitable for a future GUI event stream."""
+
+    sequence: int
+    kind: str
+    operation: str
+    run_id: str
+    invocation_id: str
+    auth_scope: str
+    ok: bool = True
+    error: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_int(self.sequence, "sequence", minimum=0)
+        _require_text(self.kind, "kind")
+        _require_text(self.operation, "operation")
+        _require_text(self.run_id, "run_id")
+        _require_text(self.invocation_id, "invocation_id")
+        _require_text(self.auth_scope, "auth_scope")
+        if not isinstance(self.ok, bool):
+            raise OperationInputError("ok must be a boolean", path="ok")
+        if self.error is not None and not isinstance(self.error, str):
+            raise OperationInputError(
+                "error must be a string or None", path="error"
+            )
+        if not isinstance(self.metadata, Mapping):
+            raise OperationInputError("metadata must be a mapping", path="metadata")
+        if any(not isinstance(key, str) for key in self.metadata):
+            raise OperationInputError(
+                "metadata keys must be strings", path="metadata"
+            )
+        _require_json(dict(self.metadata), "metadata")
+        object.__setattr__(
+            self, "metadata", _freeze_mapping(dict(self.metadata), "metadata")
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "sequence": self.sequence,
+            "kind": self.kind,
+            "operation": self.operation,
+            "run_id": self.run_id,
+            "invocation_id": self.invocation_id,
+            "auth_scope": self.auth_scope,
+            "ok": self.ok,
+            "error": self.error,
+            "metadata": thaw_json(self.metadata),
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> OperationEvent:
+        if not isinstance(value, Mapping):
+            raise OperationJournalError("journal event must be a mapping")
+        required = {
+            "sequence",
+            "kind",
+            "operation",
+            "run_id",
+            "invocation_id",
+            "auth_scope",
+        }
+        missing = required - set(value)
+        if missing:
+            raise OperationJournalError(
+                f"journal event is missing fields: {sorted(missing)}"
+            )
+        return cls(
+            sequence=value["sequence"],  # type: ignore[arg-type]
+            kind=value["kind"],  # type: ignore[arg-type]
+            operation=value["operation"],  # type: ignore[arg-type]
+            run_id=value["run_id"],  # type: ignore[arg-type]
+            invocation_id=value["invocation_id"],  # type: ignore[arg-type]
+            auth_scope=value["auth_scope"],  # type: ignore[arg-type]
+            ok=value.get("ok", True),  # type: ignore[arg-type]
+            error=value.get("error"),  # type: ignore[arg-type]
+            metadata=value.get("metadata") or {},  # type: ignore[arg-type]
+        )
+
+
+class OperationEventSink(Protocol):
+    """Receives one execution event per appended journal event."""
+
+    def emit(self, event: OperationEvent) -> None: ...
+
+
+class MemoryOperationEventSink:
+    """Reference sink for tests and future GUI scaffolding."""
+
+    def __init__(self) -> None:
+        self.events: list[OperationEvent] = []
+
+    def emit(self, event: OperationEvent) -> None:
+        self.events.append(event)
+
+
+class OperationJournal(Protocol):
+    """Append-only, idempotency-keyed journal for operation events."""
+
+    async def append(self, key: str, event: Mapping[str, Any]) -> None: ...
+
+    async def read(self, key: str) -> list[dict[str, Any]]: ...
+
+
+class MemoryOperationJournal:
+    """In-process reference journal; tests only, not a durable store."""
+
+    def __init__(self) -> None:
+        self._events: dict[str, list[dict[str, Any]]] = {}
+
+    async def append(self, key: str, event: Mapping[str, Any]) -> None:
+        if not isinstance(key, str) or not key:
+            raise OperationJournalError("journal key must be a non-empty string")
+        stored = thaw_json(dict(event))
+        self._events.setdefault(key, []).append(stored)
+
+    async def read(self, key: str) -> list[dict[str, Any]]:
+        return [thaw_json(event) for event in self._events.get(key, ())]
+
+    async def events(self, key: str) -> list[dict[str, Any]]:
+        return await self.read(key)
+
+    def keys(self) -> tuple[str, ...]:
+        return tuple(sorted(self._events))
+
+
+class RunStoreOperationJournal:
+    """Operation journal over a namespaced ``RunStore`` journal list.
+
+    It adds no store, but it does add a namespace.  Operation events use their
+    own ``<run_id>:graph_operation`` journal key so ``RunStore.load_journal``
+    for the runtime's run id never returns them.  Mixing these event kinds into
+    the runtime's closed journal v1 vocabulary would make the next
+    ``WorkflowRunner.resume`` fail closed.  A host must serialize appends for
+    one namespaced run; the journal API is append-only per key.
+    """
+
+    def __init__(
+        self,
+        store: Any,
+        run_id: str,
+        *,
+        namespace: str = GRAPH_OPERATION_JOURNAL_NAMESPACE,
+    ) -> None:
+        if not callable(getattr(store, "save_journal", None)) or not callable(
+            getattr(store, "load_journal", None)
+        ):
+            raise OperationJournalError(
+                "RunStore must implement save_journal/load_journal"
+            )
+        run_id = _require_text(run_id, "run_id")
+        namespace = _require_text(namespace, "namespace")
+        self._store = store
+        self._journal_run_id = f"{run_id}:{namespace}"
+        self._key_field = JOURNAL_KEY_FIELD
+
+    @property
+    def journal_run_id(self) -> str:
+        """The namespaced RunStore journal key used for operation events."""
+
+        return self._journal_run_id
+
+    async def append(self, key: str, event: Mapping[str, Any]) -> None:
+        events = await self._store.load_journal(self._journal_run_id)
+        stored = thaw_json(dict(event))
+        stored[self._key_field] = key
+        events.append(stored)
+        await self._store.save_journal(self._journal_run_id, events)
+
+    async def read(self, key: str) -> list[dict[str, Any]]:
+        events = await self._store.load_journal(self._journal_run_id)
+        return [
+            thaw_json(event)
+            for event in events
+            if str(event.get(self._key_field, "")) == key
+        ]
+
+
+@dataclass(frozen=True, slots=True)
+class OperationResult:
+    """Recorded outcome of one operation invocation."""
+
+    operation: str
+    version: int
+    idempotency_key: str
+    run_id: str
+    invocation_id: str
+    auth_scope: str
+    value: MapCandidatesResult
+    events: tuple[OperationEvent, ...]
+    replayed: bool = False
+    budget_spent_milli: int | None = None
+    ok: bool = True
+
+    @property
+    def graph_id(self) -> str:
+        return self.value.graph_id
+
+    @property
+    def mapping(self) -> Mapping[str, tuple[str, ...]]:
+        return self.value.mapping
+
+
+class GraphOperationRunner:
+    """Execute ``graph.map_candidates.v1`` through a merged ``GraphBoundary``.
+
+    Order is part of the contract: authorize, replay when a result marker exists,
+    preflight capability, reserve budget, append ``started`` before the adapter,
+    call the adapter, record the exact result, then settle budget.  A recorded
+    ``started`` without ``result`` fails closed on replay; the adapter is never
+    re-run to discover what happened.
+    """
+
+    def __init__(
+        self,
+        boundary: GraphBoundary,
+        *,
+        journal: OperationJournal,
+        authorized_scopes: Collection[str],
+        budget: RuntimeBudget | None = None,
+        events: OperationEventSink | None = None,
+        max_pages: int = 100,
+    ) -> None:
+        if not isinstance(boundary, GraphBoundary):
+            raise TypeError("boundary must be a GraphBoundary")
+        if isinstance(authorized_scopes, str) or not isinstance(
+            authorized_scopes, Collection
+        ):
+            raise OperationAuthorizationError(
+                "authorized_scopes must be a collection of scope strings"
+            )
+        scopes = frozenset(
+            _require_text(scope, "authorized_scopes")
+            for scope in authorized_scopes
+        )
+        if not scopes:
+            raise OperationAuthorizationError(
+                "authorized_scopes must not be empty"
+            )
+        _require_int(max_pages, "max_pages", minimum=1)
+        self._boundary = boundary
+        self._journal = journal
+        self._authorized_scopes = scopes
+        self._budget = budget
+        self._events = events
+        self._max_pages = max_pages
+        # Sink failures are observability loss, not operation failures.
+        self._sink_errors: list[tuple[OperationEvent, BaseException]] = []
+
+    @property
+    def boundary(self) -> GraphBoundary:
+        return self._boundary
+
+    @property
+    def sink_errors(self) -> tuple[BaseException, ...]:
+        """Event-sink failures observed so far; they never change execution."""
+
+        return tuple(error for _, error in self._sink_errors)
+
+    async def run(
+        self,
+        envelope: OperationEnvelope,
+        *,
+        cancel: asyncio.Event | None = None,
+    ) -> OperationResult:
+        return await self.execute(envelope, cancel=cancel)
+
+    async def execute(
+        self,
+        envelope: OperationEnvelope,
+        *,
+        cancel: asyncio.Event | None = None,
+    ) -> OperationResult:
+        if not isinstance(envelope, OperationEnvelope):
+            raise TypeError("envelope must be an OperationEnvelope")
+        key = envelope.idempotency_key
+        recorded = await self._read(key)
+        recorded_events = tuple(self._parse_event(event) for event in recorded)
+
+        # Authorization is checked before replay so a different scope can never
+        # read a recorded result by reusing a run/invocation id.
+        if envelope.auth_scope not in self._authorized_scopes:
+            await self._append(
+                key,
+                self._event(
+                    len(recorded_events),
+                    EVENT_AUTHORIZATION_DENIED,
+                    envelope,
+                    ok=False,
+                    error=f"scope {envelope.auth_scope!r} is not authorized",
+                ),
+            )
+            raise OperationAuthorizationError(
+                f"scope {envelope.auth_scope!r} is not authorized for "
+                f"{envelope.operation}"
+            )
+
+        result_event = next(
+            (event for event in recorded_events if event.kind == EVENT_RESULT),
+            None,
+        )
+        if result_event is not None:
+            return self._replay(envelope, key, recorded_events, result_event)
+        if any(event.kind == EVENT_STARTED for event in recorded_events):
+            raise OperationReplayError(
+                f"operation {envelope.operation!r} started but has no recorded "
+                "result; refusing to re-run the adapter"
+            )
+        if any(event.kind in _POST_START_EVENTS for event in recorded_events):
+            raise OperationReplayError(
+                "journal has post-start events without a start/result marker"
+            )
+
+        expected_graph = envelope.parsed_inputs.graph_id
+        if self._boundary.graph_id != expected_graph:
+            error = OperationGraphMismatchError(
+                f"envelope graph {expected_graph!r} is not the open boundary "
+                f"graph {self._boundary.graph_id!r}"
+            )
+            await self._append(
+                key,
+                self._event(
+                    len(recorded_events),
+                    EVENT_GRAPH_MISMATCH,
+                    envelope,
+                    ok=False,
+                    error=str(error),
+                ),
+            )
+            raise error
+
+        # This operation is multi-page by design.  Both capabilities are
+        # required before ``started`` so a page boundary cannot burn a key.
+        for capability in ("query", "pagination"):
+            if not self._boundary.capabilities.supports(capability):
+                error = OperationCapabilityError(
+                    capability, adapter=self._boundary.adapter.name
+                )
+                await self._append(
+                    key,
+                    self._event(
+                        len(recorded_events),
+                        EVENT_CAPABILITY_MISMATCH,
+                        envelope,
+                        ok=False,
+                        error=str(error),
+                        metadata={"capability": capability},
+                    ),
+                )
+                raise error
+
+        if cancel is not None and cancel.is_set():
+            await self._append(
+                key,
+                self._event(
+                    len(recorded_events),
+                    EVENT_CANCELLED,
+                    envelope,
+                    ok=False,
+                    error="cancelled before dispatch",
+                ),
+            )
+            raise OperationCancelled()
+
+        events = list(recorded_events)
+
+        async def record(
+            kind: str,
+            *,
+            ok: bool = True,
+            error: str | None = None,
+            metadata: Mapping[str, Any] | None = None,
+        ) -> OperationEvent:
+            event = self._event(
+                len(events),
+                kind,
+                envelope,
+                ok=ok,
+                error=error,
+                metadata=metadata,
+            )
+            await self._append(key, event)
+            events.append(event)
+            return event
+
+        await record(EVENT_AUTHORIZED, metadata={"operation": envelope.operation})
+
+        reservation: BudgetReservation | None = None
+        budget_account: str | None = None
+        started = False
+        starting_effect = False
+        try:
+            if self._budget is not None or envelope.budget is not None:
+                if self._budget is None or envelope.budget is None:
+                    await record(
+                        EVENT_BUDGET_REFUSED,
+                        ok=False,
+                        error="both the envelope budget and the runner budget are required",
+                    )
+                    raise OperationBudgetRefused(
+                        "graph operations require an envelope budget and a runtime budget"
+                    )
+                if envelope.budget.account != self._budget.account:
+                    await record(
+                        EVENT_BUDGET_REFUSED,
+                        ok=False,
+                        error="budget account does not match the runner account",
+                    )
+                    raise OperationAuthorizationError(
+                        f"budget account {envelope.budget.account!r} does not match "
+                        f"runner account {self._budget.account!r}",
+                        path="budget.account",
+                    )
+                budget_account = envelope.budget.account
+                request = BudgetRequest(
+                    run_id=envelope.run_id,
+                    invocation_id=envelope.invocation_id,
+                    node_id=envelope.operation,
+                    kind="graph_operation",
+                    name=envelope.operation,
+                    input=thaw_json(envelope.inputs),
+                )
+                try:
+                    reservation = self._budget.reserve(request)
+                except BudgetError as exc:
+                    await record(EVENT_BUDGET_REFUSED, ok=False, error=str(exc))
+                    raise
+                if reservation is None:
+                    await record(
+                        EVENT_BUDGET_FREE, metadata={"account": budget_account}
+                    )
+                else:
+                    if (
+                        envelope.budget.limit_milli is not None
+                        and reservation.reserved_milli
+                        > envelope.budget.limit_milli
+                    ):
+                        await record(
+                            EVENT_BUDGET_REFUSED,
+                            ok=False,
+                            error="reservation exceeds the envelope budget limit",
+                        )
+                        raise OperationBudgetRefused(
+                            f"reservation {reservation.reserved_milli} exceeds "
+                            f"envelope limit {envelope.budget.limit_milli}"
+                        )
+                    await record(
+                        EVENT_BUDGET_RESERVED,
+                        metadata={
+                            "account": budget_account,
+                            "amount_milli": reservation.reserved_milli,
+                        },
+                    )
+
+            if cancel is not None and cancel.is_set():
+                await record(
+                    EVENT_CANCELLED,
+                    ok=False,
+                    error="cancelled before the adapter effect",
+                )
+                raise OperationCancelled()
+
+            starting_effect = True
+            await record(
+                EVENT_STARTED,
+                metadata={"input_digest": envelope.input_digest},
+            )
+            started = True
+            starting_effect = False
+        except BaseException as exc:
+            # ``CancelledError`` is a BaseException.  No hold may be left as an
+            # invisible RESERVED.  Before the started append is known to have
+            # committed, release the unused hold; while it may have committed,
+            # keep it pending for host reconciliation.
+            if reservation is not None and self._budget is not None:
+                if starting_effect:
+                    self._budget.mark_pending(reservation)
+                else:
+                    try:
+                        self._budget.release(reservation)
+                    except Exception as release_error:  # noqa: BLE001
+                        exc.add_note(
+                            f"budget release failed: {release_error}"
+                        )
+            raise
+        settled = False
+        try:
+            try:
+                value = await self._map_candidates(envelope.parsed_inputs)
+            except asyncio.CancelledError as exc:
+                await self._record_cancelled_safely(key, record, exc)
+                if reservation is not None and self._budget is not None:
+                    self._budget.mark_pending(reservation)
+                settled = True
+                raise
+            except OperationCancelled as exc:
+                await record(EVENT_CANCELLED, ok=False, error=str(exc))
+                if reservation is not None and self._budget is not None:
+                    self._budget.mark_pending(reservation)
+                settled = True
+                raise
+            except UnsupportedCapabilityError as exc:
+                await record(
+                    EVENT_CAPABILITY_MISMATCH,
+                    ok=False,
+                    error=str(exc),
+                    metadata={"capability": exc.capability},
+                )
+                await self._settle_failure(reservation, exc)
+                settled = True
+                raise OperationCapabilityError(
+                    exc.capability, adapter=exc.adapter
+                ) from exc
+            except Exception as exc:
+                await record(
+                    EVENT_ADAPTER_FAILED, ok=False, error=_describe(exc)
+                )
+                await self._settle_failure(reservation, exc)
+                settled = True
+                raise
+
+            await record(
+                EVENT_ADAPTER_COMPLETED,
+                metadata={
+                    "returned_nodes": value.returned_nodes,
+                    "pages": value.pages,
+                },
+            )
+            # Record the exact result before settlement: the adapter effect is
+            # the thing replay must never repeat, even if metering then fails.
+            await record(
+                EVENT_RESULT,
+                metadata={
+                    "value": value.to_json(),
+                    "input_digest": envelope.input_digest,
+                    "auth_scope": envelope.auth_scope,
+                },
+            )
+
+            spent: int | None = None
+            settlement_error: Exception | None = None
+            if reservation is not None and self._budget is not None:
+                try:
+                    self._budget.settle(
+                        reservation,
+                        BudgetOutcome(ok=True, value=value.to_json()),
+                    )
+                except Exception as exc:  # noqa: BLE001 - result already committed
+                    settlement_error = exc
+                    settled = True
+                    await record(
+                        EVENT_BUDGET_FAILED, ok=False, error=_describe(exc)
+                    )
+                else:
+                    spent = reservation.spent_milli
+                    settled = True
+                    await record(
+                        EVENT_BUDGET_SETTLED,
+                        metadata={
+                            "account": budget_account,
+                            "spent_milli": spent,
+                        },
+                    )
+            if settlement_error is None:
+                await record(
+                    EVENT_COMPLETED, metadata={"budget_spent_milli": spent}
+                )
+
+            result = OperationResult(
+                operation=envelope.operation,
+                version=envelope.version,
+                idempotency_key=key,
+                run_id=envelope.run_id,
+                invocation_id=envelope.invocation_id,
+                auth_scope=envelope.auth_scope,
+                value=value,
+                events=tuple(events),
+                replayed=False,
+                budget_spent_milli=spent,
+            )
+            if settlement_error is not None:
+                raise settlement_error
+            return result
+        finally:
+            # A failure after ``started`` may follow an adapter effect.  Keep a
+            # possibly billed hold pending instead of silently releasing it.
+            if (
+                started
+                and not settled
+                and reservation is not None
+                and self._budget is not None
+            ):
+                self._budget.mark_pending(reservation)
+
+    async def _read(self, key: str) -> list[dict[str, Any]]:
+        try:
+            events = await self._journal.read(key)
+        except GraphOperationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed at the journal edge
+            raise OperationJournalError(f"journal read failed: {exc}") from exc
+        if not isinstance(events, Sequence) or isinstance(events, str):
+            raise OperationJournalError(
+                "journal read did not return a sequence"
+            )
+        normalized: list[dict[str, Any]] = []
+        for event in events:
+            if not isinstance(event, Mapping):
+                raise OperationJournalError(
+                    "journal read returned a non-mapping event"
+                )
+            normalized.append(thaw_json(dict(event)))
+        return normalized
+
+    def _parse_event(self, event: Mapping[str, Any]) -> OperationEvent:
+        try:
+            return OperationEvent.from_json(event)
+        except GraphOperationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - corrupt journal fails closed
+            raise OperationJournalError(
+                f"journal event is malformed: {exc}"
+            ) from exc
+
+    async def _append(self, key: str, event: OperationEvent) -> None:
+        try:
+            await self._journal.append(key, event.to_json())
+        except GraphOperationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed at the journal edge
+            raise OperationJournalError(
+                f"journal append failed: {exc}"
+            ) from exc
+        if self._events is not None:
+            try:
+                self._events.emit(event)
+            except Exception as exc:  # noqa: BLE001 - observability only
+                # The durable journal already has this event.  A GUI sink must
+                # never turn a never-started operation into a blocked delivery.
+                self._sink_errors.append((event, exc))
+
+    def _event(
+        self,
+        sequence: int,
+        kind: str,
+        envelope: OperationEnvelope,
+        *,
+        ok: bool = True,
+        error: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> OperationEvent:
+        return OperationEvent(
+            sequence=sequence,
+            kind=kind,
+            operation=envelope.operation,
+            run_id=envelope.run_id,
+            invocation_id=envelope.invocation_id,
+            auth_scope=envelope.auth_scope,
+            ok=ok,
+            error=error,
+            metadata=dict(metadata or {}),
+        )
+
+    async def _record_cancelled_safely(
+        self,
+        key: str,
+        record: Any,
+        exc: BaseException,
+    ) -> None:
+        try:
+            await record(EVENT_CANCELLED, ok=False, error=_describe(exc))
+        except Exception as journal_error:  # noqa: BLE001 - keep cancellation visible
+            exc.add_note(
+                f"journal append failed during cancellation: {journal_error}"
+            )
+
+    async def _settle_failure(
+        self,
+        reservation: BudgetReservation | None,
+        error: BaseException,
+    ) -> None:
+        if reservation is None or self._budget is None:
+            return
+        payload = {
+            "kind": getattr(error, "kind", "handler"),
+            "message": str(error),
+            "path": getattr(error, "path", ""),
+        }
+        try:
+            self._budget.settle(
+                reservation, BudgetOutcome(ok=False, error=payload)
+            )
+        except Exception as settle_error:  # noqa: BLE001 - preserve adapter error
+            error.add_note(f"budget settlement failed: {settle_error}")
+
+    async def _map_candidates(
+        self, inputs: MapCandidatesInputs
+    ) -> MapCandidatesResult:
+        pattern = NodePattern(
+            kinds=frozenset(inputs.kinds),
+            properties=(
+                PropertyFilter(
+                    inputs.candidate_field, "in", inputs.candidate_ids
+                ),
+            ),
+        )
+        page = await self._boundary.query_nodes(pattern, limit=inputs.limit)
+        nodes = list(page.items)
+        pages = 1
+        while page.next_cursor is not None:
+            if pages >= self._max_pages:
+                raise OperationLimitError(
+                    f"candidate mapping exceeded {self._max_pages} pages"
+                )
+            page = await self._boundary.query_nodes(
+                pattern, limit=inputs.limit, cursor=page.next_cursor
+            )
+            nodes.extend(page.items)
+            pages += 1
+
+        candidates = set(inputs.candidate_ids)
+        by_candidate: dict[str, list[str]] = {
+            candidate: [] for candidate in candidates
+        }
+        for node in nodes:
+            value = node.properties.get(inputs.candidate_field)
+            if not isinstance(value, str) or value not in candidates:
+                raise OperationAdapterError(
+                    f"node {node.node_id!r} matched the candidate query without "
+                    f"a valid {inputs.candidate_field!r} property"
+                )
+            by_candidate[value].append(node.node_id)
+
+        matches = tuple(
+            CandidateMatch(
+                candidate_id=candidate,
+                node_ids=tuple(sorted(set(by_candidate[candidate]))),
+            )
+            for candidate in inputs.candidate_ids
+            if by_candidate[candidate]
+        )
+        unmatched = tuple(
+            candidate
+            for candidate in inputs.candidate_ids
+            if not by_candidate[candidate]
+        )
+        return MapCandidatesResult(
+            graph_id=inputs.graph_id,
+            candidate_ids=inputs.candidate_ids,
+            matches=matches,
+            unmatched=unmatched,
+            returned_nodes=len(nodes),
+            pages=pages,
+        )
+
+    def _replay(
+        self,
+        envelope: OperationEnvelope,
+        key: str,
+        recorded_events: tuple[OperationEvent, ...],
+        result_event: OperationEvent,
+    ) -> OperationResult:
+        if not any(event.kind == EVENT_STARTED for event in recorded_events):
+            raise OperationReplayError(
+                "recorded result has no preceding started marker"
+            )
+        if result_event.operation != envelope.operation:
+            raise OperationReplayError(
+                f"recorded operation {result_event.operation!r} does not match "
+                f"{envelope.operation!r}"
+            )
+        metadata = result_event.metadata
+        if metadata.get("input_digest") != envelope.input_digest:
+            raise OperationReplayError(
+                "recorded result belongs to different inputs; refusing to replay"
+            )
+        if metadata.get("auth_scope") != envelope.auth_scope:
+            raise OperationReplayError(
+                "recorded result belongs to a different authorization scope"
+            )
+        try:
+            value = MapCandidatesResult.from_json(metadata.get("value"))
+        except GraphOperationError as exc:
+            raise OperationReplayError(
+                f"recorded result is malformed: {exc}"
+            ) from exc
+        spent = metadata.get("budget_spent_milli")
+        if spent is None:
+            settled = next(
+                (
+                    event
+                    for event in recorded_events
+                    if event.kind == EVENT_BUDGET_SETTLED
+                ),
+                None,
+            )
+            if settled is not None:
+                spent = settled.metadata.get("spent_milli")
+        if spent is not None and (
+            isinstance(spent, bool)
+            or not isinstance(spent, int)
+            or spent < 0
+        ):
+            raise OperationReplayError("recorded budget amount is malformed")
+        return OperationResult(
+            operation=envelope.operation,
+            version=envelope.version,
+            idempotency_key=key,
+            run_id=envelope.run_id,
+            invocation_id=envelope.invocation_id,
+            auth_scope=envelope.auth_scope,
+            value=value,
+            events=recorded_events,
+            replayed=True,
+            budget_spent_milli=spent,
+        )
+
+
+async def execute_operation(
+    envelope: OperationEnvelope,
+    boundary: GraphBoundary,
+    *,
+    journal: OperationJournal,
+    authorized_scopes: Collection[str],
+    budget: RuntimeBudget | None = None,
+    events: OperationEventSink | None = None,
+    cancel: asyncio.Event | None = None,
+    max_pages: int = 100,
+) -> OperationResult:
+    """One-shot convenience wrapper around :class:`GraphOperationRunner`."""
+
+    runner = GraphOperationRunner(
+        boundary,
+        journal=journal,
+        authorized_scopes=authorized_scopes,
+        budget=budget,
+        events=events,
+        max_pages=max_pages,
+    )
+    return await runner.run(envelope, cancel=cancel)
+
+
+def _describe(error: BaseException) -> str:
+    return f"{type(error).__name__}: {error}"
+
+
+__all__ = [
+    "GRAPH_OPERATION_JOURNAL_NAMESPACE",
+    "JOURNAL_KEY_FIELD",
+    "OPERATION_ID",
+    "OPERATION_NAME",
+    "OPERATION_VERSION",
+    "CandidateMatch",
+    "GraphOperationError",
+    "GraphOperationRunner",
+    "MapCandidatesInputs",
+    "MapCandidatesResult",
+    "MemoryOperationEventSink",
+    "MemoryOperationJournal",
+    "OperationAdapterError",
+    "OperationAuthorizationError",
+    "OperationBudget",
+    "OperationBudgetRefused",
+    "OperationCancelled",
+    "OperationCapabilityError",
+    "OperationEnvelope",
+    "OperationEvent",
+    "OperationEventSink",
+    "OperationGraphMismatchError",
+    "OperationInputError",
+    "OperationJournal",
+    "OperationJournalError",
+    "OperationLimitError",
+    "OperationReplayError",
+    "OperationResult",
+    "OperationUnsupportedError",
+    "RunStoreOperationJournal",
+    "execute_operation",
+]
