@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+  <title>cs.SE updates on arXiv.org</title>
+  <link>https://arxiv.org/list/cs.SE/recent</link>
+  <description>Recent updates to cs.SE</description>
+  <item>
+    <title>An Example Software Engineering Paper</title>
+    <link>https://arxiv.org/abs/2501.12345v1</link>
+    <guid isPermaLink="false">https://arxiv.org/abs/2501.12345v1</guid>
+    <description>This is an example abstract for offline parsing tests.</description>
+    <pubDate>Wed, 01 Jan 2025 12:00:00 GMT</pubDate>
+  </item>
+</channel>
+</rss>

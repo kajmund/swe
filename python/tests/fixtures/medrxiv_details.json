@@ -1,0 +1,37 @@
+{
+  "messages": [{"status": "ok"}],
+  "collection": [
+    {
+      "doi": "10.1101/2023.05.01.23289370",
+      "title": "An Example medRxiv Preprint",
+      "authors": "Doe, Jane; Roe, Richard",
+      "author_corresponding": "Doe, Jane",
+      "author_corresponding_institution": "Example Institute",
+      "date": "2023-05-02",
+      "version": "2",
+      "type": "POSTED_CONTENT",
+      "license": "cc_by_nc_nd",
+      "category": "epidemiology",
+      "jatsxml": "https://www.medrxiv.org/content/early/2023/05/02/2023.05.01.23289370.source.xml",
+      "abstract": "Abstract of version 2. This is the second version of the preprint.",
+      "published": "10.1000/journal.example.1234",
+      "server": "medrxiv"
+    },
+    {
+      "doi": "10.1101/2023.05.01.23289370",
+      "title": "An Example medRxiv Preprint",
+      "authors": "Doe, Jane; Roe, Richard",
+      "author_corresponding": "Doe, Jane",
+      "author_corresponding_institution": "Example Institute",
+      "date": "2023-05-01",
+      "version": "1",
+      "type": "POSTED_CONTENT",
+      "license": "cc_by_nc_nd",
+      "category": "epidemiology",
+      "jatsxml": "https://www.medrxiv.org/content/early/2023/05/01/2023.05.01.23289370.source.xml",
+      "abstract": "Abstract of version 1. This is the first version of the preprint.",
+      "published": "",
+      "server": "medrxiv"
+    }
+  ]
+}
