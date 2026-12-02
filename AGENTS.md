@@ -3,6 +3,11 @@
 This file is the delivery gate. An unmerged diagnostic branch does not use it
 between iterations.
 
+SWE is the upstream generic runtime. Research must never downgrade SWE or add a
+compatibility path for an old pin. A generic mechanism or contract change lands
+in SWE first, with review and tests, and Research then updates its pin. Do not
+maintain a parallel implementation or backport for an older SWE contract.
+
 ## Merge candidate
 
 Delivery is one clean commit. The reviewed tree is that commit and nothing
