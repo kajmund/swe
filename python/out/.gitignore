@@ -1,0 +1,3 @@
+# Preserved SVT bytes stay local (rights: no use outside SVT Play).
+raw_api_*.json
+raw_svt.*.vtt

@@ -1,0 +1,24 @@
+{
+  "format": "edg.svt_play_vtt.blocker/v1",
+  "generated_at_utc": "2026-12-02T22:34:15Z",
+  "status": "blocked",
+  "stage": "discovery",
+  "video_id": null,
+  "url": "https://www.svtplay.se/rapport",
+  "blocker": {
+    "code": "edg.svt_play_vtt.blocker/v1:program_page_parse",
+    "stage": "discovery",
+    "fabricated": false,
+    "message": "URQL_DATA on https://www.svtplay.se/rapport carries no videoSvtId",
+    "attempts": [
+      {
+        "attempt": 1,
+        "code": "program_page_parse",
+        "message": "URQL_DATA on https://www.svtplay.se/rapport carries no videoSvtId"
+      }
+    ]
+  },
+  "login_used": false,
+  "proxy_or_vpn_used": false,
+  "fabricated": false
+}

@@ -1,0 +1,335 @@
+{
+  "format": "usdi.source_contract/v2",
+  "contract_id": "svt-play-vtt-source",
+  "source": {
+    "name": "SVT Play",
+    "canonical_url": "https://www.svtplay.se/rapport",
+    "parser_primary": "stdlib positional scan ported from the svt_core thin layer (char offsets, explicit rejections); timestamps via swe.usdi.span_projection.timestamp_to_ms; trace primary webvtt-py 0.8.0 (vendored) replaced per repo dependency policy",
+    "reference_client": "svtplay-dl 4.211 (open source, vendored endpoint reference in the experiment track)",
+    "notes": [
+      "ported from verified trace expansive_discovery/workstreams/svt_play_vtt (worktrees/svt-play-vtt, exp-src/svt-play-vtt)",
+      "dependency choice: engine package imports only jsonschema+pyyaml (python/pyproject.toml); no webvtt-py dependency added",
+      "transport: stdlib urllib, IPv4-pinned direct connections, >=2s per-origin delay, one attempt per URL, hard call cap"
+    ]
+  },
+  "status": "experiment_discovery_only",
+  "phases": [
+    {
+      "name": "discovery",
+      "status": "supported",
+      "evidence": [
+        "live e2e 2026-12-02: program page -> URQL_DATA -> api.svt.se/video/KwqqzNn -> subtitleReferences (6 network calls, polite)"
+      ]
+    },
+    {
+      "name": "fetch",
+      "status": "supported",
+      "evidence": [
+        "live e2e 2026-12-02: WebVTT text/vtt, 9792 bytes, ETag/Last-Modified observed"
+      ]
+    },
+    {
+      "name": "normalize",
+      "status": "supported",
+      "evidence": [
+        "live e2e 2026-12-02: 59 cues -> 60 spans, all §5-exact; offline fixture parity 329 cues / 330 spans (trace values)"
+      ]
+    },
+    {
+      "name": "version",
+      "status": "supported",
+      "evidence": [
+        "programVersionId 1415171-336A + ETag/Last-Modified + content_sha256 bfbaeb299e18c467…"
+      ]
+    },
+    {
+      "name": "subscribe",
+      "status": "supported",
+      "evidence": [
+        "ETag/Last-Modified + programVersionId observed on every fetch; mechanism = host-paced re-drive (no new poller)"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "subtitle.discovery",
+      "status": "supported",
+      "evidence": [
+        "live e2e 2026-12-02: program page -> URQL_DATA -> api.svt.se/video/KwqqzNn (1 subtitleReference, 59 cues)",
+        "trace 2026-12-02: Rapport 8DvvA9g (1 ref) + Politikbyrån Kz7vL6z (1 ref)"
+      ],
+      "fields": [
+        "url",
+        "format",
+        "language",
+        "languageName",
+        "languageDescription",
+        "type",
+        "label"
+      ]
+    },
+    {
+      "name": "subtitle.fetch.anon",
+      "status": "supported",
+      "evidence": [
+        "live e2e 2026-12-02: HTTP 200 text/vtt without auth; login_used=false",
+        "trace 2026-12-02: both programs fetched anonymously"
+      ]
+    },
+    {
+      "name": "video.metadata",
+      "status": "supported",
+      "evidence": [
+        "out/raw_api_KwqqzNn.json (live e2e 2026-12-02)"
+      ],
+      "fields": [
+        "programTitle",
+        "episodeTitle",
+        "contentDuration",
+        "programVersionId",
+        "rights",
+        "mmsStatistics",
+        "videoReferences (never fetched)"
+      ]
+    },
+    {
+      "name": "version.signals",
+      "status": "supported",
+      "evidence": [
+        "programVersionId 1415171-336A",
+        "etag:\"262d8d24a0d0a929220bea202160375a:1796249687.996525\"",
+        "last_modified:Wed, 02 Dec 2026 22:14:47 GMT"
+      ]
+    },
+    {
+      "name": "rights.geo_flag",
+      "status": "supported",
+      "evidence": [
+        "geoBlockedSweden=False (live e2e 2026-12-02)"
+      ]
+    },
+    {
+      "name": "rights.window",
+      "status": "supported",
+      "evidence": [
+        "rights.validFrom=2026-12-02T23:00:00+01:00 -> rights.validTo=2026-12-09T23:59:59+01:00"
+      ]
+    },
+    {
+      "name": "subtitle.fetch.video",
+      "status": "unsupported",
+      "evidence": [],
+      "reason": "video bytes are never fetched (videoReferences ignored)"
+    },
+    {
+      "name": "subtitle.fetch.audio",
+      "status": "unsupported",
+      "evidence": [],
+      "reason": "no audio track fetch"
+    },
+    {
+      "name": "duration_in_vtt",
+      "status": "unsupported",
+      "evidence": [],
+      "reason": "WebVTT carries no duration; media duration only from API contentDuration"
+    },
+    {
+      "name": "published_iso",
+      "status": "unsupported",
+      "evidence": [],
+      "reason": "video API has no ISO publication timestamp; only rights.validFrom"
+    },
+    {
+      "name": "subtitle.auto_vs_manual",
+      "status": "unsupported",
+      "evidence": [],
+      "reason": "source does not unambiguously declare ASR-vs-uploaded per file"
+    },
+    {
+      "name": "speaker_diarization",
+      "status": "unsupported",
+      "evidence": [],
+      "reason": "no speaker ids; only <c.*> color classes"
+    },
+    {
+      "name": "redistribution",
+      "status": "unsupported",
+      "evidence": [],
+      "reason": "SVT Play terms: no right to use the material outside SVT Play (redistribution_allowed=false)"
+    },
+    {
+      "name": "rate_limits_documented",
+      "status": "unsupported",
+      "evidence": [],
+      "reason": "no published rate limits; 429/403 -> typed blocker, no retry storm"
+    }
+  ],
+  "identity": {
+    "artifact_id": "svt.<videoSvtId>.<lang>",
+    "source_url": "https://api.svt.se/video/{videoSvtId}",
+    "fields": [
+      "svtId",
+      "programTitle",
+      "episodeTitle",
+      "programVersionId",
+      "rights.validFrom/validTo",
+      "rights.geoBlockedSweden",
+      "mmsStatistics.ns_st_pl/ns_st_pr/ns_st_ep"
+    ]
+  },
+  "versions": {
+    "artifact_sha256": "bfbaeb299e18c467ff5ddbe72219a62b89b67cd7763c73ba69a02b6e975a292f",
+    "content_hash": "de0529f8e20718fd2043a33751d90c913e51780962ab6f6a13ea3dd65a3654f0",
+    "fetch_time_independent": true,
+    "source_versions": [
+      {
+        "version_id": "1415171-336A",
+        "valid_from": "2026-12-02T23:00:00+01:00",
+        "valid_to": "2026-12-09T23:59:59+01:00",
+        "content_sha256": "bfbaeb299e18c467ff5ddbe72219a62b89b67cd7763c73ba69a02b6e975a292f",
+        "signals": [
+          "etag:\"262d8d24a0d0a929220bea202160375a:1796249687.996525\"",
+          "last_modified:Wed, 02 Dec 2026 22:14:47 GMT",
+          "program_version_id:1415171-336A"
+        ],
+        "evidence": [
+          "live e2e 2026-12-02, out/raw_KwqqzNn.sv.vtt preserved bytes"
+        ]
+      }
+    ],
+    "has_version": {
+      "from": "KnowledgeSource",
+      "edge": "HAS_VERSION",
+      "to": "SourceVersion",
+      "projection_target": "Research OverGraph SourceVersion nodes (HAS_VERSION projection; Research domain)"
+    }
+  },
+  "subscribe": {
+    "supported": true,
+    "mechanism": "host_paced_redrive (swe.runtime.WorkflowRunner.run/.resume/resume_run; no new poller in v2)",
+    "signals": [
+      "program_version_id",
+      "etag",
+      "last_modified",
+      "content_sha256"
+    ],
+    "policy": {
+      "ttl_ms": 3600000,
+      "conditional_request": true,
+      "etag_never_alone_as_version": true,
+      "unchanged_rule": "no signal changed -> unchanged; a new observation never silently overwrites an existing version"
+    }
+  },
+  "rights": {
+    "redistribution_allowed": false,
+    "restrictions": [
+      "SVT Play terms (https://www.svtplay.se/allmannavillkor): \"Du har ingen rätt att använda programvaran eller materialet vid sidan av SVT Play.\"",
+      "artifacts stay local to the experiment; nothing is republished",
+      "ai_training=no (svtplay.se robots Content-Signal ai-train=no, search=yes, ai-input=yes)",
+      "rights_status=not_reviewed_discovery_only: a technical gate, not a legal review"
+    ],
+    "license": null,
+    "license_source": "https://www.svtplay.se/allmannavillkor",
+    "terms_url": "https://www.svtplay.se/allmannavillkor",
+    "rights_status": "not_reviewed_discovery_only",
+    "ai_training": "no",
+    "robots_signals": [
+      "ai-train=no",
+      "search=yes",
+      "ai-input=yes"
+    ],
+    "asr_opt_in": {
+      "enabled": false
+    }
+  },
+  "media_units": [
+    {
+      "unit_id": "svt.KwqqzNn.sv.cue.0001",
+      "kind": "subtitle_cue",
+      "start_ms": 4000,
+      "end_ms": 6560,
+      "start": "00:00:04.000",
+      "end": "00:00:06.560",
+      "text": "Välkommen till Rapport.",
+      "char_start": 628,
+      "char_end": 651,
+      "cue_hash": "e56e59089222650c0bcecfa91a34ea1288b6e7cae575c2d68aab999c39763e57",
+      "locator": "chars:628-651",
+      "language": "sv",
+      "properties": {
+        "settings": "align:left position:22% line:94%,end",
+        "subtitle_type": "selectable",
+        "cue_identifier": "006bc9067ee54fe186647e1c40e9d2f3"
+      }
+    }
+  ],
+  "text_units": [
+    {
+      "unit_id": "svt.KwqqzNn.sv.cue.0001.line.01",
+      "span_id": "svt.KwqqzNn.sv.span.0001",
+      "start": 628,
+      "end": 651,
+      "quote": "Välkommen till Rapport.",
+      "text_hash": "e56e59089222650c0bcecfa91a34ea1288b6e7cae575c2d68aab999c39763e57",
+      "parent_id": "svt.KwqqzNn.sv.cue.0001",
+      "locator": "chars:628-651"
+    }
+  ],
+  "exact_provenance": {
+    "artifact_hash_matches_bytes": true,
+    "span_slice_matches_quote": true,
+    "hash_matches_quote": true,
+    "units_inside_span": true,
+    "units_cover_span_without_gap": true,
+    "verifier": "edg.svt_play_vtt.verify/v1",
+    "verification_claim": "UNVERIFIED"
+  },
+  "blockers": [
+    {
+      "code": "edg.svt_play_vtt.blocker/v1:program_page_parse",
+      "stage": "discovery",
+      "message": "URQL_DATA on https://www.svtplay.se/rapport carries no videoSvtId",
+      "http_status": null,
+      "fabricated": false,
+      "attempts": [
+        {
+          "attempt": 1,
+          "code": "program_page_parse",
+          "message": "URQL_DATA on https://www.svtplay.se/rapport carries no videoSvtId"
+        }
+      ]
+    }
+  ],
+  "cost": {
+    "incurred_usd": 0.0,
+    "reference_rows": [],
+    "note": "free endpoints only; no paid calls anywhere in the code"
+  },
+  "trust": {
+    "experiment": "experiment_discovery_only",
+    "trust": "untrusted_discovery",
+    "claim_role": "discovery_hint",
+    "verification": "UNVERIFIED"
+  },
+  "boundary": {
+    "swe_generic_reused": [
+      "swe.graph_boundary (capability gate, ProvenanceEnvelope)",
+      "swe.usdi.adapter (SourceAdapter protocol, typed blocker transport)",
+      "swe.usdi.span_projection (SpanRef/TimeRange/TimedSpan, §5 verifier)",
+      "swe.usdi.source_subscription (VersionSignal)",
+      "swe.usdi.run_usdi_e2e (e2e harness)",
+      "swe.runtime host-paced re-drive (no new poller)"
+    ],
+    "swe_generic_new": [
+      "python/swe/usdi/sources/svt_play.py (track-owned adapter; the engine core never imports it)",
+      "python/swe/usdi/sources/svt_play_contract.py (this builder)"
+    ],
+    "research_domain": [
+      "TextUnit/MediaUnit exact schema (§5)",
+      "SourceVersion -> OverGraph projection",
+      "per-source rights/unsupported tables and subscribe policy"
+    ],
+    "graph_seam": "host adapter at the Effect seam (WorkflowRunner(handlers=…)); persistence only via OverGraphStore in the SWE invocation",
+    "evidence_seam": "preserved bytes in out/ + typed blocker artifacts; fabricated=false always"
+  }
+}
