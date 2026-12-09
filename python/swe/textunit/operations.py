@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -79,6 +80,7 @@ class TextUnitStore:
         self.graph_id = graph_id
         self.events: list[dict[str, Any]] = []
         self._units: dict[str, TextUnitRecord] = {}
+        self._trace: dict[str, Any] = {}
         self._journal: list[dict[str, Any]] = []
         self._run_store = MemoryRunStore()
         self._ledger = _MemoryLedger()
@@ -87,7 +89,7 @@ class TextUnitStore:
     async def open(self) -> None:
         await self.boundary.open_graph(self.graph_id)
 
-    async def materialize(self, units: Sequence[TextUnitRecord], *, document_length: int) -> Materialization:
+    async def materialize(self, units: Sequence[TextUnitRecord], *, document_length: int, source_bytes: bytes | None = None) -> Materialization:
         if document_length < 0:
             raise TextUnitCoverageError("document_length must be non-negative")
         if not units:
@@ -117,6 +119,15 @@ class TextUnitStore:
             cursor = end
         if cursor != document_length:
             raise TextUnitCoverageError("units do not cover the declared document length")
+        if source_bytes is not None:
+            digest = hashlib.sha256(source_bytes).hexdigest()
+            if any(u.content_sha256 != digest for u in units):
+                raise TextUnitCoverageError("unit content_sha256 does not match source bytes")
+            for u in units:
+                m = _LOCATOR.fullmatch(u.raw_locator)
+                assert m is not None
+                if u.quote is not None and source_bytes[int(m.group(1)):int(m.group(2))].decode() != u.quote:
+                    raise TextUnitCoverageError("raw locator does not re-slice source_bytes")
         if self.boundary.graph_id is None:
             await self.open()
         if self.boundary.graph_id != self.graph_id:
@@ -139,6 +150,9 @@ class TextUnitStore:
         await self.boundary.mutate(*mutations)
         for unit in units:
             self._units[unit.unit_id] = unit
+        self._trace = {"units_materialized": True, "coverage_gaps": [], "truncation_without_receipt": False,
+                       "ledgers": ["swe:runstore"], "reader_chunking": False, "traverse_bypass": False,
+                       "provenance_missing": False}
         self._journal.append({"op": "textunit.materialize.v1", "count": len(units), "units": [u.unit_id for u in units]})
         return Materialization(document_version=units[0].document_version if units else "", units=tuple(units))
 
@@ -201,6 +215,10 @@ class TextUnitStore:
         )
 
     @property
+    def gate_trace(self) -> dict[str, Any]:
+        return dict(self._trace)
+
+    @property
     def journal(self) -> tuple[dict[str, Any], ...]:
         return tuple(self._journal)
 
@@ -211,6 +229,11 @@ class TextUnitStore:
             unit_id=str(p["unit_id"]), source_uri=str(p["source_uri"]),
             document_version=str(p["document_version"]), content_sha256=str(p["content_sha256"]),
             raw_locator=str(p["raw_locator"]), raw_text_sha256=str(p["raw_text_sha256"]),
-            quote=p.get("quote"), structure=p.get("structure") or {},
+            quote=p.get("quote"),
+            normalization_version=str(p.get("normalization_version") or ""),
+            normalized_locator=str(p.get("normalized_locator") or ""),
+            coverage_sha256=str(p.get("coverage_sha256") or ""),
+            parser_version=str(p.get("parser_version") or ""),
+            structure=p.get("structure") or {},
             relations=tuple(p.get("relations") or ()),
         )

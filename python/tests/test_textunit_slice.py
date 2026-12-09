@@ -149,6 +149,20 @@ def test_external_relation_typed_and_budget_replay_unchanged():
     asyncio.run(run())
 
 
+def test_source_bytes_identity_and_gate_trace():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        raw = b"alpha"
+        u = replace(unit("u1", 0, 5, "alpha"), content_sha256=hashlib.sha256(raw).hexdigest())
+        await store.materialize([u], document_length=5, source_bytes=raw)
+        assert store.gate_trace["units_materialized"] is True
+        bad = replace(u, content_sha256="b" * 64)
+        with pytest.raises(Exception):
+            await store.materialize([bad], document_length=5, source_bytes=raw)
+    asyncio.run(run())
+
+
 def test_gate_pass_and_failures():
     good = {"units_materialized": True, "ledgers": ["swe:runstore"], "assessed_units": ["u1"], "ledger_before_provider": True}
     assert textunit_pipeline_check(good) == []

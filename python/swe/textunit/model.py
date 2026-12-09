@@ -39,6 +39,10 @@ class TextUnitRecord:
     raw_locator: str
     raw_text_sha256: str
     quote: str | None = None
+    normalization_version: str = ""
+    normalized_locator: str = ""
+    coverage_sha256: str = ""
+    parser_version: str = ""
     structure: Mapping[str, Any] = field(default_factory=dict)
     relations: tuple[Mapping[str, Any], ...] = ()
 
@@ -57,6 +61,10 @@ class TextUnitRecord:
             raise TextUnitError("raw_locator must be a non-empty forward span")
         if self.quote is not None and hashlib.sha256(self.quote.encode()).hexdigest() != self.raw_text_sha256:
             raise TextUnitError("quote hash does not match raw_text_sha256")
+        if self.coverage_sha256 and not _SHA.fullmatch(self.coverage_sha256):
+            raise TextUnitError("coverage_sha256 must be 64 lowercase hex")
+        if self.normalized_locator and not _LOCATOR.fullmatch(self.normalized_locator):
+            raise TextUnitError("normalized_locator must be chars:START-END")
 
     def properties(self) -> dict[str, Any]:
         return {
@@ -67,6 +75,10 @@ class TextUnitRecord:
             "raw_locator": self.raw_locator,
             "raw_text_sha256": self.raw_text_sha256,
             "quote": self.quote,
+            "normalization_version": self.normalization_version,
+            "normalized_locator": self.normalized_locator,
+            "coverage_sha256": self.coverage_sha256,
+            "parser_version": self.parser_version,
             "structure": dict(self.structure),
             "relations": [dict(r) for r in self.relations],
         }
