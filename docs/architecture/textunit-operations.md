@@ -85,7 +85,10 @@ tuple (`source_uri`, `document.version`, `content_sha256`,
 `normalization_version`, `parser_version`, `raw_locator`, `raw_text_sha256`).
 A deterministic segmenter for that tuple must reproduce the same unit ids;
 otherwise `unit_id` is explicitly materialization-scoped and the tuple is the
-identity. No cross-version or cross-coordinate-space reuse.
+identity. The durable tuple is a **pure function of the segmenter**
+(`segmenter_id`, `parser_version`) and the document version/bytes: the same
+inputs reproduce the same tuple and ids. No cross-version or
+cross-coordinate-space reuse.
 
 **Coordinate space (pinned).** `raw_locator` is the canonical evidence locator:
 character offsets over the **preserved original** bytes. Leaf units cover the
@@ -175,6 +178,11 @@ without re-reading the run.
   (each with a typed reason) make coverage explicit. A bounded view is never
   presented as a unit and never as a silent prefix. The model-input bound is an
   **opaque Research parameter**, not a SWE constant (never a 16k unit id).
+  `covered_unit_ids` and `uncovered_ranges` are **canonically ordered** (sorted
+  by `unit_id` / `raw_locator`) so replay hashes are deterministic;
+  `complete=false` requires a non-empty `uncovered_ranges`, and
+  `complete=true` requires it empty. The typed-reason vocabulary is
+  Research-owned.
 - The SWE task dispatches a Research-provided assess handler (the reader chain:
   Laya/JEV/etc.) inside the SWE run; SWE does not choose readers, thresholds,
   aggregation or admission.
