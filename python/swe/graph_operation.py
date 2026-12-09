@@ -1,10 +1,12 @@
 """Observable, journaled graph operations over the generic graph boundary.
 
-This module owns one versioned operation, ``graph.map_candidates.v1``.  It is
-the SWE-side execution envelope around a working graph: it validates inputs,
-checks authorization and capability, meters a host budget, appends a durable
-mark before the adapter call, records the exact result and ordered execution
-events, and replays a recorded result without touching the adapter again.
+This module owns ``graph.map_candidates.v1`` and the state operations
+``graph.state.persist.v1``, ``graph.state.restore.v1``, and
+``graph.collections.merge.v1``.  It is the SWE-side execution envelope around
+a working graph: it validates inputs, checks authorization and capability,
+meters a host budget, appends a durable mark before the adapter call, records
+the exact result and ordered execution events, and replays a recorded result
+without touching the adapter again.
 
 The graph backend is always the merged :class:`swe.graph_boundary.GraphBoundary`.
 OverGraph and Traverse stay adapters supplied by the host; this module imports
@@ -44,6 +46,23 @@ from swe.graph_boundary import (
     PropertyFilter,
     UnsupportedCapabilityError,
 )
+from swe.graph_state import (
+    BACKEND_A1,
+    BACKEND_A2,
+    ArtifactDraft,
+    ContentAddressedStateStore,
+    GraphStateRejected,
+    PreparedRestore,
+    StateOperationValue,
+    mutations_for,
+    parse_state_inputs,
+    persist_snapshot,
+    prepare_merge,
+    prepare_restore,
+    project_snapshot,
+    same_projection,
+    value_from_draft,
+)
 from swe.runtime_errors import SweRuntimeError
 from swe.runtime_thaw import thaw_json
 from swe.runtime_validate import is_json_value
@@ -51,6 +70,21 @@ from swe.runtime_validate import is_json_value
 OPERATION_NAME = "graph.map_candidates"
 OPERATION_VERSION = 1
 OPERATION_ID = f"{OPERATION_NAME}.v{OPERATION_VERSION}"
+PERSIST_OPERATION_NAME = "graph.state.persist"
+RESTORE_OPERATION_NAME = "graph.state.restore"
+MERGE_OPERATION_NAME = "graph.collections.merge"
+PERSIST_OPERATION_ID = f"{PERSIST_OPERATION_NAME}.v1"
+RESTORE_OPERATION_ID = f"{RESTORE_OPERATION_NAME}.v1"
+MERGE_OPERATION_ID = f"{MERGE_OPERATION_NAME}.v1"
+_IMPLEMENTED_VERSIONS = {
+    OPERATION_NAME: OPERATION_VERSION,
+    PERSIST_OPERATION_NAME: 1,
+    RESTORE_OPERATION_NAME: 1,
+    MERGE_OPERATION_NAME: 1,
+}
+_STATE_OPERATIONS = frozenset(
+    {PERSIST_OPERATION_NAME, RESTORE_OPERATION_NAME, MERGE_OPERATION_NAME}
+)
 
 #: Journal field that stores the operation idempotency key in a ``RunStore``.
 JOURNAL_KEY_FIELD = "idempotency_key"
@@ -73,6 +107,7 @@ EVENT_STARTED = "started"
 EVENT_ADAPTER_COMPLETED = "adapter_completed"
 EVENT_ADAPTER_FAILED = "adapter_failed"
 EVENT_CAPABILITY_MISMATCH = "capability_mismatch"
+EVENT_INPUT_REJECTED = "input_rejected"
 EVENT_CANCELLED = "cancelled"
 EVENT_RESULT = "result"
 EVENT_COMPLETED = "completed"
@@ -114,6 +149,13 @@ class OperationInputError(GraphOperationError):
 
     def __init__(self, message: str, *, path: str = "inputs") -> None:
         super().__init__(message, kind="input", path=path)
+
+
+class OperationForbiddenError(GraphOperationError):
+    """Sealed test material is refused.  The payload is not copied into the ledger."""
+
+    def __init__(self) -> None:
+        super().__init__("FORBIDDEN", kind="forbidden", path="artifact")
 
 
 class OperationUnsupportedError(GraphOperationError):
@@ -494,6 +536,14 @@ class MapCandidatesResult:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class StateOperationInputs:
+    """Inputs for persist, restore, or merge.  ``body`` is the frozen JSON object."""
+
+    graph_id: str
+    body: Mapping[str, Any]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OperationEnvelope:
     """Observable identity and inputs for one operation invocation.
@@ -504,7 +554,7 @@ class OperationEnvelope:
     different input under the same key fails closed instead of running twice.
     """
 
-    inputs: Mapping[str, Any] | MapCandidatesInputs
+    inputs: Mapping[str, Any] | MapCandidatesInputs | StateOperationInputs
     auth_scope: str
     run_id: str
     invocation_id: str
@@ -514,15 +564,17 @@ class OperationEnvelope:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _require_text(self.name, "name"))
+        implemented = _IMPLEMENTED_VERSIONS.get(self.name)
         if (
             isinstance(self.version, bool)
             or not isinstance(self.version, int)
-            or self.name != OPERATION_NAME
-            or self.version != OPERATION_VERSION
+            or implemented is None
+            or self.version != implemented
         ):
             raise OperationUnsupportedError(
-                f"only {OPERATION_ID} is implemented, "
-                f"got {self.name}.v{self.version}"
+                "only graph.map_candidates.v1, graph.state.persist.v1, "
+                "graph.state.restore.v1, and graph.collections.merge.v1 are "
+                f"implemented, got {self.name}.v{self.version}"
             )
         object.__setattr__(
             self, "auth_scope", _require_text(self.auth_scope, "auth_scope")
@@ -535,9 +587,8 @@ class OperationEnvelope:
             "invocation_id",
             _require_text(self.invocation_id, "invocation_id"),
         )
-        parsed = self.parsed_inputs
         object.__setattr__(
-            self, "inputs", _freeze_mapping(parsed.to_json(), "inputs")
+            self, "inputs", _freeze_mapping(self._frozen_inputs(), "inputs")
         )
         if isinstance(self.budget, Mapping):
             object.__setattr__(
@@ -550,12 +601,29 @@ class OperationEnvelope:
                 "budget must be an OperationBudget or mapping", path="budget"
             )
 
+    def _frozen_inputs(self) -> dict[str, Any]:
+        if self.name == OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, MapCandidatesInputs):
+                return inputs.to_json()
+            return MapCandidatesInputs.from_json(inputs).to_json()
+        raw: object = self.inputs
+        if isinstance(raw, StateOperationInputs):
+            raw = raw.body
+        try:
+            return parse_state_inputs(self.name, raw)
+        except GraphStateRejected as exc:
+            raise OperationInputError(exc.code, path=exc.code) from exc
+
     @property
-    def parsed_inputs(self) -> MapCandidatesInputs:
-        inputs = self.inputs
-        if isinstance(inputs, MapCandidatesInputs):
-            return inputs
-        return MapCandidatesInputs.from_json(thaw_json(inputs))
+    def parsed_inputs(self) -> MapCandidatesInputs | StateOperationInputs:
+        if self.name == OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, MapCandidatesInputs):
+                return inputs
+            return MapCandidatesInputs.from_json(thaw_json(inputs))
+        body = parse_state_inputs(self.name, thaw_json(self.inputs))
+        return StateOperationInputs(graph_id=str(body["graph_id"]), body=body)
 
     @property
     def operation(self) -> str:
@@ -588,6 +656,66 @@ class OperationEnvelope:
     ) -> OperationEnvelope:
         return cls(
             inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def persist_state(
+        cls,
+        inputs: Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            name=PERSIST_OPERATION_NAME,
+            version=1,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def restore_state(
+        cls,
+        inputs: Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            name=RESTORE_OPERATION_NAME,
+            version=1,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def merge_collections(
+        cls,
+        inputs: Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            name=MERGE_OPERATION_NAME,
+            version=1,
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
@@ -803,7 +931,7 @@ class OperationResult:
     run_id: str
     invocation_id: str
     auth_scope: str
-    value: MapCandidatesResult
+    value: MapCandidatesResult | StateOperationValue
     events: tuple[OperationEvent, ...]
     replayed: bool = False
     budget_spent_milli: int | None = None
@@ -837,6 +965,7 @@ class GraphOperationRunner:
         budget: RuntimeBudget | None = None,
         events: OperationEventSink | None = None,
         max_pages: int = 100,
+        active_run_id: str | None = None,
     ) -> None:
         if not isinstance(boundary, GraphBoundary):
             raise TypeError("boundary must be a GraphBoundary")
@@ -861,6 +990,10 @@ class GraphOperationRunner:
         self._budget = budget
         self._events = events
         self._max_pages = max_pages
+        self._active_run_id = (
+            None if active_run_id is None else _require_text(active_run_id, "run_id")
+        )
+        self.state_store = ContentAddressedStateStore()
         # Sink failures are observability loss, not operation failures.
         self._sink_errors: list[tuple[OperationEvent, BaseException]] = []
 
@@ -890,6 +1023,12 @@ class GraphOperationRunner:
     ) -> OperationResult:
         if not isinstance(envelope, OperationEnvelope):
             raise TypeError("envelope must be an OperationEnvelope")
+        if envelope.name in _STATE_OPERATIONS and (
+            self._active_run_id is None or envelope.run_id != self._active_run_id
+        ):
+            raise OperationAuthorizationError(
+                "no active invocation", path="invocation_id"
+            )
         key = envelope.idempotency_key
         recorded = await self._read(key)
         recorded_events = tuple(self._parse_event(event) for event in recorded)
@@ -927,6 +1066,15 @@ class GraphOperationRunner:
             raise OperationReplayError(
                 "journal has post-start events without a start/result marker"
             )
+        for event in recorded_events:
+            recorded_digest = event.metadata.get("input_digest")
+            if (
+                isinstance(recorded_digest, str)
+                and recorded_digest != envelope.input_digest
+            ):
+                raise OperationReplayError(
+                    "same idempotency key has a different input_digest"
+                )
 
         expected_graph = envelope.parsed_inputs.graph_id
         if self._boundary.graph_id != expected_graph:
@@ -946,12 +1094,40 @@ class GraphOperationRunner:
             )
             raise error
 
-        # This operation is multi-page by design.  Both capabilities are
-        # required before ``started`` so a page boundary cannot burn a key.
-        for capability in ("query", "pagination"):
+        prepared: PreparedRestore | ArtifactDraft | None = None
+        if envelope.name in {RESTORE_OPERATION_NAME, MERGE_OPERATION_NAME}:
+            parsed_state = envelope.parsed_inputs
+            if not isinstance(parsed_state, StateOperationInputs):
+                raise OperationInputError("format", path="format")
+            try:
+                if envelope.name == RESTORE_OPERATION_NAME:
+                    prepared = prepare_restore(parsed_state.body, self.state_store)
+                else:
+                    prepared = prepare_merge(parsed_state.body, self.state_store)
+            except GraphStateRejected as exc:
+                await self._append(
+                    key,
+                    self._event(
+                        len(recorded_events),
+                        EVENT_INPUT_REJECTED,
+                        envelope,
+                        ok=False,
+                        error="FORBIDDEN" if exc.code == "forbidden" else exc.code,
+                        metadata={
+                            "reason": exc.code,
+                            "input_digest": envelope.input_digest,
+                        },
+                    ),
+                )
+                raise _state_error(exc) from exc
+
+        # Capabilities are required before ``started`` so a refusal cannot burn a key.
+        for capability in _required_capabilities(envelope.name):
             if not self._boundary.capabilities.supports(capability):
                 error = OperationCapabilityError(
-                    capability, adapter=self._boundary.adapter.name
+                    capability,
+                    adapter=self._boundary.adapter.name,
+                    operation=envelope.name,
                 )
                 await self._append(
                     key,
@@ -1103,7 +1279,7 @@ class GraphOperationRunner:
         settled = False
         try:
             try:
-                value = await self._map_candidates(envelope.parsed_inputs)
+                value = await self._dispatch(envelope, prepared)
             except asyncio.CancelledError as exc:
                 await self._record_cancelled_safely(key, record, exc)
                 if reservation is not None and self._budget is not None:
@@ -1310,6 +1486,100 @@ class GraphOperationRunner:
         except Exception as settle_error:  # noqa: BLE001 - preserve adapter error
             error.add_note(f"budget settlement failed: {settle_error}")
 
+    async def _dispatch(
+        self,
+        envelope: OperationEnvelope,
+        prepared: PreparedRestore | ArtifactDraft | None,
+    ) -> MapCandidatesResult | StateOperationValue:
+        parsed = envelope.parsed_inputs
+        if envelope.name == OPERATION_NAME:
+            if not isinstance(parsed, MapCandidatesInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._map_candidates(parsed)
+        if envelope.name == PERSIST_OPERATION_NAME:
+            if not isinstance(parsed, StateOperationInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._persist_state(parsed.graph_id)
+        if envelope.name == RESTORE_OPERATION_NAME:
+            if not isinstance(prepared, PreparedRestore):
+                raise OperationInputError("format", path="inputs")
+            return await self._restore_state(prepared)
+        if not isinstance(prepared, ArtifactDraft):
+            raise OperationInputError("format", path="inputs")
+        return await self._merge_state(prepared)
+
+    async def _persist_state(self, graph_id: str) -> StateOperationValue:
+        snapshot = await self._boundary.snapshot()
+        if snapshot.graph_id != graph_id:
+            raise OperationGraphMismatchError(
+                f"snapshot graph {snapshot.graph_id!r} is not {graph_id!r}"
+            )
+        try:
+            draft = persist_snapshot(snapshot)
+            self.state_store.put_if_absent(draft.digest, draft.raw)
+        except GraphStateRejected as exc:
+            raise _state_error(exc) from exc
+        return value_from_draft(draft)
+
+    async def _restore_state(self, prepared: PreparedRestore) -> StateOperationValue:
+        if prepared.backend == BACKEND_A1:
+            return await self._restore_a1(prepared)
+        if prepared.backend != BACKEND_A2:
+            raise OperationInputError("backend", path="backend")
+        before = await self._boundary.snapshot()
+        try:
+            await self._boundary.restore(prepared.draft.snapshot)
+        except GraphOperationError:
+            raise
+        except Exception as exc:
+            raise OperationAdapterError(
+                "A2 projection failed before commit"
+            ) from exc
+        after = await self._boundary.snapshot()
+        expected = project_snapshot(
+            prepared.draft.snapshot, graph_id=prepared.graph_id
+        )
+        if not same_projection(after, expected):
+            try:
+                await self._boundary.restore(before)
+            except Exception as exc:
+                raise OperationAdapterError(
+                    "A2 restore left a partial target"
+                ) from exc
+            raise OperationInputError("verify", path="verify")
+        return value_from_draft(
+            prepared.draft, graph_id=prepared.graph_id, backend=BACKEND_A2
+        )
+
+    async def _restore_a1(self, prepared: PreparedRestore) -> StateOperationValue:
+        caller = prepared.graph_id
+        staging_id = f"{caller}::staging::{prepared.draft.digest[:16]}"
+        await self._boundary.open_graph(staging_id)
+        try:
+            await self._boundary.mutate(*mutations_for(prepared.draft.snapshot))
+            staged = await self._boundary.snapshot()
+        finally:
+            await self._boundary.open_graph(caller)
+        expected = project_snapshot(prepared.draft.snapshot, graph_id=caller)
+        projected = project_snapshot(staged, graph_id=caller)
+        if not same_projection(projected, expected):
+            raise OperationInputError("verify", path="verify")
+        alias = getattr(self._boundary.adapter, "alias_graph", None)
+        if not callable(alias):
+            raise OperationAdapterError("A1 staging could not be aliased")
+        alias(caller, staging_id)
+        verified = await self._boundary.snapshot()
+        if not same_projection(verified, expected) or verified.graph_id != caller:
+            raise OperationInputError("verify", path="verify")
+        return value_from_draft(prepared.draft, graph_id=caller, backend=BACKEND_A1)
+
+    async def _merge_state(self, draft: ArtifactDraft) -> StateOperationValue:
+        try:
+            self.state_store.put_if_absent(draft.digest, draft.raw)
+        except GraphStateRejected as exc:
+            raise _state_error(exc) from exc
+        return value_from_draft(draft)
+
     async def _map_candidates(
         self, inputs: MapCandidatesInputs
     ) -> MapCandidatesResult:
@@ -1396,8 +1666,14 @@ class GraphOperationRunner:
                 "recorded result belongs to a different authorization scope"
             )
         try:
-            value = MapCandidatesResult.from_json(metadata.get("value"))
-        except GraphOperationError as exc:
+            recorded_value = metadata.get("value")
+            if envelope.name == OPERATION_NAME:
+                value: MapCandidatesResult | StateOperationValue = (
+                    MapCandidatesResult.from_json(recorded_value)
+                )
+            else:
+                value = StateOperationValue.from_json(recorded_value)
+        except (GraphOperationError, GraphStateRejected) as exc:
             raise OperationReplayError(
                 f"recorded result is malformed: {exc}"
             ) from exc
@@ -1443,6 +1719,7 @@ async def execute_operation(
     events: OperationEventSink | None = None,
     cancel: asyncio.Event | None = None,
     max_pages: int = 100,
+    active_run_id: str | None = None,
 ) -> OperationResult:
     """One-shot convenience wrapper around :class:`GraphOperationRunner`."""
 
@@ -1453,6 +1730,7 @@ async def execute_operation(
         budget=budget,
         events=events,
         max_pages=max_pages,
+        active_run_id=active_run_id,
     )
     return await runner.run(envelope, cancel=cancel)
 
@@ -1461,12 +1739,34 @@ def _describe(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _required_capabilities(name: str) -> tuple[str, ...]:
+    if name == OPERATION_NAME:
+        return ("query", "pagination")
+    if name == PERSIST_OPERATION_NAME:
+        return ("snapshot",)
+    if name == RESTORE_OPERATION_NAME:
+        return ("restore",)
+    return ()
+
+
+def _state_error(exc: GraphStateRejected) -> GraphOperationError:
+    if exc.code == "forbidden":
+        return OperationForbiddenError()
+    return OperationInputError(exc.code, path=exc.code)
+
+
 __all__ = [
     "GRAPH_OPERATION_JOURNAL_NAMESPACE",
     "JOURNAL_KEY_FIELD",
+    "MERGE_OPERATION_ID",
+    "MERGE_OPERATION_NAME",
     "OPERATION_ID",
     "OPERATION_NAME",
     "OPERATION_VERSION",
+    "PERSIST_OPERATION_ID",
+    "PERSIST_OPERATION_NAME",
+    "RESTORE_OPERATION_ID",
+    "RESTORE_OPERATION_NAME",
     "CandidateMatch",
     "GraphOperationError",
     "GraphOperationRunner",
@@ -1481,6 +1781,7 @@ __all__ = [
     "OperationCancelled",
     "OperationCapabilityError",
     "OperationEnvelope",
+    "OperationForbiddenError",
     "OperationEvent",
     "OperationEventSink",
     "OperationGraphMismatchError",
