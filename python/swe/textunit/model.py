@@ -88,6 +88,8 @@ class TextUnitRecord:
 class Materialization:
     document_version: str
     units: tuple[TextUnitRecord, ...]
+    replayed: bool = False
+    trace: Any = None
 
     @property
     def coverage(self) -> tuple[tuple[int, int], ...]:

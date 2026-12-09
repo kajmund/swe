@@ -1,15 +1,17 @@
 """Minimal executable in-memory materialize/query/traverse/assess slice."""
 from __future__ import annotations
 
-import asyncio
 import hashlib
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 from swe.graph_boundary import (
     EdgeRecord,
     GraphBoundary,
     GraphMutation,
+    GraphPath,
     InMemoryGraphAdapter,
     NodePattern,
     NodeRecord,
@@ -57,7 +59,81 @@ class _FixedPolicy:
     def settle(self, request: BudgetRequest, outcome: BudgetOutcome) -> int:
         return 1 if outcome.ok else 0
 
-from .model import Materialization, TextUnitCoverageError, TextUnitGraphError, TextUnitNotFoundError, TextUnitRecord, TextUnitRelationError, _LOCATOR
+
+from .gate import TextUnitOperationTrace
+from .model import Materialization, TextUnitCoverageError, TextUnitError, TextUnitGraphError, TextUnitNotFoundError, TextUnitRecord, TextUnitRelationError, _LOCATOR
+
+_LEDGER_RUN_ID = "textunit"
+_LEDGER_NAMESPACE = "graph_operation"
+_LEDGER_ID = f"{_LEDGER_RUN_ID}:{_LEDGER_NAMESPACE}"
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def _digest(payload: Mapping[str, Any]) -> str:
+    encoded = json.dumps(_jsonable(payload), sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _require_id(value: str, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise TextUnitError(f"{name} must be a non-empty string")
+    return value
+
+
+def _unit_from_json(data: Mapping[str, Any]) -> TextUnitRecord:
+    return TextUnitRecord(
+        unit_id=str(data["unit_id"]),
+        source_uri=str(data["source_uri"]),
+        document_version=str(data["document_version"]),
+        content_sha256=str(data["content_sha256"]),
+        raw_locator=str(data["raw_locator"]),
+        raw_text_sha256=str(data["raw_text_sha256"]),
+        quote=data.get("quote"),
+        normalization_version=str(data.get("normalization_version") or ""),
+        normalized_locator=str(data.get("normalized_locator") or ""),
+        coverage_sha256=str(data.get("coverage_sha256") or ""),
+        parser_version=str(data.get("parser_version") or ""),
+        structure=dict(data.get("structure") or {}),
+        relations=tuple(dict(item) for item in data.get("relations") or ()),
+    )
+
+
+def _task_from_json(data: Mapping[str, Any]) -> AssessmentTask:
+    return AssessmentTask(
+        unit_id=str(data["unit_id"]),
+        source_uri=str(data["source_uri"]),
+        document_version=str(data["document_version"]),
+        content_sha256=str(data["content_sha256"]),
+        raw_locator=str(data["raw_locator"]),
+        raw_text_sha256=str(data["raw_text_sha256"]),
+        quote=data.get("quote"),
+        relations=tuple(dict(item) for item in data.get("relations") or ()),
+    )
+
+
+def _path_from_json(data: Mapping[str, Any]) -> GraphPath:
+    nodes = tuple(
+        NodeRecord(str(node["node_id"]), tuple(node.get("kinds") or ()), dict(node.get("properties") or {}))
+        for node in data["nodes"]
+    )
+    edges = tuple(
+        EdgeRecord(
+            edge_id=str(edge["edge_id"]),
+            source_id=str(edge["source_id"]),
+            target_id=str(edge["target_id"]),
+            kind=str(edge["kind"]),
+            properties=dict(edge.get("properties") or {}),
+        )
+        for edge in data.get("edges") or ()
+    )
+    return GraphPath(nodes=nodes, edges=edges)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,31 +148,126 @@ class AssessmentTask:
     relations: tuple[dict[str, Any], ...]
 
 
+class TextUnitQueryResult(tuple):
+    def __new__(cls, items, *, replayed: bool, trace: TextUnitOperationTrace):
+        result = super().__new__(cls, tuple(items))
+        result.replayed = replayed
+        result.trace = trace
+        return result
+
+
+class TextUnitAssessResult(tuple):
+    def __new__(cls, items, *, replayed: bool, trace: TextUnitOperationTrace):
+        result = super().__new__(cls, tuple(items))
+        result.replayed = replayed
+        result.trace = trace
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class TextUnitPage:
+    items: tuple[Any, ...]
+    next_cursor: str | None
+    replayed: bool
+    trace: TextUnitOperationTrace
+
+
 class TextUnitStore:
     """In-memory SWE-owned store over GraphBoundary; no reader chunking."""
 
-    def __init__(self, boundary: GraphBoundary | None = None, graph_id: str = "textunits") -> None:
+    def __init__(
+        self,
+        boundary: GraphBoundary | None = None,
+        graph_id: str = "textunits",
+        run_store: Any | None = None,
+    ) -> None:
         self.boundary = boundary or GraphBoundary(InMemoryGraphAdapter())
         self.graph_id = graph_id
         self.events: list[dict[str, Any]] = []
         self._units: dict[str, TextUnitRecord] = {}
-        self._trace: dict[str, Any] = {}
+        self._last_trace: TextUnitOperationTrace | None = None
         self._journal: list[dict[str, Any]] = []
-        self._run_store = MemoryRunStore()
+        self._run_store = run_store if run_store is not None else MemoryRunStore()
         self._ledger = _MemoryLedger()
         self._runtime_budget = RuntimeBudget(self._ledger, _FixedPolicy(), account="textunit")
 
     async def open(self) -> None:
         await self.boundary.open_graph(self.graph_id)
 
-    async def materialize(self, units: Sequence[TextUnitRecord], *, document_length: int, source_bytes: bytes | None = None) -> Materialization:
+    async def materialize(
+        self,
+        units: Sequence[TextUnitRecord],
+        *,
+        document_length: int,
+        source_bytes: bytes | None = None,
+        run_id: str = "textunit",
+        invocation_id: str = "materialize",
+    ) -> Materialization:
         if document_length < 0:
             raise TextUnitCoverageError("document_length must be non-negative")
         if not units:
             if document_length == 0:
                 return Materialization(document_version="", units=())
             raise TextUnitCoverageError("no units for non-empty document")
-        sources = {(u.source_uri, u.document_version, u.content_sha256) for u in units}
+        self._validate_coverage(units, document_length=document_length, source_bytes=source_bytes)
+        self._validate_relations(units)
+        run_id = _require_id(run_id, "run_id")
+        invocation_id = _require_id(invocation_id, "invocation_id")
+        op = "textunit.materialize.v1"
+        digest = _digest({
+            "document_length": document_length,
+            "source_sha256": hashlib.sha256(source_bytes).hexdigest() if source_bytes is not None else None,
+            "units": [unit.properties() for unit in units],
+        })
+        saved = await self._saved(run_id, invocation_id, op, digest)
+        if saved is not None:
+            return self._materialization_from(saved)
+        if self.boundary.graph_id is not None and self.boundary.graph_id != self.graph_id:
+            raise TextUnitGraphError(f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}")
+        reservation = self._reserve(run_id, invocation_id, op)
+        try:
+            if self.boundary.graph_id is None:
+                await self.open()
+            mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
+            for unit in units:
+                for i, rel in enumerate(unit.relations):
+                    target = rel.get("target_unit_id")
+                    mutations.append(GraphMutation.upsert_edge(EdgeRecord(
+                        edge_id=f"{unit.unit_id}:{rel.get('type', 'RELATED')}:{target}:{i}",
+                        source_id=unit.unit_id, target_id=str(target),
+                        kind=str(rel.get("type", "RELATED")),
+                        properties=dict(rel.get("properties") or {}),
+                    )))
+            await self.boundary.mutate(*mutations)
+            for unit in units:
+                self._units[unit.unit_id] = unit
+            result = {
+                "document_version": units[0].document_version if units else "",
+                "units": [_jsonable(unit.properties()) for unit in units],
+            }
+            trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
+            await self._finish(
+                reservation, run_id, invocation_id, op, digest, result, trace,
+                {"op": op, "count": len(units), "units": [unit.unit_id for unit in units]},
+            )
+            return Materialization(
+                document_version=units[0].document_version if units else "",
+                units=tuple(units),
+                replayed=False,
+                trace=trace,
+            )
+        except Exception:
+            self._release(reservation)
+            raise
+
+    def _validate_coverage(
+        self,
+        units: Sequence[TextUnitRecord],
+        *,
+        document_length: int,
+        source_bytes: bytes | None,
+    ) -> None:
+        sources = {(unit.source_uri, unit.document_version, unit.content_sha256) for unit in units}
         if len(sources) != 1:
             raise TextUnitCoverageError("all units must share source_uri/document_version")
         seen: set[str] = set()
@@ -105,9 +276,9 @@ class TextUnitStore:
             if unit.unit_id in seen:
                 raise TextUnitCoverageError(f"duplicate unit_id {unit.unit_id}")
             seen.add(unit.unit_id)
-            m = _LOCATOR.fullmatch(unit.raw_locator)
-            assert m is not None
-            start, end = int(m.group(1)), int(m.group(2))
+            match = _LOCATOR.fullmatch(unit.raw_locator)
+            assert match is not None
+            start, end = int(match.group(1)), int(match.group(2))
             if start < 0 or end > document_length:
                 raise TextUnitCoverageError("unit span outside document_length")
             spans.append((start, end))
@@ -119,87 +290,102 @@ class TextUnitStore:
             cursor = end
         if cursor != document_length:
             raise TextUnitCoverageError("units do not cover the declared document length")
-        if source_bytes is not None:
-            digest = hashlib.sha256(source_bytes).hexdigest()
-            if any(u.content_sha256 != digest for u in units):
-                raise TextUnitCoverageError("unit content_sha256 does not match source bytes")
-            if len({u.content_sha256 for u in units}) != 1:
-                raise TextUnitCoverageError("mixed content_sha256 in one materialization")
-            try:
-                decoded = source_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise TextUnitCoverageError("source_bytes is not valid UTF-8") from exc
-            for u in units:
-                m = _LOCATOR.fullmatch(u.raw_locator)
-                assert m is not None
-                raw_text = decoded[int(m.group(1)):int(m.group(2))]
-                if hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != u.raw_text_sha256:
-                    raise TextUnitCoverageError("raw locator does not match raw_text_sha256 over decoded text")
-                if u.quote is not None and raw_text != u.quote:
-                    raise TextUnitCoverageError("raw locator does not re-slice decoded source text")
-                normalized = " ".join(raw_text.split())
-                if u.normalized_locator:
-                    nm = _LOCATOR.fullmatch(u.normalized_locator)
-                    assert nm is not None
-                    a, b = int(nm.group(1)), int(nm.group(2))
-                    if a < 0 or b > len(normalized) or normalized[a:b] != normalized:
-                        raise TextUnitCoverageError("normalized_locator must cover the unit-relative normalized text")
-                if u.coverage_sha256 and hashlib.sha256(normalized.encode("utf-8")).hexdigest() != u.coverage_sha256:
-                    raise TextUnitCoverageError("coverage_sha256 does not match normalized text")
-                if not u.normalization_version or not u.parser_version:
-                    raise TextUnitCoverageError("normalization_version and parser_version are required")
-        if self.boundary.graph_id is None:
-            await self.open()
-        if self.boundary.graph_id != self.graph_id:
-            raise TextUnitGraphError(f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}")
-        ids = {u.unit_id for u in units}
+        if source_bytes is None:
+            return
+        digest = hashlib.sha256(source_bytes).hexdigest()
+        if any(unit.content_sha256 != digest for unit in units):
+            raise TextUnitCoverageError("unit content_sha256 does not match source bytes")
+        if len({unit.content_sha256 for unit in units}) != 1:
+            raise TextUnitCoverageError("mixed content_sha256 in one materialization")
+        try:
+            decoded = source_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise TextUnitCoverageError("source_bytes is not valid UTF-8") from exc
+        for unit in units:
+            match = _LOCATOR.fullmatch(unit.raw_locator)
+            assert match is not None
+            raw_text = decoded[int(match.group(1)):int(match.group(2))]
+            if hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != unit.raw_text_sha256:
+                raise TextUnitCoverageError("raw locator does not match raw_text_sha256 over decoded text")
+            if unit.quote is not None and raw_text != unit.quote:
+                raise TextUnitCoverageError("raw locator does not re-slice decoded source text")
+            normalized = " ".join(raw_text.split())
+            if unit.normalized_locator:
+                normalized_match = _LOCATOR.fullmatch(unit.normalized_locator)
+                assert normalized_match is not None
+                start, end = int(normalized_match.group(1)), int(normalized_match.group(2))
+                if start < 0 or end > len(normalized) or normalized[start:end] != normalized:
+                    raise TextUnitCoverageError("normalized_locator must cover the unit-relative normalized text")
+            if unit.coverage_sha256 and hashlib.sha256(normalized.encode("utf-8")).hexdigest() != unit.coverage_sha256:
+                raise TextUnitCoverageError("coverage_sha256 does not match normalized text")
+            if not unit.normalization_version or not unit.parser_version:
+                raise TextUnitCoverageError("normalization_version and parser_version are required")
+
+    @staticmethod
+    def _validate_relations(units: Sequence[TextUnitRecord]) -> None:
+        ids = {unit.unit_id for unit in units}
         for unit in units:
             for rel in unit.relations:
                 if rel.get("target_unit_id") not in ids:
-                    raise TextUnitRelationError(f"external relation target {rel.get('target_unit_id')!r} is not materialized")
-        mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
-        for unit in units:
-            for i, rel in enumerate(unit.relations):
-                target = rel.get("target_unit_id")
-                mutations.append(GraphMutation.upsert_edge(EdgeRecord(
-                    edge_id=f"{unit.unit_id}:{rel.get('type', 'RELATED')}:{target}:{i}",
-                    source_id=unit.unit_id, target_id=str(target),
-                    kind=str(rel.get("type", "RELATED")),
-                    properties=dict(rel.get("properties") or {}),
-                )))
-        await self.boundary.mutate(*mutations)
-        for unit in units:
-            self._units[unit.unit_id] = unit
-        self._trace = {"units_materialized": True, "coverage_gaps": [], "truncation_without_receipt": False,
-                       "ledgers": ["swe:runstore"], "reader_chunking": False, "traverse_bypass": False,
-                       "provenance_missing": False}
-        self._journal.append({"op": "textunit.materialize.v1", "count": len(units), "units": [u.unit_id for u in units]})
-        await self._record("textunit", "materialize", "textunit.materialize.v1", {"units": [u.unit_id for u in units]})
-        return Materialization(document_version=units[0].document_version if units else "", units=tuple(units))
+                    raise TextUnitRelationError(
+                        f"external relation target {rel.get('target_unit_id')!r} is not materialized"
+                    )
 
-    async def _record(self, run_id: str, invocation_id: str, op: str, payload: dict[str, Any]) -> None:
-        journal = RunStoreOperationJournal(self._run_store, run_id)
-        await journal.append(f"{run_id}:{invocation_id}", {"op": op, **payload})
+    async def query(
+        self,
+        unit_ids: Sequence[str],
+        *,
+        run_id: str = "textunit",
+        invocation_id: str = "query",
+    ) -> TextUnitQueryResult:
+        run_id = _require_id(run_id, "run_id")
+        invocation_id = _require_id(invocation_id, "invocation_id")
+        op = "textunit.query.v1"
+        digest = _digest({"unit_ids": list(unit_ids)})
+        saved = await self._saved(run_id, invocation_id, op, digest)
+        if saved is not None:
+            return self._query_from(saved)
+        reservation = self._reserve(run_id, invocation_id, op)
+        try:
+            found = await self._find_units(unit_ids)
+            result = {"units": [_jsonable(unit.properties()) for unit in found]}
+            trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
+            await self._finish(reservation, run_id, invocation_id, op, digest, result, trace)
+            return TextUnitQueryResult(found, replayed=False, trace=trace)
+        except Exception:
+            self._release(reservation)
+            raise
 
-    async def query(self, unit_ids: Sequence[str], *, run_id: str = "textunit", invocation_id: str = "query") -> tuple[TextUnitRecord, ...]:
-        out = []
-        for uid in unit_ids:
-            if uid in self._units:
-                out.append(self._units[uid])
-                continue
-            page = await self.boundary.query_nodes(NodePattern(kinds=frozenset({"TextUnit"}), properties=(PropertyFilter("unit_id", "eq", uid),)))
-            for node in page.items:
-                out.append(self._from_node(node))
-        await self._record(run_id, invocation_id, "textunit.query.v1", {"units": [u.unit_id for u in out]})
-        return tuple(out)
-
-    async def traverse(self, start_ids: Sequence[str], *, max_depth: int = 1):
-        # Fail closed: do not return [] when the adapter lacks traversal.
+    async def traverse(
+        self,
+        start_ids: Sequence[str],
+        *,
+        max_depth: int = 1,
+        run_id: str = "textunit",
+        invocation_id: str = "traverse",
+    ) -> TextUnitPage:
+        run_id = _require_id(run_id, "run_id")
+        invocation_id = _require_id(invocation_id, "invocation_id")
+        op = "textunit.traverse.v1"
+        digest = _digest({"start_ids": list(start_ids), "max_depth": max_depth})
+        saved = await self._saved(run_id, invocation_id, op, digest)
+        if saved is not None:
+            return self._page_from(saved)
         if not self.boundary.capabilities.traverse:
             raise UnsupportedCapabilityError("traverse", adapter="textunit-store")
-        page = await self.boundary.traverse(start_ids, max_depth=max_depth)
-        await self._record("textunit", "traverse", "textunit.traverse.v1", {"start": list(start_ids), "returned": len(page.items)})
-        return page
+        reservation = self._reserve(run_id, invocation_id, op)
+        try:
+            page = await self.boundary.traverse(start_ids, max_depth=max_depth)
+            result = {
+                "items": [_jsonable(_path_to_json(item)) for item in page.items],
+                "next_cursor": page.next_cursor,
+            }
+            trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
+            await self._finish(reservation, run_id, invocation_id, op, digest, result, trace)
+            return TextUnitPage(items=page.items, next_cursor=page.next_cursor, replayed=False, trace=trace)
+        except Exception:
+            self._release(reservation)
+            raise
 
     async def map_units(self, unit_ids: Sequence[str], *, run_id: str, invocation_id: str):
         """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
@@ -225,27 +411,194 @@ class TextUnitStore:
         )
         return await runner.run(envelope)
 
-    async def assess(self, unit_ids: Sequence[str]) -> tuple[AssessmentTask, ...]:
-        units = await self.query(unit_ids)
-        found = {u.unit_id for u in units}
-        missing = [uid for uid in unit_ids if uid not in found]
+    async def assess(
+        self,
+        unit_ids: Sequence[str],
+        *,
+        run_id: str = "textunit",
+        invocation_id: str = "assess",
+    ) -> TextUnitAssessResult:
+        run_id = _require_id(run_id, "run_id")
+        invocation_id = _require_id(invocation_id, "invocation_id")
+        op = "textunit.assess.v1"
+        digest = _digest({"unit_ids": list(unit_ids)})
+        saved = await self._saved(run_id, invocation_id, op, digest)
+        if saved is not None:
+            return self._assess_from(saved)
+        found = await self._find_units(unit_ids)
+        found_ids = {unit.unit_id for unit in found}
+        missing = [unit_id for unit_id in unit_ids if unit_id not in found_ids]
         if missing:
             raise TextUnitNotFoundError(f"not materialized: {', '.join(missing)}")
-        self._journal.append({"op": "textunit.assess.v1", "units": [u.unit_id for u in units]})
-        await self._record("textunit", "assess", "textunit.assess.v1", {"units": [u.unit_id for u in units]})
-        return tuple(
-            AssessmentTask(
-                unit_id=u.unit_id, source_uri=u.source_uri, document_version=u.document_version,
-                content_sha256=u.content_sha256, raw_locator=u.raw_locator,
-                raw_text_sha256=u.raw_text_sha256, quote=u.quote,
-                relations=tuple(dict(r) for r in u.relations),
+        reservation = self._reserve(run_id, invocation_id, op)
+        try:
+            tasks = tuple(
+                AssessmentTask(
+                    unit_id=unit.unit_id, source_uri=unit.source_uri, document_version=unit.document_version,
+                    content_sha256=unit.content_sha256, raw_locator=unit.raw_locator,
+                    raw_text_sha256=unit.raw_text_sha256, quote=unit.quote,
+                    relations=tuple(dict(rel) for rel in unit.relations),
+                )
+                for unit in found
             )
-            for u in units
+            result = {"tasks": [_jsonable(_task_to_json(task)) for task in tasks]}
+            trace = self._emit(
+                op=op,
+                run_id=run_id,
+                invocation_id=invocation_id,
+                result=result,
+                assessed_units=tuple(task.unit_id for task in tasks),
+                ledger_before_provider=True,
+            )
+            await self._finish(
+                reservation, run_id, invocation_id, op, digest, result, trace,
+                {"op": op, "units": [unit.unit_id for unit in found]},
+            )
+            return TextUnitAssessResult(tasks, replayed=False, trace=trace)
+        except Exception:
+            self._release(reservation)
+            raise
+
+    async def _find_units(self, unit_ids: Sequence[str]) -> list[TextUnitRecord]:
+        found: list[TextUnitRecord] = []
+        for unit_id in unit_ids:
+            if unit_id in self._units:
+                found.append(self._units[unit_id])
+                continue
+            if self.boundary.graph_id is None:
+                continue
+            page = await self.boundary.query_nodes(NodePattern(
+                kinds=frozenset({"TextUnit"}),
+                properties=(PropertyFilter("unit_id", "eq", unit_id),),
+            ))
+            for node in page.items:
+                found.append(self._from_node(node))
+        return found
+
+    def _journal_for_ledger(self) -> RunStoreOperationJournal:
+        return RunStoreOperationJournal(self._run_store, _LEDGER_RUN_ID, namespace=_LEDGER_NAMESPACE)
+
+    async def _saved(self, run_id: str, invocation_id: str, op: str, digest: str) -> dict[str, Any] | None:
+        events = await self._journal_for_ledger().read(f"{run_id}:{invocation_id}")
+        if not events:
+            return None
+        event = events[-1]
+        if event.get("op") != op or event.get("input_digest") != digest:
+            raise TextUnitError("recorded invocation does not match this call")
+        trace_data = event.get("trace")
+        if not isinstance(trace_data, Mapping) or not isinstance(event.get("result"), Mapping):
+            raise TextUnitError("recorded invocation has no replayable result")
+        self._last_trace = TextUnitOperationTrace.from_dict(trace_data)
+        return event
+
+    async def _finish(
+        self,
+        reservation: Any,
+        run_id: str,
+        invocation_id: str,
+        op: str,
+        digest: str,
+        result: Mapping[str, Any],
+        trace: TextUnitOperationTrace,
+        memory_event: Mapping[str, Any] | None = None,
+    ) -> None:
+        await self._journal_for_ledger().append(f"{run_id}:{invocation_id}", {
+            "op": op,
+            "run_id": run_id,
+            "invocation_id": invocation_id,
+            "input_digest": digest,
+            "result": _jsonable(result),
+            "trace": trace.to_dict(),
+        })
+        if memory_event is not None:
+            self._journal.append(dict(memory_event))
+        self._settle(reservation)
+
+    def _emit(
+        self,
+        *,
+        op: str,
+        run_id: str,
+        invocation_id: str,
+        result: Mapping[str, Any],
+        assessed_units: tuple[str, ...] = (),
+        ledger_before_provider: bool = False,
+    ) -> TextUnitOperationTrace:
+        trace = TextUnitOperationTrace(
+            op=op,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            result=_jsonable(result),
+            units_materialized=bool(self._units),
+            assessment_before_units=False,
+            coverage_gaps=(),
+            truncation_without_receipt=False,
+            ledgers=(_LEDGER_ID,),
+            ledger_before_provider=ledger_before_provider,
+            reader_chunking=False,
+            traverse_bypass=False,
+            provenance_missing=False,
+            assessed_units=assessed_units,
+        )
+        self._last_trace = trace
+        return trace
+
+    def _reserve(self, run_id: str, invocation_id: str, op: str):
+        return self._runtime_budget.reserve(BudgetRequest(
+            run_id=run_id,
+            invocation_id=f"{op}:{run_id}:{invocation_id}",
+            node_id=op,
+            kind="textunit",
+            name=op,
+            input={"op": op, "run_id": run_id, "invocation_id": invocation_id},
+        ))
+
+    def _settle(self, reservation: Any) -> None:
+        if reservation is None:
+            return
+        self._runtime_budget.settle(reservation, BudgetOutcome(ok=True, value={"ok": True}))
+
+    def _release(self, reservation: Any) -> None:
+        if reservation is None:
+            return
+        self._runtime_budget.release(reservation)
+
+    def _materialization_from(self, event: Mapping[str, Any]) -> Materialization:
+        result = event["result"]
+        units = tuple(_unit_from_json(item) for item in result.get("units") or ())
+        return Materialization(
+            document_version=str(result.get("document_version") or ""),
+            units=units,
+            replayed=True,
+            trace=self._last_trace,
+        )
+
+    def _query_from(self, event: Mapping[str, Any]) -> TextUnitQueryResult:
+        units = tuple(_unit_from_json(item) for item in event["result"].get("units") or ())
+        assert self._last_trace is not None
+        return TextUnitQueryResult(units, replayed=True, trace=self._last_trace)
+
+    def _assess_from(self, event: Mapping[str, Any]) -> TextUnitAssessResult:
+        tasks = tuple(_task_from_json(item) for item in event["result"].get("tasks") or ())
+        assert self._last_trace is not None
+        return TextUnitAssessResult(tasks, replayed=True, trace=self._last_trace)
+
+    def _page_from(self, event: Mapping[str, Any]) -> TextUnitPage:
+        result = event["result"]
+        items = tuple(_path_from_json(item) for item in result.get("items") or ())
+        assert self._last_trace is not None
+        return TextUnitPage(
+            items=items,
+            next_cursor=result.get("next_cursor"),
+            replayed=True,
+            trace=self._last_trace,
         )
 
     @property
-    def gate_trace(self) -> dict[str, Any]:
-        return dict(self._trace)
+    def gate_trace(self) -> TextUnitOperationTrace | dict[str, Any]:
+        if self._last_trace is None:
+            return {}
+        return self._last_trace
 
     @property
     def journal(self) -> tuple[dict[str, Any], ...]:
@@ -253,16 +606,48 @@ class TextUnitStore:
 
     @staticmethod
     def _from_node(node: NodeRecord) -> TextUnitRecord:
-        p = node.properties
+        properties = node.properties
         return TextUnitRecord(
-            unit_id=str(p["unit_id"]), source_uri=str(p["source_uri"]),
-            document_version=str(p["document_version"]), content_sha256=str(p["content_sha256"]),
-            raw_locator=str(p["raw_locator"]), raw_text_sha256=str(p["raw_text_sha256"]),
-            quote=p.get("quote"),
-            normalization_version=str(p.get("normalization_version") or ""),
-            normalized_locator=str(p.get("normalized_locator") or ""),
-            coverage_sha256=str(p.get("coverage_sha256") or ""),
-            parser_version=str(p.get("parser_version") or ""),
-            structure=p.get("structure") or {},
-            relations=tuple(p.get("relations") or ()),
+            unit_id=str(properties["unit_id"]), source_uri=str(properties["source_uri"]),
+            document_version=str(properties["document_version"]), content_sha256=str(properties["content_sha256"]),
+            raw_locator=str(properties["raw_locator"]), raw_text_sha256=str(properties["raw_text_sha256"]),
+            quote=properties.get("quote"),
+            normalization_version=str(properties.get("normalization_version") or ""),
+            normalized_locator=str(properties.get("normalized_locator") or ""),
+            coverage_sha256=str(properties.get("coverage_sha256") or ""),
+            parser_version=str(properties.get("parser_version") or ""),
+            structure=properties.get("structure") or {},
+            relations=tuple(properties.get("relations") or ()),
         )
+
+
+def _task_to_json(task: AssessmentTask) -> dict[str, Any]:
+    return {
+        "unit_id": task.unit_id,
+        "source_uri": task.source_uri,
+        "document_version": task.document_version,
+        "content_sha256": task.content_sha256,
+        "raw_locator": task.raw_locator,
+        "raw_text_sha256": task.raw_text_sha256,
+        "quote": task.quote,
+        "relations": [dict(rel) for rel in task.relations],
+    }
+
+
+def _path_to_json(path: GraphPath) -> dict[str, Any]:
+    return {
+        "nodes": [
+            {"node_id": node.node_id, "kinds": list(node.kinds), "properties": dict(node.properties)}
+            for node in path.nodes
+        ],
+        "edges": [
+            {
+                "edge_id": edge.edge_id,
+                "source_id": edge.source_id,
+                "target_id": edge.target_id,
+                "kind": edge.kind,
+                "properties": dict(edge.properties),
+            }
+            for edge in path.edges
+        ],
+    }
