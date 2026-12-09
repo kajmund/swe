@@ -79,8 +79,20 @@ the raw locator re-slices the preserved bytes (`raw[start:end] == quote`); a
 relation target is a unit id in the same materialization or an explicitly
 external id; `content_sha256` is 64 lowercase hex.
 
-**Coordinate space (pinned).** Leaf units cover the normalized original text
-for coverage/completeness; `coverage_sha256` hashes the normalized unit text.
+**Durable identity vs materialization scope.** `unit_id` is unique within one
+materialization. The durable identity that survives re-materialization is the
+tuple (`source_uri`, `document.version`, `content_sha256`,
+`normalization_version`, `parser_version`, `raw_locator`, `raw_text_sha256`).
+A deterministic segmenter for that tuple must reproduce the same unit ids;
+otherwise `unit_id` is explicitly materialization-scoped and the tuple is the
+identity. No cross-version or cross-coordinate-space reuse.
+
+**Coordinate space (pinned).** `raw_locator` is the canonical evidence locator:
+character offsets over the **preserved original** bytes. Leaf units cover the
+normalized original text for coverage/completeness in a separate normalized
+coordinate space; `coverage_sha256` hashes the normalized unit text. The two
+spaces are never conflated, and the normalization version is carried
+separately.
 Evidence identity and admission bind to the **raw** preserved bytes:
 `raw_text_sha256`/`quote` hash the raw unit text, and `raw_locator` must
 re-slice the admitted raw bytes. A `normalization_version` change — like a
@@ -137,26 +149,43 @@ materialize relation edges and query them explicitly through `textunit.query.v1`
 
 ### 3.4 `textunit.assess.v1`
 
-The map/microtask envelope. One task item per unit (or child view):
+The map/microtask envelope. One task item per materialized unit (or a view of
+it). The item is **self-sufficient**: a handler receives everything it needs
+without re-reading the run.
 
 ```json
 {
-  "unit_id": "…", "document_version": "…", "locator": "chars:S-E",
-  "text_sha256": "…", "parser_version": "…", "structure_path": ["…"],
+  "unit_id": "…",                       // materialized unit assessed (parent when a view is present)
+  "source_uri": "…", "document_version": "…", "content_sha256": "…64 hex…",
+  "normalization_version": "…", "parser_version": "…",
+  "raw_locator": "chars:S-E", "raw_text_sha256": "…64 hex…",
+  "coverage_sha256": "…64 hex…", "structure_path": ["…"],
   "relations": [{"type": "…", "target_unit_id": "…"}],
-  "view": {"parent_unit_id": "…", "covered_locator": "chars:S2-E2"}
+  "view": {
+    "covered_unit_ids": ["…"],
+    "complete": false,
+    "uncovered_ranges": [{"locator": "chars:S2-E2", "reason": "…"}]
+  }
 }
 ```
 
-- `view` is present only when the model-input bound is smaller than the unit; it
-  records the parent unit and the **covered child range**. A bounded view is
-  never presented as the unit and never as a silent prefix.
+- `view` is present only when the model-input bound is smaller than the unit.
+  `unit_id` stays the **materialized unit** (the parent); `covered_unit_ids`
+  names the child units actually assessed; `complete` plus `uncovered_ranges`
+  (each with a typed reason) make coverage explicit. A bounded view is never
+  presented as a unit and never as a silent prefix. The model-input bound is an
+  **opaque Research parameter**, not a SWE constant (never a 16k unit id).
 - The SWE task dispatches a Research-provided assess handler (the reader chain:
   Laya/JEV/etc.) inside the SWE run; SWE does not choose readers, thresholds,
   aggregation or admission.
+- **Result echo** (recorded in the journal and returned per item): `unit_id`,
+  `source_uri`, `document_version`, `content_sha256`, `normalization_version`,
+  `raw_locator`, `raw_text_sha256`, view coverage
+  (`covered_unit_ids`/`complete`/`uncovered_ranges`), outcome
+  (`SUPPORTS`/`CONTRADICTS`/`INSUFFICIENT`/abstention), confidence, reason and
+  provider identity.
 - Journal before the provider call; budget reserve/settle; typed outcomes
-  (`SUPPORTS`/`CONTRADICTS`/`INSUFFICIENT`/abstention) travel as data; replay
-  returns the recorded outcome without redispatch.
+  travel as data; replay returns the recorded outcome without redispatch.
 - Fan-out uses `swe.microtasks` (static DAG → homogeneous task layers,
   `a490b31`); no per-item routing and no second scheduler.
 
@@ -169,9 +198,12 @@ For one run:
 2. `textunit.traverse.v1` (or an explicit typed "traverse not required for this
    need") journal entry precedes the first assessment of that need.
 3. Every `textunit.assess.v1` input names a unit id that exists in the
-   materialization for the same `document.version` + `content_sha256`.
-4. A bounded view records the parent unit and covered child range; otherwise the
-   assessment input is the complete unit.
+   materialization for the same `document.version` + `content_sha256`; when a
+   view is present, every `covered_unit_id` is a materialized unit for that same
+   version + hash, and the view is complete or its gaps carry typed reasons.
+4. Assess iterates materialized units/views, never reader windows: a bounded
+   view names its covered units; otherwise the assessment input is the complete
+   unit.
 5. The run ledger contains every materialize/traverse/assess entry with budget
    reserve/settle; replay does not redispatch.
 
@@ -190,7 +222,11 @@ Static checks (Research tree):
   (`ordinary_reader.READER_MAX_PASSAGE_CHARS`,
   `ordinary_live_reader._reader_windows`,
   `proposition_extract.select_*_passages`) stay allowlisted until the
-  replacement lands.
+  replacement lands. The PR #282 allowlist entry carries a **machine-checkable
+  retirement condition**: `remove_when` = `textunit_pipeline_check --strict`
+  passes with the entry absent **and** fixtures A+B pass. Strict mode fails a
+  stale entry when the replacement trace (`textunit.materialize.v1` reachable in
+  the active SWD) is present, so retirement cannot be forgotten.
 - The `textunit.*` operation ids appear only in the SWE-side implementation and
   the Research dispatcher, not in a second client.
 
@@ -233,7 +269,10 @@ Trace checks (run artifact):
 3. Typed-reason naming: keep `window_uncovered` through the interim gate or
    introduce a unit-specific reason (Research).
 4. Whether Traverse-before-assessment is mandatory for every need or only
-   long/multi-unit sources (owner).
+   long/multi-unit sources (owner). **Owner must resolve this before the gate
+   runs in `--strict`.** Default until then: every long-document need has
+   either a `textunit.traverse.v1` entry or a typed "traverse not required"
+   exception; long/multi-unit sources require traverse.
 5. Parity-fixture ownership and the exact retirement condition for PR #282
    (t1yw/t2j7).
 6. SWE-specific: extend the Traverse adapter vs materialize-edges-and-query;
