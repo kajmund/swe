@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from swe.graph_boundary import GraphBoundary, GraphCapabilities, InMemoryGraphAdapter, UnsupportedCapabilityError
+from swe.graph_operation import RunStoreOperationJournal
 from swe.textunit import TextUnitRecord, TextUnitStore, textunit_pipeline_check
 
 
@@ -201,6 +202,19 @@ def test_normalized_locator_is_unit_relative():
         store = TextUnitStore()
         await store.open()
         await store.materialize([u0, u1], document_length=6, source_bytes=raw)
+    asyncio.run(run())
+
+
+def test_all_ops_write_runstore_journal():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        await store.materialize([unit("u1", 0, 5, "alpha")], document_length=5)
+        await store.query(["u1"])
+        await store.assess(["u1"])
+        journal = RunStoreOperationJournal(store._run_store, "textunit")
+        events = await journal.read("textunit:materialize")
+        assert events and events[0]["op"] == "textunit.materialize.v1"
     asyncio.run(run())
 
 

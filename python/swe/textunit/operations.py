@@ -174,9 +174,14 @@ class TextUnitStore:
                        "ledgers": ["swe:runstore"], "reader_chunking": False, "traverse_bypass": False,
                        "provenance_missing": False}
         self._journal.append({"op": "textunit.materialize.v1", "count": len(units), "units": [u.unit_id for u in units]})
+        await self._record("textunit", "materialize", "textunit.materialize.v1", {"units": [u.unit_id for u in units]})
         return Materialization(document_version=units[0].document_version if units else "", units=tuple(units))
 
-    async def query(self, unit_ids: Sequence[str]) -> tuple[TextUnitRecord, ...]:
+    async def _record(self, run_id: str, invocation_id: str, op: str, payload: dict[str, Any]) -> None:
+        journal = RunStoreOperationJournal(self._run_store, run_id)
+        await journal.append(f"{run_id}:{invocation_id}", {"op": op, **payload})
+
+    async def query(self, unit_ids: Sequence[str], *, run_id: str = "textunit", invocation_id: str = "query") -> tuple[TextUnitRecord, ...]:
         out = []
         for uid in unit_ids:
             if uid in self._units:
@@ -185,13 +190,16 @@ class TextUnitStore:
             page = await self.boundary.query_nodes(NodePattern(kinds=frozenset({"TextUnit"}), properties=(PropertyFilter("unit_id", "eq", uid),)))
             for node in page.items:
                 out.append(self._from_node(node))
+        await self._record(run_id, invocation_id, "textunit.query.v1", {"units": [u.unit_id for u in out]})
         return tuple(out)
 
     async def traverse(self, start_ids: Sequence[str], *, max_depth: int = 1):
         # Fail closed: do not return [] when the adapter lacks traversal.
         if not self.boundary.capabilities.traverse:
             raise UnsupportedCapabilityError("traverse", adapter="textunit-store")
-        return await self.boundary.traverse(start_ids, max_depth=max_depth)
+        page = await self.boundary.traverse(start_ids, max_depth=max_depth)
+        await self._record("textunit", "traverse", "textunit.traverse.v1", {"start": list(start_ids), "returned": len(page.items)})
+        return page
 
     async def map_units(self, unit_ids: Sequence[str], *, run_id: str, invocation_id: str):
         """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
@@ -224,6 +232,7 @@ class TextUnitStore:
         if missing:
             raise TextUnitNotFoundError(f"not materialized: {', '.join(missing)}")
         self._journal.append({"op": "textunit.assess.v1", "units": [u.unit_id for u in units]})
+        await self._record("textunit", "assess", "textunit.assess.v1", {"units": [u.unit_id for u in units]})
         return tuple(
             AssessmentTask(
                 unit_id=u.unit_id, source_uri=u.source_uri, document_version=u.document_version,
