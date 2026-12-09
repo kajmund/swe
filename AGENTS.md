@@ -31,6 +31,7 @@ After a normal merge, add verification of the merged SHA to the same receipt.
 - [docs/specs/swe-runtime.md](docs/specs/swe-runtime.md) — kernel and host ownership.
 - [docs/specs/swe-budget-runtime.md](docs/specs/swe-budget-runtime.md) — reserve, settle, and the runtime ledger.
 - [docs/specs/swe-swd-1.1.md](docs/specs/swe-swd-1.1.md) — SWD 1.1 ready-map contract.
+- [docs/architecture/textunit-operations.md](docs/architecture/textunit-operations.md) — design for the SWE-owned TextUnit / Traverse / map operation family used as long-document working memory. SWE owns execution, budget, journal and replay; Research/OverGraph owns the TextUnit schema, structural segmentation, ranking and admission. No reader-owned chunker, scheduler or ledger.
 - [SWE–Research execution boundary](https://github.com/kajmund/research/blob/1ef337ad8356bd830d85df703340e5e3bea14ed1/docs/architecture/swe-research-execution-boundary.md#mandatory-overgraph-execution-boundary-normative-2026-11-22) — Research `1ef337ad8356bd830d85df703340e5e3bea14ed1`. SWE owns dispatch, budget, journal, and replay. Research owns evidence. The boundary document lives in the Research repository.
 
 ## Local CI
