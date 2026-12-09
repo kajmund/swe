@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+from dataclasses import replace
 
 import pytest
 
@@ -30,6 +31,8 @@ def test_materialize_query_assess_roundtrip():
         assert m.coverage == ((0, 5), (5, 10))
         assert [u.unit_id for u in await store.query(["u1", "u2"])] == ["u1", "u2"]
         mapped = await store.map_units(["u1", "u2"])
+        mapped2 = await store.map_units(["u1", "u2"])
+        assert mapped2.replayed is False
         assert mapped.value.mapping["u1"] == ("u1",)
         tasks = await store.assess(["u1"])
         assert tasks[0].unit_id == "u1"
@@ -60,6 +63,29 @@ def test_overlap_rejected():
         store = TextUnitStore()
         with pytest.raises(ValueError):
             await store.materialize([unit("u1", 0, 6, "alpha"), unit("u2", 5, 10, "beta")], document_length=10)
+    asyncio.run(run())
+
+
+def test_relation_edges_materialized_and_traversable():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        u1 = unit("u1", 0, 5, "alpha")
+        u2 = unit("u2", 5, 10, "beta")
+        u1 = replace(u1, relations=({"type": "NEXT", "target_unit_id": "u2"},))
+        await store.materialize([u1, u2], document_length=10)
+        page = await store.traverse(["u1"], max_depth=1)
+        assert page.items
+    asyncio.run(run())
+
+
+def test_graph_mismatch_rejected():
+    async def run():
+        store = TextUnitStore(graph_id="textunits")
+        await store.open()
+        await store.boundary.open_graph("other")
+        with pytest.raises(Exception):
+            await store.materialize([unit("u1", 0, 5, "alpha")], document_length=5)
     asyncio.run(run())
 
 

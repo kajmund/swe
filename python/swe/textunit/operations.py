@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 from swe.graph_boundary import (
+    EdgeRecord,
     GraphBoundary,
     GraphMutation,
     InMemoryGraphAdapter,
@@ -54,7 +55,7 @@ class _FixedPolicy:
     def settle(self, request: BudgetRequest, outcome: BudgetOutcome) -> int:
         return 1 if outcome.ok else 0
 
-from .model import Materialization, TextUnitCoverageError, TextUnitNotFoundError, TextUnitRecord, _LOCATOR
+from .model import Materialization, TextUnitCoverageError, TextUnitGraphError, TextUnitNotFoundError, TextUnitRecord, _LOCATOR
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,8 @@ class TextUnitStore:
         self.events: list[dict[str, Any]] = []
         self._units: dict[str, TextUnitRecord] = {}
         self._journal: list[dict[str, Any]] = []
+        self._map_journal = MemoryOperationJournal()
+        self._map_counter = 0
 
     async def open(self) -> None:
         await self.boundary.open_graph(self.graph_id)
@@ -98,7 +101,20 @@ class TextUnitStore:
                 raise ValueError("overlapping TextUnit coverage")
         if self.boundary.graph_id is None:
             await self.open()
+        if self.boundary.graph_id != self.graph_id:
+            raise TextUnitGraphError(f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}")
         mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
+        ids = {u.unit_id for u in units}
+        for unit in units:
+            for i, rel in enumerate(unit.relations):
+                target = rel.get("target_unit_id")
+                if target in ids:
+                    mutations.append(GraphMutation.upsert_edge(EdgeRecord(
+                        edge_id=f"{unit.unit_id}:{rel.get('type', 'RELATED')}:{target}:{i}",
+                        source_id=unit.unit_id, target_id=str(target),
+                        kind=str(rel.get("type", "RELATED")),
+                        properties=dict(rel.get("properties") or {}),
+                    )))
         if mutations:
             await self.boundary.mutate(*mutations)
         for unit in units:
@@ -128,9 +144,10 @@ class TextUnitStore:
     async def map_units(self, unit_ids: Sequence[str]):
         """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
         runtime_budget = RuntimeBudget(_MemoryLedger(), _FixedPolicy(), account="textunit")
+        self._map_counter += 1
         runner = GraphOperationRunner(
             self.boundary,
-            journal=MemoryOperationJournal(),
+            journal=self._map_journal,
             authorized_scopes={"textunit"},
             budget=runtime_budget,
         )
@@ -144,7 +161,7 @@ class TextUnitStore:
             ),
             auth_scope="textunit",
             run_id="textunit-slice",
-            invocation_id="map-units",
+            invocation_id=f"map-units-{self._map_counter}",
             budget=OperationBudget(account="textunit"),
         )
         return await runner.run(envelope)

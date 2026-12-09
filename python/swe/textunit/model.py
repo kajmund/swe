@@ -22,6 +22,10 @@ class TextUnitCoverageError(TextUnitError):
     """Coverage is incomplete or overlaps; no silent truncation."""
 
 
+class TextUnitGraphError(TextUnitError):
+    """The active graph is not the store's textunit graph."""
+
+
 @dataclass(frozen=True, slots=True)
 class TextUnitRecord:
     unit_id: str
