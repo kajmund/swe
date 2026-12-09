@@ -14,6 +14,14 @@ class TextUnitError(ValueError):
     """A TextUnit mechanical validation failed."""
 
 
+class TextUnitNotFoundError(TextUnitError):
+    """A requested unit was not materialized in this store."""
+
+
+class TextUnitCoverageError(TextUnitError):
+    """Coverage is incomplete or overlaps; no silent truncation."""
+
+
 @dataclass(frozen=True, slots=True)
 class TextUnitRecord:
     unit_id: str

@@ -38,3 +38,15 @@ The design is `docs/architecture/textunit-operations.md` (PR #35). This gate is
 mechanical only; Research owns semantic coverage/admission. The temporary PR
 #282 reader must not grow into a chunker, scheduler or ledger; JEVCrawl chunks
 are not a model.
+
+## Partial-slice limits (explicit, #36)
+
+This slice is **not** the canonical pipeline and does **not** satisfy the
+phase-2 gate. It has typed errors for missing units and coverage gaps, but it
+lacks: source-bytes re-slice + `content_sha256`; `normalization_version`,
+normalized locator, `coverage_sha256` and `parser_version`; view-vs-unit with
+typed uncovered ranges; journaled `textunit.traverse.v1`; durable identity; and
+an operation-emitted gate trace (the gate helper is caller-fed here). All four
+ops must move into the existing envelope and a durable RunStore ledger in v2.
+No reliance, Research integration, arms, labels or paid work is authorized
+until those gaps close and an exact-head review passes.

@@ -1,7 +1,7 @@
 """Minimal in-memory TextUnit execution slice (phase 3)."""
 
 from .gate import textunit_pipeline_check
-from .model import TextUnitRecord, TextUnitError, Materialization
+from .model import TextUnitRecord, TextUnitError, TextUnitNotFoundError, TextUnitCoverageError, Materialization
 from .operations import TextUnitStore
 
-__all__ = ["TextUnitRecord", "TextUnitError", "Materialization", "TextUnitStore", "textunit_pipeline_check"]
+__all__ = ["TextUnitRecord", "TextUnitError", "TextUnitNotFoundError", "TextUnitCoverageError", "Materialization", "TextUnitStore", "textunit_pipeline_check"]

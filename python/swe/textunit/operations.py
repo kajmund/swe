@@ -54,7 +54,7 @@ class _FixedPolicy:
     def settle(self, request: BudgetRequest, outcome: BudgetOutcome) -> int:
         return 1 if outcome.ok else 0
 
-from .model import Materialization, TextUnitRecord, _LOCATOR
+from .model import Materialization, TextUnitCoverageError, TextUnitNotFoundError, TextUnitRecord, _LOCATOR
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +82,7 @@ class TextUnitStore:
     async def open(self) -> None:
         await self.boundary.open_graph(self.graph_id)
 
-    async def materialize(self, units: Sequence[TextUnitRecord]) -> Materialization:
+    async def materialize(self, units: Sequence[TextUnitRecord], *, document_length: int) -> Materialization:
         seen: set[str] = set()
         spans: list[tuple[int, int]] = []
         for unit in units:
@@ -103,6 +103,8 @@ class TextUnitStore:
             await self.boundary.mutate(*mutations)
         for unit in units:
             self._units[unit.unit_id] = unit
+        if units and (spans[0][0] != 0 or spans[-1][1] != document_length):
+            raise TextUnitCoverageError("units do not cover the declared document length")
         self._journal.append({"op": "textunit.materialize.v1", "count": len(units), "units": [u.unit_id for u in units]})
         return Materialization(document_version=units[0].document_version if units else "", units=tuple(units))
 
@@ -149,6 +151,10 @@ class TextUnitStore:
 
     async def assess(self, unit_ids: Sequence[str]) -> tuple[AssessmentTask, ...]:
         units = await self.query(unit_ids)
+        found = {u.unit_id for u in units}
+        missing = [uid for uid in unit_ids if uid not in found]
+        if missing:
+            raise TextUnitNotFoundError(f"not materialized: {', '.join(missing)}")
         self._journal.append({"op": "textunit.assess.v1", "units": [u.unit_id for u in units]})
         return tuple(
             AssessmentTask(

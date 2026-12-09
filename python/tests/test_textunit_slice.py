@@ -26,7 +26,7 @@ def test_materialize_query_assess_roundtrip():
         store = TextUnitStore()
         await store.open()
         units = [unit("u1", 0, 5, "alpha"), unit("u2", 5, 10, "beta")]
-        m = await store.materialize(units)
+        m = await store.materialize(units, document_length=10)
         assert m.coverage == ((0, 5), (5, 10))
         assert [u.unit_id for u in await store.query(["u1", "u2"])] == ["u1", "u2"]
         mapped = await store.map_units(["u1", "u2"])
@@ -49,7 +49,7 @@ def test_traverse_fails_closed_without_capability():
     async def run():
         store = TextUnitStore(GraphBoundary(QueryOnly()))
         await store.open()
-        await store.materialize([unit("u1", 0, 5, "alpha")])
+        await store.materialize([unit("u1", 0, 5, "alpha")], document_length=5)
         with pytest.raises(UnsupportedCapabilityError):
             await store.traverse(["u1"])
     asyncio.run(run())
@@ -59,7 +59,24 @@ def test_overlap_rejected():
     async def run():
         store = TextUnitStore()
         with pytest.raises(ValueError):
-            await store.materialize([unit("u1", 0, 6, "alpha"), unit("u2", 5, 10, "beta")])
+            await store.materialize([unit("u1", 0, 6, "alpha"), unit("u2", 5, 10, "beta")], document_length=10)
+    asyncio.run(run())
+
+
+def test_assess_missing_unit_typed_error():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        with pytest.raises(Exception):
+            await store.assess(["missing"])
+    asyncio.run(run())
+
+
+def test_coverage_gap_typed_error():
+    async def run():
+        store = TextUnitStore()
+        with pytest.raises(Exception):
+            await store.materialize([unit("u1", 0, 5, "alpha")], document_length=10)
     asyncio.run(run())
 
 
