@@ -19,10 +19,11 @@ from swe.budget import BudgetOutcome, BudgetRequest, RuntimeBudget
 from swe.graph_operation import (
     GraphOperationRunner,
     MapCandidatesInputs,
-    MemoryOperationJournal,
     OperationBudget,
     OperationEnvelope,
+    RunStoreOperationJournal,
 )
+from swe.run_store import MemoryRunStore
 
 
 class _MemoryLedger:
@@ -79,8 +80,7 @@ class TextUnitStore:
         self.events: list[dict[str, Any]] = []
         self._units: dict[str, TextUnitRecord] = {}
         self._journal: list[dict[str, Any]] = []
-        self._map_journal = MemoryOperationJournal()
-        self._map_counter = 0
+        self._run_store = MemoryRunStore()
 
     async def open(self) -> None:
         await self.boundary.open_graph(self.graph_id)
@@ -146,7 +146,7 @@ class TextUnitStore:
         runtime_budget = RuntimeBudget(_MemoryLedger(), _FixedPolicy(), account="textunit")
         runner = GraphOperationRunner(
             self.boundary,
-            journal=self._map_journal,
+            journal=RunStoreOperationJournal(self._run_store, run_id),
             authorized_scopes={"textunit"},
             budget=runtime_budget,
         )
