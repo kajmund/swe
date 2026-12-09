@@ -141,10 +141,9 @@ class TextUnitStore:
             raise UnsupportedCapabilityError("traverse", adapter="textunit-store")
         return await self.boundary.traverse(start_ids, max_depth=max_depth)
 
-    async def map_units(self, unit_ids: Sequence[str]):
+    async def map_units(self, unit_ids: Sequence[str], *, run_id: str, invocation_id: str):
         """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
         runtime_budget = RuntimeBudget(_MemoryLedger(), _FixedPolicy(), account="textunit")
-        self._map_counter += 1
         runner = GraphOperationRunner(
             self.boundary,
             journal=self._map_journal,
@@ -160,8 +159,8 @@ class TextUnitStore:
                 limit=100,
             ),
             auth_scope="textunit",
-            run_id="textunit-slice",
-            invocation_id=f"map-units-{self._map_counter}",
+            run_id=run_id,
+            invocation_id=invocation_id,
             budget=OperationBudget(account="textunit"),
         )
         return await runner.run(envelope)

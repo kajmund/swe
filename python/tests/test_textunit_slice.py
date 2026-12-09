@@ -30,9 +30,10 @@ def test_materialize_query_assess_roundtrip():
         m = await store.materialize(units, document_length=10)
         assert m.coverage == ((0, 5), (5, 10))
         assert [u.unit_id for u in await store.query(["u1", "u2"])] == ["u1", "u2"]
-        mapped = await store.map_units(["u1", "u2"])
-        mapped2 = await store.map_units(["u1", "u2"])
-        assert mapped2.replayed is False
+        mapped = await store.map_units(["u1", "u2"], run_id="r1", invocation_id="i1")
+        mapped2 = await store.map_units(["u1", "u2"], run_id="r1", invocation_id="i1")
+        assert mapped.replayed is False
+        assert mapped2.replayed is True
         assert mapped.value.mapping["u1"] == ("u1",)
         tasks = await store.assess(["u1"])
         assert tasks[0].unit_id == "u1"
