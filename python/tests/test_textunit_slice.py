@@ -1,0 +1,71 @@
+import asyncio
+import hashlib
+
+import pytest
+
+from swe.graph_boundary import GraphBoundary, GraphCapabilities, InMemoryGraphAdapter, UnsupportedCapabilityError
+from swe.textunit import TextUnitRecord, TextUnitStore, textunit_pipeline_check
+
+
+def unit(uid, start, end, text):
+    return TextUnitRecord(
+        unit_id=uid,
+        source_uri="contract:1",
+        document_version="v1",
+        content_sha256="a" * 64,
+        raw_locator=f"chars:{start}-{end}",
+        raw_text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+        quote=text,
+        structure={"kind": "paragraph", "ordinal": start},
+        relations=(),
+    )
+
+
+def test_materialize_query_assess_roundtrip():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        units = [unit("u1", 0, 5, "alpha"), unit("u2", 5, 10, "beta")]
+        m = await store.materialize(units)
+        assert m.coverage == ((0, 5), (5, 10))
+        assert [u.unit_id for u in await store.query(["u1", "u2"])] == ["u1", "u2"]
+        mapped = await store.map_units(["u1", "u2"])
+        assert mapped.value.mapping["u1"] == ("u1",)
+        tasks = await store.assess(["u1"])
+        assert tasks[0].unit_id == "u1"
+        assert tasks[0].raw_locator == "chars:0-5"
+        assert [e["op"] for e in store.journal] == [
+            "textunit.materialize.v1", "textunit.assess.v1"
+        ]
+    asyncio.run(run())
+
+
+def test_traverse_fails_closed_without_capability():
+    class QueryOnly(InMemoryGraphAdapter):
+        @property
+        def capabilities(self):
+            return GraphCapabilities(query=True, mutate=True, pagination=True)
+
+    async def run():
+        store = TextUnitStore(GraphBoundary(QueryOnly()))
+        await store.open()
+        await store.materialize([unit("u1", 0, 5, "alpha")])
+        with pytest.raises(UnsupportedCapabilityError):
+            await store.traverse(["u1"])
+    asyncio.run(run())
+
+
+def test_overlap_rejected():
+    async def run():
+        store = TextUnitStore()
+        with pytest.raises(ValueError):
+            await store.materialize([unit("u1", 0, 6, "alpha"), unit("u2", 5, 10, "beta")])
+    asyncio.run(run())
+
+
+def test_gate_pass_and_failures():
+    good = {"units_materialized": True, "ledgers": ["swe:runstore"], "assessed_units": ["u1"], "ledger_before_provider": True}
+    assert textunit_pipeline_check(good) == []
+    assert "assessment ran before TextUnit materialization" in textunit_pipeline_check({"units_materialized": True, "assessment_before_units": True, "ledgers": ["swe"]})
+    assert "reader-owned chunking/windowing in the pipeline" in textunit_pipeline_check({"units_materialized": True, "reader_chunking": True, "ledgers": ["swe"]})
+    assert "pipeline must have exactly one ledger" in textunit_pipeline_check({"units_materialized": True, "ledgers": ["a", "b"]})

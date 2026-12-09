@@ -1,0 +1,176 @@
+"""Minimal executable in-memory materialize/query/traverse/assess slice."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+from swe.graph_boundary import (
+    GraphBoundary,
+    GraphMutation,
+    InMemoryGraphAdapter,
+    NodePattern,
+    NodeRecord,
+    PropertyFilter,
+    UnsupportedCapabilityError,
+)
+from swe.budget import BudgetOutcome, BudgetRequest, RuntimeBudget
+from swe.graph_operation import (
+    GraphOperationRunner,
+    MapCandidatesInputs,
+    MemoryOperationJournal,
+    OperationBudget,
+    OperationEnvelope,
+)
+
+
+class _MemoryLedger:
+    def __init__(self) -> None:
+        self.spent = 0
+
+    def reserve(self, *, run_id: str, account: str, amount_milli: int, key: str) -> int:
+        return 1
+
+    def settle(self, *, reservation_id: int, spent_milli: int, key: str) -> None:
+        self.spent += spent_milli
+
+    def release(self, *, reservation_id: int, key: str) -> None:
+        return None
+
+    def lookup(self, *, key: str):
+        return None
+
+    def balance(self, *, account: str):
+        return {"allocated_milli": 1000, "spent_milli": self.spent, "reserved_milli": 0}
+
+    def events(self):
+        return ()
+
+
+class _FixedPolicy:
+    def reserve(self, request: BudgetRequest) -> int:
+        return 1
+
+    def settle(self, request: BudgetRequest, outcome: BudgetOutcome) -> int:
+        return 1 if outcome.ok else 0
+
+from .model import Materialization, TextUnitRecord, _LOCATOR
+
+
+@dataclass(frozen=True, slots=True)
+class AssessmentTask:
+    unit_id: str
+    source_uri: str
+    document_version: str
+    content_sha256: str
+    raw_locator: str
+    raw_text_sha256: str
+    quote: str | None
+    relations: tuple[dict[str, Any], ...]
+
+
+class TextUnitStore:
+    """In-memory SWE-owned store over GraphBoundary; no reader chunking."""
+
+    def __init__(self, boundary: GraphBoundary | None = None, graph_id: str = "textunits") -> None:
+        self.boundary = boundary or GraphBoundary(InMemoryGraphAdapter())
+        self.graph_id = graph_id
+        self.events: list[dict[str, Any]] = []
+        self._units: dict[str, TextUnitRecord] = {}
+        self._journal: list[dict[str, Any]] = []
+
+    async def open(self) -> None:
+        await self.boundary.open_graph(self.graph_id)
+
+    async def materialize(self, units: Sequence[TextUnitRecord]) -> Materialization:
+        seen: set[str] = set()
+        spans: list[tuple[int, int]] = []
+        for unit in units:
+            if unit.unit_id in seen:
+                raise ValueError(f"duplicate unit_id {unit.unit_id}")
+            seen.add(unit.unit_id)
+            m = _LOCATOR.fullmatch(unit.raw_locator)
+            assert m is not None
+            spans.append((int(m.group(1)), int(m.group(2))))
+        spans.sort()
+        for (a, b), (c, d) in zip(spans, spans[1:]):
+            if c < b:
+                raise ValueError("overlapping TextUnit coverage")
+        if self.boundary.graph_id is None:
+            await self.open()
+        mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
+        if mutations:
+            await self.boundary.mutate(*mutations)
+        for unit in units:
+            self._units[unit.unit_id] = unit
+        self._journal.append({"op": "textunit.materialize.v1", "count": len(units), "units": [u.unit_id for u in units]})
+        return Materialization(document_version=units[0].document_version if units else "", units=tuple(units))
+
+    async def query(self, unit_ids: Sequence[str]) -> tuple[TextUnitRecord, ...]:
+        out = []
+        for uid in unit_ids:
+            if uid in self._units:
+                out.append(self._units[uid])
+                continue
+            page = await self.boundary.query_nodes(NodePattern(kinds=frozenset({"TextUnit"}), properties=(PropertyFilter("unit_id", "eq", uid),)))
+            for node in page.items:
+                out.append(self._from_node(node))
+        return tuple(out)
+
+    async def traverse(self, start_ids: Sequence[str], *, max_depth: int = 1):
+        # Fail closed: do not return [] when the adapter lacks traversal.
+        if not self.boundary.capabilities.traverse:
+            raise UnsupportedCapabilityError("traverse", adapter="textunit-store")
+        return await self.boundary.traverse(start_ids, max_depth=max_depth)
+
+    async def map_units(self, unit_ids: Sequence[str]):
+        """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
+        runtime_budget = RuntimeBudget(_MemoryLedger(), _FixedPolicy(), account="textunit")
+        runner = GraphOperationRunner(
+            self.boundary,
+            journal=MemoryOperationJournal(),
+            authorized_scopes={"textunit"},
+            budget=runtime_budget,
+        )
+        envelope = OperationEnvelope.map_candidates(
+            MapCandidatesInputs(
+                graph_id=self.graph_id,
+                candidate_ids=tuple(unit_ids),
+                candidate_field="unit_id",
+                kinds=("TextUnit",),
+                limit=100,
+            ),
+            auth_scope="textunit",
+            run_id="textunit-slice",
+            invocation_id="map-units",
+            budget=OperationBudget(account="textunit"),
+        )
+        return await runner.run(envelope)
+
+    async def assess(self, unit_ids: Sequence[str]) -> tuple[AssessmentTask, ...]:
+        units = await self.query(unit_ids)
+        self._journal.append({"op": "textunit.assess.v1", "units": [u.unit_id for u in units]})
+        return tuple(
+            AssessmentTask(
+                unit_id=u.unit_id, source_uri=u.source_uri, document_version=u.document_version,
+                content_sha256=u.content_sha256, raw_locator=u.raw_locator,
+                raw_text_sha256=u.raw_text_sha256, quote=u.quote,
+                relations=tuple(dict(r) for r in u.relations),
+            )
+            for u in units
+        )
+
+    @property
+    def journal(self) -> tuple[dict[str, Any], ...]:
+        return tuple(self._journal)
+
+    @staticmethod
+    def _from_node(node: NodeRecord) -> TextUnitRecord:
+        p = node.properties
+        return TextUnitRecord(
+            unit_id=str(p["unit_id"]), source_uri=str(p["source_uri"]),
+            document_version=str(p["document_version"]), content_sha256=str(p["content_sha256"]),
+            raw_locator=str(p["raw_locator"]), raw_text_sha256=str(p["raw_text_sha256"]),
+            quote=p.get("quote"), structure=p.get("structure") or {},
+            relations=tuple(p.get("relations") or ()),
+        )
