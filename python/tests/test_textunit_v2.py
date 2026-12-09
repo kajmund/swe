@@ -154,12 +154,27 @@ def test_source_bytes_identity_and_gate_trace():
         store = TextUnitStore()
         await store.open()
         raw = b"alpha"
-        u = replace(unit("u1", 0, 5, "alpha"), content_sha256=hashlib.sha256(raw).hexdigest())
+        u = replace(unit("u1", 0, 5, "alpha"), content_sha256=hashlib.sha256(raw).hexdigest(),
+                    normalization_version="n1", parser_version="p1")
         await store.materialize([u], document_length=5, source_bytes=raw)
         assert store.gate_trace["units_materialized"] is True
         bad = replace(u, content_sha256="b" * 64)
         with pytest.raises(Exception):
             await store.materialize([bad], document_length=5, source_bytes=raw)
+    asyncio.run(run())
+
+
+def test_multibyte_character_locators_and_identity():
+    async def run():
+        raw = "Åsa får äta öl".encode("utf-8")
+        text = raw.decode("utf-8")
+        u = TextUnitRecord("u1", "svc", "v1", hashlib.sha256(raw).hexdigest(), "chars:0-3",
+                           hashlib.sha256("Åsa".encode()).hexdigest(), quote="Åsa",
+                           normalization_version="n1", parser_version="p1")
+        store = TextUnitStore()
+        await store.open()
+        await store.materialize([u], document_length=3, source_bytes=raw)
+        assert (await store.query(["u1"]))[0].quote == "Åsa"
     asyncio.run(run())
 
 

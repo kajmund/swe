@@ -123,11 +123,30 @@ class TextUnitStore:
             digest = hashlib.sha256(source_bytes).hexdigest()
             if any(u.content_sha256 != digest for u in units):
                 raise TextUnitCoverageError("unit content_sha256 does not match source bytes")
+            if len({u.content_sha256 for u in units}) != 1:
+                raise TextUnitCoverageError("mixed content_sha256 in one materialization")
+            try:
+                decoded = source_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise TextUnitCoverageError("source_bytes is not valid UTF-8") from exc
             for u in units:
                 m = _LOCATOR.fullmatch(u.raw_locator)
                 assert m is not None
-                if u.quote is not None and source_bytes[int(m.group(1)):int(m.group(2))].decode() != u.quote:
-                    raise TextUnitCoverageError("raw locator does not re-slice source_bytes")
+                raw_text = decoded[int(m.group(1)):int(m.group(2))]
+                if hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != u.raw_text_sha256:
+                    raise TextUnitCoverageError("raw locator does not match raw_text_sha256 over decoded text")
+                if u.quote is not None and raw_text != u.quote:
+                    raise TextUnitCoverageError("raw locator does not re-slice decoded source text")
+                normalized = " ".join(raw_text.split())
+                if u.normalized_locator:
+                    nm = _LOCATOR.fullmatch(u.normalized_locator)
+                    assert nm is not None
+                    if " ".join(decoded[int(nm.group(1)):int(nm.group(2))].split()) != normalized:
+                        raise TextUnitCoverageError("normalized_locator does not match normalized text")
+                if u.coverage_sha256 and hashlib.sha256(normalized.encode("utf-8")).hexdigest() != u.coverage_sha256:
+                    raise TextUnitCoverageError("coverage_sha256 does not match normalized text")
+                if not u.normalization_version or not u.parser_version:
+                    raise TextUnitCoverageError("normalization_version and parser_version are required")
         if self.boundary.graph_id is None:
             await self.open()
         if self.boundary.graph_id != self.graph_id:
