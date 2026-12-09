@@ -26,6 +26,10 @@ class TextUnitGraphError(TextUnitError):
     """The active graph is not the store's textunit graph."""
 
 
+class TextUnitRelationError(TextUnitError):
+    """A relation target is external and cannot be a traversable edge here."""
+
+
 @dataclass(frozen=True, slots=True)
 class TextUnitRecord:
     unit_id: str

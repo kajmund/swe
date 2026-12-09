@@ -107,6 +107,48 @@ def test_coverage_gap_typed_error():
     asyncio.run(run())
 
 
+def test_materialize_rejects_interior_gap_without_mutation():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        with pytest.raises(Exception):
+            await store.materialize([unit("u1", 0, 10, "a"), unit("u2", 20, 30, "b")], document_length=30)
+        assert store._units == {}
+    asyncio.run(run())
+
+
+def test_materialize_rejects_empty_nonzero_and_mixed_and_range():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        with pytest.raises(Exception):
+            await store.materialize([], document_length=5)
+        u1 = unit("u1", 0, 5, "a")
+        u2 = replace(unit("u2", 5, 10, "b"), source_uri="other")
+        with pytest.raises(Exception):
+            await store.materialize([u1, u2], document_length=10)
+        with pytest.raises(Exception):
+            await store.materialize([unit("u3", 0, 11, "c")], document_length=10)
+        assert store._units == {}
+    asyncio.run(run())
+
+
+def test_external_relation_typed_and_budget_replay_unchanged():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        u1 = replace(unit("u1", 0, 5, "a"), relations=({"type": "NEXT", "target_unit_id": "ext"},))
+        with pytest.raises(Exception):
+            await store.materialize([u1], document_length=5)
+        u1 = unit("u1", 0, 5, "a")
+        await store.materialize([u1], document_length=5)
+        await store.map_units(["u1"], run_id="r", invocation_id="i")
+        spent = store._ledger.spent
+        await store.map_units(["u1"], run_id="r", invocation_id="i")
+        assert store._ledger.spent == spent
+    asyncio.run(run())
+
+
 def test_gate_pass_and_failures():
     good = {"units_materialized": True, "ledgers": ["swe:runstore"], "assessed_units": ["u1"], "ledger_before_provider": True}
     assert textunit_pipeline_check(good) == []

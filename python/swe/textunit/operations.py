@@ -56,7 +56,7 @@ class _FixedPolicy:
     def settle(self, request: BudgetRequest, outcome: BudgetOutcome) -> int:
         return 1 if outcome.ok else 0
 
-from .model import Materialization, TextUnitCoverageError, TextUnitGraphError, TextUnitNotFoundError, TextUnitRecord, _LOCATOR
+from .model import Materialization, TextUnitCoverageError, TextUnitGraphError, TextUnitNotFoundError, TextUnitRecord, TextUnitRelationError, _LOCATOR
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,46 +81,64 @@ class TextUnitStore:
         self._units: dict[str, TextUnitRecord] = {}
         self._journal: list[dict[str, Any]] = []
         self._run_store = MemoryRunStore()
+        self._ledger = _MemoryLedger()
+        self._runtime_budget = RuntimeBudget(self._ledger, _FixedPolicy(), account="textunit")
 
     async def open(self) -> None:
         await self.boundary.open_graph(self.graph_id)
 
     async def materialize(self, units: Sequence[TextUnitRecord], *, document_length: int) -> Materialization:
+        if document_length < 0:
+            raise TextUnitCoverageError("document_length must be non-negative")
+        if not units:
+            if document_length == 0:
+                return Materialization(document_version="", units=())
+            raise TextUnitCoverageError("no units for non-empty document")
+        sources = {(u.source_uri, u.document_version) for u in units}
+        if len(sources) != 1:
+            raise TextUnitCoverageError("all units must share source_uri/document_version")
         seen: set[str] = set()
         spans: list[tuple[int, int]] = []
         for unit in units:
             if unit.unit_id in seen:
-                raise ValueError(f"duplicate unit_id {unit.unit_id}")
+                raise TextUnitCoverageError(f"duplicate unit_id {unit.unit_id}")
             seen.add(unit.unit_id)
             m = _LOCATOR.fullmatch(unit.raw_locator)
             assert m is not None
-            spans.append((int(m.group(1)), int(m.group(2))))
+            start, end = int(m.group(1)), int(m.group(2))
+            if start < 0 or end > document_length:
+                raise TextUnitCoverageError("unit span outside document_length")
+            spans.append((start, end))
         spans.sort()
-        for (a, b), (c, d) in zip(spans, spans[1:]):
-            if c < b:
-                raise ValueError("overlapping TextUnit coverage")
+        cursor = 0
+        for start, end in spans:
+            if start != cursor:
+                raise TextUnitCoverageError("interior coverage gap or overlap")
+            cursor = end
+        if cursor != document_length:
+            raise TextUnitCoverageError("units do not cover the declared document length")
         if self.boundary.graph_id is None:
             await self.open()
         if self.boundary.graph_id != self.graph_id:
             raise TextUnitGraphError(f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}")
-        mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
         ids = {u.unit_id for u in units}
+        for unit in units:
+            for rel in unit.relations:
+                if rel.get("target_unit_id") not in ids:
+                    raise TextUnitRelationError(f"external relation target {rel.get('target_unit_id')!r} is not materialized")
+        mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
         for unit in units:
             for i, rel in enumerate(unit.relations):
                 target = rel.get("target_unit_id")
-                if target in ids:
-                    mutations.append(GraphMutation.upsert_edge(EdgeRecord(
-                        edge_id=f"{unit.unit_id}:{rel.get('type', 'RELATED')}:{target}:{i}",
-                        source_id=unit.unit_id, target_id=str(target),
-                        kind=str(rel.get("type", "RELATED")),
-                        properties=dict(rel.get("properties") or {}),
-                    )))
-        if mutations:
-            await self.boundary.mutate(*mutations)
+                mutations.append(GraphMutation.upsert_edge(EdgeRecord(
+                    edge_id=f"{unit.unit_id}:{rel.get('type', 'RELATED')}:{target}:{i}",
+                    source_id=unit.unit_id, target_id=str(target),
+                    kind=str(rel.get("type", "RELATED")),
+                    properties=dict(rel.get("properties") or {}),
+                )))
+        await self.boundary.mutate(*mutations)
         for unit in units:
             self._units[unit.unit_id] = unit
-        if units and (spans[0][0] != 0 or spans[-1][1] != document_length):
-            raise TextUnitCoverageError("units do not cover the declared document length")
         self._journal.append({"op": "textunit.materialize.v1", "count": len(units), "units": [u.unit_id for u in units]})
         return Materialization(document_version=units[0].document_version if units else "", units=tuple(units))
 
@@ -143,7 +161,7 @@ class TextUnitStore:
 
     async def map_units(self, unit_ids: Sequence[str], *, run_id: str, invocation_id: str):
         """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
-        runtime_budget = RuntimeBudget(_MemoryLedger(), _FixedPolicy(), account="textunit")
+        runtime_budget = self._runtime_budget
         runner = GraphOperationRunner(
             self.boundary,
             journal=RunStoreOperationJournal(self._run_store, run_id),
