@@ -1,13 +1,21 @@
 # `textunit_pipeline_check` — gate spec and regression (phase 3)
 
 Status: normative gate spec; implementation slice only. No Research integration,
-no reader chunking, no second ledger, no paid/GPU work.
+no reader chunking, no paid/GPU work. An admitted trace has exactly one
+ledger, and that ledger is not reader-owned. `materialize`, `query`,
+`traverse`, and `assess` append one RunStore journal, described below.
+`map_units` is outside those four operations.
 
 ## What it checks
 
-A trace is a small JSON object from the SWE TextUnit execution path, not
-document content. `textunit_pipeline_check(trace)` returns a list of violations;
-empty is pass, any item is fail closed.
+The trace is a `TextUnitOperationTrace` emitted by one textunit operation, not
+document content and not a caller-fed dict. `textunit_pipeline_check(trace)`
+returns a list of violations; empty is pass, any item is fail closed.
+
+A `TextUnitOperationTrace` is read through `to_dict()`. A `Mapping`, including
+a dict whose fields would otherwise pass, is not evidence: the check records
+`trace was not emitted by a textunit operation` and still evaluates the fields
+below. Any other object returns only that violation.
 
 | Key | Type | Fail-closed condition |
 |---|---|---|
@@ -32,6 +40,9 @@ empty is pass, any item is fail closed.
 6. Silent truncation: fail.
 7. Missing unit locator/hash provenance: fail.
 
+A pass is an operation-emitted `TextUnitOperationTrace`. The same fields in a
+caller dict are not a pass.
+
 ## Boundary with the design
 
 The design is `docs/architecture/textunit-operations.md` (PR #35). This gate is
@@ -39,14 +50,28 @@ mechanical only; Research owns semantic coverage/admission. The temporary PR
 #282 reader must not grow into a chunker, scheduler or ledger; JEVCrawl chunks
 are not a model.
 
-## Partial-slice limits (explicit, #36)
+## Ledger, and the calls that stay outside it
 
-This slice is **not** the canonical pipeline and does **not** satisfy the
-phase-2 gate. It has typed errors for missing units and coverage gaps, but it
-lacks: source-bytes re-slice + `content_sha256`; `normalization_version`,
-normalized locator, `coverage_sha256` and `parser_version`; view-vs-unit with
-typed uncovered ranges; journaled `textunit.traverse.v1`; durable identity; and
-an operation-emitted gate trace (the gate helper is caller-fed here). All four
-ops must move into the existing envelope and a durable RunStore ledger in v2.
-No reliance, Research integration, arms, labels or paid work is authorized
-until those gaps close and an exact-head review passes.
+`materialize`, `query`, `traverse`, and `assess` emit the trace inside the
+operation and append the call to one RunStore journal,
+`textunit:graph_operation`. The caller's `run_id` and `invocation_id` are the
+event key `{run_id}:{invocation_id}` and fields in that journal, not a second
+journal id. The emitted trace's `ledgers` value is that one id. Replay of a
+recorded call returns the saved result before reserve, settle, open, mutate,
+a node query, or traverse, including from a new `TextUnitStore` over the same
+RunStore.
+
+`map_units` is not one of those four operations, and none of them calls it.
+It builds `RunStoreOperationJournal` with the caller `run_id` and the
+`graph_operation` namespace. Constructing that journal does not write a
+RunStore key. A caller `run_id` other than `textunit` is a second
+`<run_id>:graph_operation` journal when `map_units` appends. A call to
+`materialize`, `query`, `traverse`, or `assess` does not open it.
+
+`materialize` with no units and `document_length == 0` returns
+`Materialization(document_version="", units=())` before `run_id` and
+`invocation_id` are read and before the ledger. It does not open, mutate,
+cache, journal, reserve, or settle. It is not a playable invocation: nothing
+is recorded, so a later store cannot replay it.
+
+This spec does not authorize Research integration, arms, labels, or paid work.
