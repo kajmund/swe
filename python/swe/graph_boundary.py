@@ -55,6 +55,7 @@ _CAPABILITY_FIELDS = (
     "snapshot",
     "pagination",
     "provenance",
+    "restore",
 )
 _FILTER_OPS = frozenset(
     {"eq", "ne", "in", "nin", "contains", "exists", "prefix", "suffix", "gt", "gte", "lt", "lte"}
@@ -115,6 +116,7 @@ class GraphCapabilities:
     snapshot: bool = False
     pagination: bool = False
     provenance: bool = False
+    restore: bool = False
 
     def supports(self, capability: str) -> bool:
         if capability not in _CAPABILITY_FIELDS:
@@ -773,6 +775,35 @@ class GraphBoundary:
             },
         )
 
+    async def restore(self, state: GraphSnapshot) -> GraphSnapshot:
+        """Install ``state`` into the open graph.  Requires ``restore``.
+
+        ``snapshot`` does not imply ``restore``.  The call fails closed before
+        any write when the capability is absent.  There is no mutate fallback.
+        """
+
+        if not isinstance(state, GraphSnapshot):
+            raise GraphBoundaryError("restore state must be a GraphSnapshot")
+
+        def call() -> Any:
+            restore = getattr(self._adapter, "restore", None)
+            if not callable(restore):
+                raise UnsupportedCapabilityError("restore", adapter=self._adapter.name)
+            return restore(state)
+
+        return await self._call(
+            "mutation",
+            "restore",
+            "restore",
+            call,
+            metadata={"version": state.version, "nodes": len(state.nodes)},
+            result_metadata=lambda result: {
+                "nodes": len(result.nodes),
+                "edges": len(result.edges),
+                "version": result.version,
+            },
+        )
+
     def _check_limit(self, limit: int) -> None:
         _bound_limit(limit, "limit", self._max_limit)
 
@@ -1300,6 +1331,49 @@ class InMemoryGraphAdapter:
         if provenance is not None:
             self.provenance_log.append(provenance)
         return MutationResult(applied=len(mutations), version=state.version)
+
+    async def restore(self, state: GraphSnapshot) -> GraphSnapshot:
+        """Replace the open graph in one assignment.  Raises before that write."""
+
+        require_capability(self, "restore")
+        if not isinstance(state, GraphSnapshot):
+            raise GraphBoundaryError("restore state must be a GraphSnapshot")
+        if isinstance(state.version, bool) or not isinstance(state.version, int) or state.version < 0:
+            raise GraphBoundaryError("restore version must be a non-negative integer")
+        holder = self._state()
+        nodes: dict[str, NodeRecord] = {}
+        for node in state.nodes:
+            if node.node_id in nodes:
+                raise GraphBoundaryError(f"restore repeats node {node.node_id!r}")
+            nodes[node.node_id] = node
+        edges: dict[str, EdgeRecord] = {}
+        for edge in state.edges:
+            if edge.edge_id in edges:
+                raise GraphBoundaryError(f"restore repeats edge {edge.edge_id!r}")
+            if edge.source_id not in nodes or edge.target_id not in nodes:
+                raise GraphBoundaryError(f"restore edge {edge.edge_id!r} has an unknown endpoint")
+            edges[edge.edge_id] = edge
+        holder.nodes = nodes
+        holder.edges = edges
+        holder.version = state.version
+        return GraphSnapshot(
+            graph_id=self._open_graph or "",
+            version=holder.version,
+            nodes=tuple(sorted(holder.nodes.values(), key=lambda node: node.node_id)),
+            edges=tuple(sorted(holder.edges.values(), key=_edge_key)),
+        )
+
+    def alias_graph(self, graph_id: str, staging_id: str) -> None:
+        """Point ``graph_id`` at the staging graph.  Does not report staging as the caller."""
+
+        _require_text(graph_id, "graph_id")
+        _require_text(staging_id, "staging_id")
+        if graph_id == staging_id:
+            raise GraphBoundaryError("a graph cannot alias itself")
+        if staging_id not in self._graphs or graph_id not in self._graphs:
+            raise GraphBoundaryError("alias endpoint is not open")
+        self._graphs[graph_id] = self._graphs[staging_id]
+        self._open_graph = graph_id
 
     async def snapshot(self) -> GraphSnapshot:
         require_capability(self, "snapshot")
