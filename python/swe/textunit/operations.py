@@ -81,6 +81,70 @@ def _digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _decode_source(source_bytes: bytes) -> str:
+    try:
+        return source_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise TextUnitCoverageError("source_bytes is not valid UTF-8") from exc
+
+
+def _spans_from_units(units: Sequence[Any]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for unit in units:
+        locator = unit.get("raw_locator") if isinstance(unit, Mapping) else getattr(unit, "raw_locator", None)
+        if not isinstance(locator, str):
+            continue
+        match = _LOCATOR.fullmatch(locator)
+        if match is None:
+            continue
+        spans.append((int(match.group(1)), int(match.group(2))))
+    spans.sort()
+    return spans
+
+
+def _flags_from_result(
+    op: str, result: Mapping[str, Any]
+) -> tuple[tuple[tuple[int, int], ...], bool, bool, bool]:
+    """Coverage and bypass flags from the operation result, not from constants."""
+    reader_chunking = bool(result.get("reader_chunks") or result.get("windows"))
+    if op == "textunit.traverse.v1":
+        traverse_bypass = result.get("boundary_traverse") is not True
+    else:
+        traverse_bypass = bool(result.get("direct_overgraph"))
+    document_length = result.get("document_length")
+    decoded_length = result.get("decoded_length")
+    if not isinstance(document_length, int) and not isinstance(decoded_length, int):
+        return (), False, reader_chunking, traverse_bypass
+    full = decoded_length if isinstance(decoded_length, int) else document_length
+    assert isinstance(full, int)
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    for start, end in _spans_from_units(result.get("units") or ()):
+        if start > cursor:
+            gaps.append((cursor, start))
+        elif start < cursor:
+            gaps.append((start, cursor))
+        cursor = max(cursor, end)
+    if cursor < full:
+        gaps.append((cursor, full))
+    if (
+        isinstance(document_length, int)
+        and isinstance(decoded_length, int)
+        and document_length != decoded_length
+        and document_length < decoded_length
+        and (document_length, decoded_length) not in gaps
+    ):
+        gaps.append((document_length, decoded_length))
+    length_mismatch = (
+        isinstance(document_length, int)
+        and isinstance(decoded_length, int)
+        and document_length != decoded_length
+    )
+    uncovered = cursor != full or length_mismatch
+    receipt = bool(result.get("typed_gaps") or result.get("gap_receipts"))
+    return tuple(gaps), uncovered and not receipt, reader_chunking, traverse_bypass
+
+
 def _require_id(value: str, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise TextUnitError(f"{name} must be a non-empty string")
@@ -205,12 +269,17 @@ class TextUnitStore:
     ) -> Materialization:
         if document_length < 0:
             raise TextUnitCoverageError("document_length must be non-negative")
+        decoded = ""
         if not units:
-            if document_length == 0:
-                return Materialization(document_version="", units=())
-            raise TextUnitCoverageError("no units for non-empty document")
-        self._validate_coverage(units, document_length=document_length, source_bytes=source_bytes)
-        self._validate_relations(units)
+            if document_length != 0:
+                raise TextUnitCoverageError("no units for non-empty document")
+            if source_bytes is not None:
+                decoded = _decode_source(source_bytes)
+                if len(decoded) != 0:
+                    raise TextUnitCoverageError("document_length does not match the decoded source")
+        else:
+            decoded = self._validate_coverage(units, document_length=document_length, source_bytes=source_bytes)
+            self._validate_relations(units)
         run_id = _require_id(run_id, "run_id")
         invocation_id = _require_id(invocation_id, "invocation_id")
         op = "textunit.materialize.v1"
@@ -222,27 +291,30 @@ class TextUnitStore:
         saved = await self._saved(run_id, invocation_id, op, digest)
         if saved is not None:
             return self._materialization_from(saved)
-        if self.boundary.graph_id is not None and self.boundary.graph_id != self.graph_id:
+        if units and self.boundary.graph_id is not None and self.boundary.graph_id != self.graph_id:
             raise TextUnitGraphError(f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}")
         reservation = self._reserve(run_id, invocation_id, op)
         try:
-            if self.boundary.graph_id is None:
-                await self.open()
-            mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
-            for unit in units:
-                for i, rel in enumerate(unit.relations):
-                    target = rel.get("target_unit_id")
-                    mutations.append(GraphMutation.upsert_edge(EdgeRecord(
-                        edge_id=f"{unit.unit_id}:{rel.get('type', 'RELATED')}:{target}:{i}",
-                        source_id=unit.unit_id, target_id=str(target),
-                        kind=str(rel.get("type", "RELATED")),
-                        properties=dict(rel.get("properties") or {}),
-                    )))
-            await self.boundary.mutate(*mutations)
-            for unit in units:
-                self._units[unit.unit_id] = unit
+            if units:
+                if self.boundary.graph_id is None:
+                    await self.open()
+                mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
+                for unit in units:
+                    for i, rel in enumerate(unit.relations):
+                        target = rel.get("target_unit_id")
+                        mutations.append(GraphMutation.upsert_edge(EdgeRecord(
+                            edge_id=f"{unit.unit_id}:{rel.get('type', 'RELATED')}:{target}:{i}",
+                            source_id=unit.unit_id, target_id=str(target),
+                            kind=str(rel.get("type", "RELATED")),
+                            properties=dict(rel.get("properties") or {}),
+                        )))
+                await self.boundary.mutate(*mutations)
+                for unit in units:
+                    self._units[unit.unit_id] = unit
             result = {
                 "document_version": units[0].document_version if units else "",
+                "document_length": document_length,
+                "decoded_length": len(decoded) if units or source_bytes is not None else 0,
                 "units": [_jsonable(unit.properties()) for unit in units],
             }
             trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
@@ -266,7 +338,7 @@ class TextUnitStore:
         *,
         document_length: int,
         source_bytes: bytes | None,
-    ) -> None:
+    ) -> str:
         sources = {(unit.source_uri, unit.document_version, unit.content_sha256) for unit in units}
         if len(sources) != 1:
             raise TextUnitCoverageError("all units must share source_uri/document_version")
@@ -291,35 +363,42 @@ class TextUnitStore:
         if cursor != document_length:
             raise TextUnitCoverageError("units do not cover the declared document length")
         if source_bytes is None:
-            return
+            raise TextUnitCoverageError("preserved source bytes are required to verify content_sha256")
         digest = hashlib.sha256(source_bytes).hexdigest()
         if any(unit.content_sha256 != digest for unit in units):
             raise TextUnitCoverageError("unit content_sha256 does not match source bytes")
         if len({unit.content_sha256 for unit in units}) != 1:
             raise TextUnitCoverageError("mixed content_sha256 in one materialization")
-        try:
-            decoded = source_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise TextUnitCoverageError("source_bytes is not valid UTF-8") from exc
+        decoded = _decode_source(source_bytes)
+        if len(decoded) != document_length:
+            raise TextUnitCoverageError("document_length does not match the decoded source")
         for unit in units:
             match = _LOCATOR.fullmatch(unit.raw_locator)
             assert match is not None
-            raw_text = decoded[int(match.group(1)):int(match.group(2))]
+            start, end = int(match.group(1)), int(match.group(2))
+            if end > len(decoded):
+                raise TextUnitCoverageError("raw locator exceeds the decoded source")
+            raw_text = decoded[start:end]
             if hashlib.sha256(raw_text.encode("utf-8")).hexdigest() != unit.raw_text_sha256:
                 raise TextUnitCoverageError("raw locator does not match raw_text_sha256 over decoded text")
             if unit.quote is not None and raw_text != unit.quote:
                 raise TextUnitCoverageError("raw locator does not re-slice decoded source text")
+            if (
+                not unit.normalized_locator
+                or not unit.coverage_sha256
+                or not unit.normalization_version
+                or not unit.parser_version
+            ):
+                raise TextUnitCoverageError("normalization metadata is required")
             normalized = " ".join(raw_text.split())
-            if unit.normalized_locator:
-                normalized_match = _LOCATOR.fullmatch(unit.normalized_locator)
-                assert normalized_match is not None
-                start, end = int(normalized_match.group(1)), int(normalized_match.group(2))
-                if start < 0 or end > len(normalized) or normalized[start:end] != normalized:
-                    raise TextUnitCoverageError("normalized_locator must cover the unit-relative normalized text")
-            if unit.coverage_sha256 and hashlib.sha256(normalized.encode("utf-8")).hexdigest() != unit.coverage_sha256:
+            normalized_match = _LOCATOR.fullmatch(unit.normalized_locator)
+            assert normalized_match is not None
+            norm_start, norm_end = int(normalized_match.group(1)), int(normalized_match.group(2))
+            if norm_start < 0 or norm_end > len(normalized) or normalized[norm_start:norm_end] != normalized:
+                raise TextUnitCoverageError("normalized_locator must cover the unit-relative normalized text")
+            if hashlib.sha256(normalized.encode("utf-8")).hexdigest() != unit.coverage_sha256:
                 raise TextUnitCoverageError("coverage_sha256 does not match normalized text")
-            if not unit.normalization_version or not unit.parser_version:
-                raise TextUnitCoverageError("normalization_version and parser_version are required")
+        return decoded
 
     @staticmethod
     def _validate_relations(units: Sequence[TextUnitRecord]) -> None:
@@ -379,6 +458,7 @@ class TextUnitStore:
             result = {
                 "items": [_jsonable(_path_to_json(item)) for item in page.items],
                 "next_cursor": page.next_cursor,
+                "boundary_traverse": True,
             }
             trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
             await self._finish(reservation, run_id, invocation_id, op, digest, result, trace)
@@ -524,19 +604,21 @@ class TextUnitStore:
         assessed_units: tuple[str, ...] = (),
         ledger_before_provider: bool = False,
     ) -> TextUnitOperationTrace:
+        stored = _jsonable(result)
+        gaps, truncation, reader_chunking, traverse_bypass = _flags_from_result(op, stored)
         trace = TextUnitOperationTrace(
             op=op,
             run_id=run_id,
             invocation_id=invocation_id,
-            result=_jsonable(result),
+            result=stored,
             units_materialized=bool(self._units),
             assessment_before_units=False,
-            coverage_gaps=(),
-            truncation_without_receipt=False,
+            coverage_gaps=gaps,
+            truncation_without_receipt=truncation,
             ledgers=(_LEDGER_ID,),
             ledger_before_provider=ledger_before_provider,
-            reader_chunking=False,
-            traverse_bypass=False,
+            reader_chunking=reader_chunking,
+            traverse_bypass=traverse_bypass,
             provenance_missing=False,
             assessed_units=assessed_units,
         )

@@ -68,10 +68,20 @@ RunStore key. A caller `run_id` other than `textunit` is a second
 `<run_id>:graph_operation` journal when `map_units` appends. A call to
 `materialize`, `query`, `traverse`, or `assess` does not open it.
 
-`materialize` with no units and `document_length == 0` returns
-`Materialization(document_version="", units=())` before `run_id` and
-`invocation_id` are read and before the ledger. It does not open, mutate,
-cache, journal, reserve, or settle. It is not a playable invocation: nothing
-is recorded, so a later store cannot replay it.
+`materialize` with no units and `document_length == 0` reads `run_id` and
+`invocation_id` and appends one event to `textunit:graph_operation`. It does
+not open or mutate. Replay of that event returns the recorded empty
+materialization before reserve, settle, open, mutate, a node query, or
+traverse, including from a new `TextUnitStore` over the same RunStore. A
+non-zero `document_length` with no units, or preserved bytes whose decoded
+character length is not `document_length`, raises before those writes.
+
+`content_sha256` is compared to the preserved source bytes before open,
+mutate, cache, journal, reserve, or settle. A missing source does not skip
+that check. Coverage is the full decoded character length. Every unit's
+`normalized_locator`, `coverage_sha256`, `normalization_version`, and
+`parser_version` are required and checked against that unit. The emitted
+trace takes `coverage_gaps`, `truncation_without_receipt`, `reader_chunking`,
+and `traverse_bypass` from the operation result.
 
 This spec does not authorize Research integration, arms, labels, or paid work.

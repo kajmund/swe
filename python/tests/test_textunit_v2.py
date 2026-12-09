@@ -7,29 +7,70 @@ import pytest
 from swe.graph_boundary import GraphBoundary, GraphCapabilities, InMemoryGraphAdapter, UnsupportedCapabilityError
 from swe.graph_operation import RunStoreOperationJournal
 from swe.textunit import TextUnitRecord, TextUnitStore, textunit_pipeline_check
-from swe.textunit.model import TextUnitNotFoundError, TextUnitRelationError
+from swe.textunit.model import TextUnitCoverageError, TextUnitNotFoundError, TextUnitRelationError
+
+
+def _normalized(text):
+    return " ".join(text.split())
+
+
+def _sha_text(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def unit(uid, start, end, text):
+    normalized = _normalized(text)
     return TextUnitRecord(
         unit_id=uid,
         source_uri="contract:1",
         document_version="v1",
         content_sha256="a" * 64,
         raw_locator=f"chars:{start}-{end}",
-        raw_text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+        raw_text_sha256=_sha_text(text),
         quote=text,
+        normalization_version="n1",
+        parser_version="p1",
+        normalized_locator=f"chars:0-{len(normalized)}",
+        coverage_sha256=_sha_text(normalized),
         structure={"kind": "paragraph", "ordinal": start},
         relations=(),
     )
+
+
+def pack(parts):
+    source = "".join(text for _, text in parts)
+    raw = source.encode()
+    content = hashlib.sha256(raw).hexdigest()
+    cursor = 0
+    units = []
+    for uid, text in parts:
+        end = cursor + len(text)
+        normalized = _normalized(text)
+        units.append(TextUnitRecord(
+            unit_id=uid,
+            source_uri="contract:1",
+            document_version="v1",
+            content_sha256=content,
+            raw_locator=f"chars:{cursor}-{end}",
+            raw_text_sha256=_sha_text(text),
+            quote=text,
+            normalization_version="n1",
+            parser_version="p1",
+            normalized_locator=f"chars:0-{len(normalized)}",
+            coverage_sha256=_sha_text(normalized),
+            structure={"kind": "paragraph", "ordinal": cursor},
+            relations=(),
+        ))
+        cursor = end
+    return units, raw, len(source)
 
 
 def test_materialize_query_assess_roundtrip():
     async def run():
         store = TextUnitStore()
         await store.open()
-        units = [unit("u1", 0, 5, "alpha"), unit("u2", 5, 10, "beta")]
-        m = await store.materialize(units, document_length=10)
+        units, raw, length = pack([("u1", "alpha"), ("u2", "betas")])
+        m = await store.materialize(units, document_length=length, source_bytes=raw)
         assert m.coverage == ((0, 5), (5, 10))
         assert [u.unit_id for u in await store.query(["u1", "u2"])] == ["u1", "u2"]
         mapped = await store.map_units(["u1", "u2"], run_id="r1", invocation_id="i1")
@@ -55,7 +96,8 @@ def test_traverse_fails_closed_without_capability():
     async def run():
         store = TextUnitStore(GraphBoundary(QueryOnly()))
         await store.open()
-        await store.materialize([unit("u1", 0, 5, "alpha")], document_length=5)
+        units, raw, length = pack([("u1", "alpha")])
+        await store.materialize(units, document_length=length, source_bytes=raw)
         with pytest.raises(UnsupportedCapabilityError):
             await store.traverse(["u1"])
     asyncio.run(run())
@@ -73,12 +115,14 @@ def test_relation_edges_materialized_and_traversable():
     async def run():
         store = TextUnitStore()
         await store.open()
-        u1 = unit("u1", 0, 5, "alpha")
-        u2 = unit("u2", 5, 10, "beta")
-        u1 = replace(u1, relations=({"type": "NEXT", "target_unit_id": "u2"},))
-        await store.materialize([u1, u2], document_length=10)
+        units, raw, length = pack([("u1", "alpha"), ("u2", "betas")])
+        units[0] = replace(units[0], relations=({"type": "NEXT", "target_unit_id": "u2"},))
+        await store.materialize(units, document_length=length, source_bytes=raw)
         page = await store.traverse(["u1"], max_depth=1)
         assert page.items
+        assert page.trace.traverse_bypass is False
+        assert page.trace.reader_chunking is False
+        assert page.trace.truncation_without_receipt is False
     asyncio.run(run())
 
 
@@ -87,8 +131,9 @@ def test_graph_mismatch_rejected():
         store = TextUnitStore(graph_id="textunits")
         await store.open()
         await store.boundary.open_graph("other")
+        units, raw, length = pack([("u1", "alpha")])
         with pytest.raises(Exception):
-            await store.materialize([unit("u1", 0, 5, "alpha")], document_length=5)
+            await store.materialize(units, document_length=length, source_bytes=raw)
     asyncio.run(run())
 
 
@@ -139,11 +184,11 @@ def test_external_relation_typed_and_budget_replay_unchanged():
     async def run():
         store = TextUnitStore()
         await store.open()
-        u1 = replace(unit("u1", 0, 5, "a"), relations=({"type": "NEXT", "target_unit_id": "ext"},))
+        units, raw, length = pack([("u1", "alpha")])
+        external = replace(units[0], relations=({"type": "NEXT", "target_unit_id": "ext"},))
         with pytest.raises(Exception):
-            await store.materialize([u1], document_length=5)
-        u1 = unit("u1", 0, 5, "a")
-        await store.materialize([u1], document_length=5)
+            await store.materialize([external], document_length=length, source_bytes=raw)
+        await store.materialize(units, document_length=length, source_bytes=raw)
         await store.map_units(["u1"], run_id="r", invocation_id="i")
         spent = store._ledger.spent
         await store.map_units(["u1"], run_id="r", invocation_id="i")
@@ -168,15 +213,25 @@ def test_source_bytes_identity_and_gate_trace():
 
 def test_multibyte_character_locators_and_identity():
     async def run():
-        raw = "Åsa får äta öl".encode("utf-8")
-        text = raw.decode("utf-8")
-        u = TextUnitRecord("u1", "svc", "v1", hashlib.sha256(raw).hexdigest(), "chars:0-3",
-                           hashlib.sha256("Åsa".encode()).hexdigest(), quote="Åsa",
-                           normalization_version="n1", parser_version="p1")
+        parts = [("u0", "Åsa f"), ("u1", "år "), ("u2", "äta "), ("u3", "öl")]
+        source = "".join(text for _, text in parts)
+        assert source == "Åsa får äta öl"
+        assert len(source) == 14
+        assert len(source.encode()) == 18
+        assert source[5] == "å" and source[8] == "ä" and source[12] == "ö"
+        units, raw, length = pack(parts)
+        assert length == 14
+        assert [item.raw_locator for item in units] == [
+            "chars:0-5", "chars:5-8", "chars:8-12", "chars:12-14",
+        ]
         store = TextUnitStore()
-        await store.open()
-        await store.materialize([u], document_length=3, source_bytes=raw)
-        assert (await store.query(["u1"]))[0].quote == "Åsa"
+        result = await store.materialize(units, document_length=length, source_bytes=raw)
+        assert result.trace.truncation_without_receipt is False
+        assert result.trace.result["decoded_length"] == 14
+        assert textunit_pipeline_check(result.trace) == []
+        assert [item.quote for item in await store.query(["u0", "u1", "u2", "u3"])] == [
+            "Åsa f", "år ", "äta ", "öl",
+        ]
     asyncio.run(run())
 
 
@@ -193,16 +248,25 @@ def test_mixed_content_without_source_bytes_rejected():
 
 def test_normalized_locator_is_unit_relative():
     async def run():
-        raw = "xx Åsa".encode("utf-8")
-        u0 = TextUnitRecord("u0", "svc", "v1", hashlib.sha256(raw).hexdigest(), "chars:0-3",
-                            hashlib.sha256("xx ".encode()).hexdigest(), quote="xx ",
-                            normalization_version="n1", parser_version="p1")
-        u1 = TextUnitRecord("u1", "svc", "v1", hashlib.sha256(raw).hexdigest(), "chars:3-6",
-                            hashlib.sha256("Åsa".encode()).hexdigest(), quote="Åsa",
-                            normalization_version="n1", parser_version="p1", normalized_locator="chars:0-3")
+        raw_text = "xx Åsa"
+        raw = raw_text.encode("utf-8")
+        content = hashlib.sha256(raw).hexdigest()
+
+        def make(uid, start, end, quote, normalized_locator):
+            normalized = _normalized(quote)
+            return TextUnitRecord(
+                uid, "svc", "v1", content, f"chars:{start}-{end}",
+                _sha_text(quote), quote=quote,
+                normalization_version="n1", parser_version="p1",
+                normalized_locator=normalized_locator,
+                coverage_sha256=_sha_text(normalized),
+            )
+
+        u0 = make("u0", 0, 3, "xx ", "chars:0-2")
+        u1 = make("u1", 3, 6, "Åsa", "chars:0-3")
         store = TextUnitStore()
-        await store.open()
-        await store.materialize([u0, u1], document_length=6, source_bytes=raw)
+        await store.materialize([u0, u1], document_length=len(raw_text), source_bytes=raw)
+        assert (await store.query(["u1"]))[0].normalized_locator == "chars:0-3"
     asyncio.run(run())
 
 
@@ -210,7 +274,8 @@ def test_all_ops_write_runstore_journal():
     async def run():
         store = TextUnitStore()
         await store.open()
-        await store.materialize([unit("u1", 0, 5, "alpha")], document_length=5)
+        units, raw, length = pack([("u1", "alpha")])
+        await store.materialize(units, document_length=length, source_bytes=raw)
         await store.query(["u1"])
         await store.assess(["u1"])
         journal = RunStoreOperationJournal(store._run_store, "textunit")
@@ -247,9 +312,10 @@ def test_rejected_materialize_leaves_boundary_and_runstore():
         before_graph = _adapter_graphs(store)
         before_events = await _ledger_events(store)
         before_journal = store.journal
-        external = replace(unit("u1", 0, 5, "a"), relations=({"type": "NEXT", "target_unit_id": "ext"},))
+        units, raw, length = pack([("u1", "alpha")])
+        external = replace(units[0], relations=({"type": "NEXT", "target_unit_id": "ext"},))
         with pytest.raises(TextUnitRelationError):
-            await store.materialize([external], document_length=5)
+            await store.materialize([external], document_length=length, source_bytes=raw)
         assert store._units == {}
         assert store.journal == before_journal
         assert _adapter_graphs(store) == before_graph
@@ -258,14 +324,14 @@ def test_rejected_materialize_leaves_boundary_and_runstore():
 
         opened = TextUnitStore()
         await opened.open()
-        await opened.materialize([unit("u1", 0, 5, "alpha")], document_length=5)
+        await opened.materialize(units, document_length=length, source_bytes=raw)
         graph = _adapter_graphs(opened)
         events = await _ledger_events(opened)
         journal = opened.journal
-        units = dict(opened._units)
+        cached = dict(opened._units)
         with pytest.raises(TextUnitRelationError):
-            await opened.materialize([external], document_length=5)
-        assert opened._units == units
+            await opened.materialize([external], document_length=length, source_bytes=raw)
+        assert opened._units == cached
         assert opened.journal == journal
         assert _adapter_graphs(opened) == graph
         assert await _ledger_events(opened) == events
@@ -275,8 +341,10 @@ def test_rejected_materialize_leaves_boundary_and_runstore():
 def test_ops_replay_from_one_ledger_without_new_reserve_settle_or_mutation():
     async def run():
         store = TextUnitStore()
-        units = [unit("u1", 0, 5, "alpha")]
-        first = await store.materialize(units, document_length=5, run_id="caller-run", invocation_id="mat-1")
+        units, raw, length = pack([("u1", "alpha")])
+        first = await store.materialize(
+            units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
+        )
         assert first.replayed is False
         version = (await store.boundary.snapshot()).version
         spent = store._ledger.spent
@@ -284,7 +352,9 @@ def test_ops_replay_from_one_ledger_without_new_reserve_settle_or_mutation():
         assert spent > 0
         assert events and events[0]["run_id"] == "caller-run" and events[0]["invocation_id"] == "mat-1"
 
-        second = await store.materialize(units, document_length=5, run_id="caller-run", invocation_id="mat-1")
+        second = await store.materialize(
+            units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
+        )
         assert second.replayed is True
         assert [u.unit_id for u in second.units] == ["u1"]
         assert (await store.boundary.snapshot()).version == version
@@ -323,7 +393,9 @@ def test_ops_replay_from_one_ledger_without_new_reserve_settle_or_mutation():
         store2 = TextUnitStore(run_store=store._run_store)
         assert store2.boundary.graph_id is None
         assert store2._ledger.spent == 0
-        replayed = await store2.materialize(units, document_length=5, run_id="caller-run", invocation_id="mat-1")
+        replayed = await store2.materialize(
+            units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
+        )
         assert replayed.replayed is True
         assert [u.unit_id for u in replayed.units] == ["u1"]
         again = await store2.query(["u1"], run_id="caller-run", invocation_id="q-1")
@@ -362,9 +434,11 @@ def test_gate_consumes_operation_emitted_trace():
         }
         assert textunit_pipeline_check(caller) != []
         store = TextUnitStore()
+        units, raw, length = pack([("u1", "alpha")])
         result = await store.materialize(
-            [unit("u1", 0, 5, "alpha")],
-            document_length=5,
+            units,
+            document_length=length,
+            source_bytes=raw,
             run_id="caller-run",
             invocation_id="mat-1",
         )
@@ -372,6 +446,12 @@ def test_gate_consumes_operation_emitted_trace():
         assert result.trace.run_id == "caller-run"
         assert result.trace.invocation_id == "mat-1"
         assert result.trace.result["units"][0]["unit_id"] == "u1"
+        assert result.trace.result["decoded_length"] == length
+        assert result.trace.result["document_length"] == length
+        assert result.trace.coverage_gaps == ()
+        assert result.trace.truncation_without_receipt is False
+        assert result.trace.reader_chunking is False
+        assert result.trace.traverse_bypass is False
         assert textunit_pipeline_check(result.trace) == []
         assert store.gate_trace["op"] == "textunit.materialize.v1"
         assert store.gate_trace["run_id"] == "caller-run"
@@ -385,3 +465,196 @@ def test_gate_consumes_operation_emitted_trace():
         assert store.gate_trace["op"] == "textunit.assess.v1"
         assert store.gate_trace["invocation_id"] == "a-1"
     asyncio.run(run())
+
+
+def test_missing_source_does_not_skip_content_hash_or_mutate():
+    async def run():
+        store = TextUnitStore()
+        before_graph = _adapter_graphs(store)
+        before_events = await _ledger_events(store)
+        units, _raw, length = pack([("u1", "alpha")])
+        bare = replace(units[0], content_sha256="a" * 64)
+        with pytest.raises(TextUnitCoverageError):
+            await store.materialize([bare], document_length=length)
+        assert store._units == {}
+        assert store.journal == ()
+        assert store.boundary.graph_id is None
+        assert store._ledger.spent == 0
+        assert store.gate_trace == {}
+        assert _adapter_graphs(store) == before_graph
+        assert await _ledger_events(store) == before_events
+    asyncio.run(run())
+
+
+def test_truncated_unicode_source_is_rejected():
+    async def run():
+        raw = "Åsa får äta öl".encode("utf-8")
+        text = raw.decode("utf-8")
+        assert len(raw) == 18 and len(text) == 14
+        quote = text[:3]
+        assert quote == "Åsa"
+        normalized = _normalized(quote)
+        record = TextUnitRecord(
+            "u1", "svc", "v1", hashlib.sha256(raw).hexdigest(), "chars:0-3",
+            _sha_text(quote), quote=quote,
+            normalization_version="n1", parser_version="p1",
+            normalized_locator=f"chars:0-{len(normalized)}",
+            coverage_sha256=_sha_text(normalized),
+        )
+        store = TextUnitStore()
+        with pytest.raises(TextUnitCoverageError):
+            await store.materialize([record], document_length=3, source_bytes=raw)
+        assert store._units == {}
+        assert store.journal == ()
+        assert store.boundary.graph_id is None
+        assert store.gate_trace == {}
+        assert await _ledger_events(store) == []
+        assert textunit_pipeline_check(store.gate_trace) != []
+    asyncio.run(run())
+
+
+def test_byte_length_is_not_character_length():
+    async def run():
+        raw = "Åsa får äta öl".encode("utf-8")
+        text = raw.decode("utf-8")
+        assert len(raw) == 18 and len(text) == 14
+        normalized = _normalized(text)
+        record = TextUnitRecord(
+            "u1", "svc", "v1", hashlib.sha256(raw).hexdigest(), "chars:0-18",
+            _sha_text(text), quote=text,
+            normalization_version="n1", parser_version="p1",
+            normalized_locator=f"chars:0-{len(normalized)}",
+            coverage_sha256=_sha_text(normalized),
+        )
+        store = TextUnitStore()
+        with pytest.raises(TextUnitCoverageError):
+            await store.materialize([record], document_length=len(raw), source_bytes=raw)
+        assert store._units == {}
+        assert store.boundary.graph_id is None
+        assert await _ledger_events(store) == []
+    asyncio.run(run())
+
+
+def test_missing_normalization_metadata_rejected():
+    async def run():
+        raw = b"alpha"
+        record = TextUnitRecord(
+            "u1", "contract:1", "v1", hashlib.sha256(raw).hexdigest(),
+            "chars:0-5", hashlib.sha256(raw).hexdigest(), quote="alpha",
+            normalization_version="n1", parser_version="p1",
+        )
+        store = TextUnitStore()
+        with pytest.raises(TextUnitCoverageError):
+            await store.materialize([record], document_length=5, source_bytes=raw)
+        assert store._units == {}
+        assert store.journal == ()
+        assert await _ledger_events(store) == []
+    asyncio.run(run())
+
+
+def test_empty_materialize_is_journaled_and_replayable():
+    async def run():
+        store = TextUnitStore()
+        first = await store.materialize([], document_length=0, run_id="caller-run", invocation_id="empty-1")
+        assert first.replayed is False
+        assert first.units == ()
+        assert first.document_version == ""
+        assert first.trace is not None
+        assert first.trace.op == "textunit.materialize.v1"
+        assert first.trace.run_id == "caller-run"
+        assert first.trace.invocation_id == "empty-1"
+        assert first.trace.truncation_without_receipt is False
+        assert first.trace.coverage_gaps == ()
+        assert store.boundary.graph_id is None
+        assert store._units == {}
+        events = await _ledger_events(store)
+        assert len(events) == 1
+        assert events[0]["op"] == "textunit.materialize.v1"
+        assert events[0]["run_id"] == "caller-run"
+        assert events[0]["invocation_id"] == "empty-1"
+        assert list(store._run_store.journals) == ["textunit:graph_operation"]
+        spent = store._ledger.spent
+        assert spent > 0
+
+        second = await store.materialize([], document_length=0, run_id="caller-run", invocation_id="empty-1")
+        assert second.replayed is True
+        assert second.units == ()
+        assert store._ledger.spent == spent
+        assert store.boundary.graph_id is None
+        assert await _ledger_events(store) == events
+
+        store2 = TextUnitStore(run_store=store._run_store)
+        replayed = await store2.materialize([], document_length=0, run_id="caller-run", invocation_id="empty-1")
+        assert replayed.replayed is True
+        assert replayed.units == ()
+        assert replayed.trace is not None
+        assert store2.boundary.graph_id is None
+        assert store2._units == {}
+        assert store2._ledger.spent == 0
+        assert await _ledger_events(store2) == events
+
+        rejected = TextUnitStore()
+        with pytest.raises(TextUnitCoverageError):
+            await rejected.materialize([], document_length=0, source_bytes="Åsa får äta öl".encode())
+        assert rejected.boundary.graph_id is None
+        assert await _ledger_events(rejected) == []
+        assert rejected._ledger.spent == 0
+    asyncio.run(run())
+
+
+def test_trace_derives_truncation_and_gaps_from_the_result():
+    store = TextUnitStore()
+    trace = store._emit(
+        op="textunit.materialize.v1",
+        run_id="caller-run",
+        invocation_id="trunc",
+        result={
+            "document_version": "v1",
+            "document_length": 3,
+            "decoded_length": 14,
+            "units": [{"raw_locator": "chars:0-3", "unit_id": "u1"}],
+        },
+    )
+    assert trace.truncation_without_receipt is True
+    assert trace.coverage_gaps
+    violations = textunit_pipeline_check(trace)
+    assert "silent truncation without typed gap/next_cursor" in violations
+    assert "unreceipted coverage gap" in violations
+
+
+def test_trace_derives_reader_chunking_and_traverse_bypass_from_the_result():
+    store = TextUnitStore()
+    chunked = store._emit(
+        op="textunit.materialize.v1",
+        run_id="caller-run",
+        invocation_id="chunk",
+        result={
+            "document_length": 5,
+            "decoded_length": 5,
+            "units": [{"raw_locator": "chars:0-5"}],
+            "reader_chunks": [{"start": 0, "end": 5}],
+        },
+    )
+    assert chunked.reader_chunking is True
+    assert chunked.truncation_without_receipt is False
+    assert "reader-owned chunking/windowing in the pipeline" in textunit_pipeline_check(chunked)
+
+    bypass = store._emit(
+        op="textunit.traverse.v1",
+        run_id="caller-run",
+        invocation_id="bypass",
+        result={"items": [], "next_cursor": None},
+    )
+    assert bypass.traverse_bypass is True
+    assert "Traverse bypass or direct OverGraph access" in textunit_pipeline_check(bypass)
+
+    covered = store._emit(
+        op="textunit.traverse.v1",
+        run_id="caller-run",
+        invocation_id="boundary",
+        result={"items": [], "next_cursor": None, "boundary_traverse": True},
+    )
+    assert covered.traverse_bypass is False
+    assert covered.reader_chunking is False
+    assert covered.truncation_without_receipt is False
+    assert covered.coverage_gaps == ()
