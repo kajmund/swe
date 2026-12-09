@@ -60,6 +60,7 @@ FORBIDDEN_KEYS = frozenset(
         "gold",
         "label",
         "labels",
+        "prior_answer_is_evidence",
         "relevance",
         "relevance_regex",
         "relevant",
@@ -114,6 +115,9 @@ def structural_node(
         "content_hash": content,
         "source_policy_version": extra.pop("source_policy_version", "policy-1"),
     }
+    # Fixtures that mean "admitted" say so. Production must not invent the plane.
+    if "trust_plane" not in extra:
+        properties["trust_plane"] = "admitted"
     properties.update(extra)
     reject_facit(properties)
     return NodeRecord(node_id=node_id, kinds=("passage",), properties=properties)
@@ -1598,3 +1602,195 @@ async def test_slc_prior_answer_is_evidence_true_is_forbidden() -> None:
     assert runner.state_store.records == {}
     assert_unchanged(before, adapter, "g")
     assert "prior_answer_is_evidence" not in journal_text(store, run_id)
+
+
+# Values other than boolean True. The key is forbidden for every one of them.
+_EVIDENCE_VALUES = (False, 0, 1, "true", "false", "yes")
+_DISGUISED_DISCOVERY = (" discovery ", "Discovery")
+
+
+def _evidence_label(value: object) -> str:
+    return hashlib.sha256(repr(value).encode("ascii")).hexdigest()[:8]
+
+
+def _inject_evidence(artifact: dict[str, Any], value: object) -> dict[str, Any]:
+    tainted = dict(artifact)
+    tainted["nodes"] = [dict(node) for node in artifact["nodes"]]
+    tainted["nodes"][0] = dict(tainted["nodes"][0])
+    properties = dict(tainted["nodes"][0]["properties"])
+    properties["prior_answer_is_evidence"] = value
+    tainted["nodes"][0]["properties"] = properties
+    return tainted
+
+
+async def test_slc_prior_answer_is_evidence_key_is_not_persisted() -> None:
+    for value in _EVIDENCE_VALUES:
+        label = _evidence_label(value)
+        run_id = f"run-ev-save-{label}"
+        store, journal = make_journal(run_id)
+        node = NodeRecord(
+            node_id="n",
+            kinds=("passage",),
+            properties={
+                "source_id": "src",
+                "document_version": "v1",
+                "locator": "loc",
+                "content_hash": "hash-1",
+                "source_policy_version": "policy-1",
+                "prior_answer_is_evidence": value,
+            },
+        )
+        adapter, boundary = await open_boundary("g", [node], [], journal=journal)
+        runner = runner_for(boundary, journal, run_id=run_id, active=run_id)
+        envelope = _with_run(_persist(runner, "g", f"inv-ev-save-{label}"), run_id)
+        before = peek(adapter, "g")
+        arm(adapter, envelope.idempotency_key)
+        with pytest.raises(OperationForbiddenError):
+            await runner.run(envelope)
+        text = journal_text(store, run_id)
+        assert runner.state_store.records == {}, value
+        assert_unchanged(before, adapter, "g")
+        assert "prior_answer_is_evidence" not in text
+        assert f'"kind": "{EVENT_RESULT}"' not in text
+
+
+async def test_slc_prior_answer_is_evidence_key_is_not_loaded_or_merged() -> None:
+    _store, _journal, _runner, saved = await _persist_pair()
+    left, right = await _two_bases(
+        structural_node("a", "src", "v1", "loc-a", "hash-a"),
+        structural_node("b", "src", "v1", "loc-b", "hash-b"),
+    )
+    for value in _EVIDENCE_VALUES:
+        label = _evidence_label(value)
+        tainted = _inject_evidence(dict(saved.value.artifact), value)
+        run_id = f"run-ev-load-{label}"
+        store, journal = make_journal(run_id)
+        adapter, boundary = await open_boundary("g", [], [], journal=journal)
+        fresh = runner_for(boundary, journal, run_id=run_id, active=run_id)
+        envelope = _with_run(
+            _restore(tainted, digest_of(tainted), "g", f"inv-ev-load-{label}"),
+            run_id,
+        )
+        before = peek(adapter, "g")
+        arm(adapter, envelope.idempotency_key)
+        with pytest.raises(OperationForbiddenError):
+            await fresh.run(envelope)
+        text = journal_text(store, run_id)
+        assert fresh.state_store.records == {}, value
+        assert_unchanged(before, adapter, "g")
+        snap = peek(adapter, "g")
+        assert snap is not None
+        assert all("prior_answer_is_evidence" not in node.properties for node in snap.nodes)
+        assert "prior_answer_is_evidence" not in text
+        assert f'"kind": "{EVENT_RESULT}"' not in text
+
+        merged_tainted = _inject_evidence(dict(right[2].value.artifact), value)
+        bases = [
+            {"digest": left[2].value.digest, "artifact": dict(left[2].value.artifact)},
+            {"digest": digest_of(merged_tainted), "artifact": merged_tainted},
+        ]
+        merge_run = f"run-ev-merge-{label}"
+        mstore, mjournal = make_journal(merge_run)
+        _madapter, mboundary = await open_boundary("scratch", [], [], journal=mjournal)
+        mrunner = runner_for(mboundary, mjournal, run_id=merge_run, active=merge_run)
+        menvelope = _with_run(_merge(bases, f"inv-ev-merge-{label}"), merge_run)
+        arm(_madapter, menvelope.idempotency_key)
+        with pytest.raises(OperationForbiddenError):
+            await mrunner.run(menvelope)
+        merge_text = journal_text(mstore, merge_run)
+        assert mrunner.state_store.puts == [], value
+        assert "prior_answer_is_evidence" not in merge_text
+        assert f'"kind": "{EVENT_RESULT}"' not in merge_text
+
+
+async def test_slc_missing_trust_plane_is_not_admitted() -> None:
+    for plane in ("absent", " "):
+        admitted = structural_node("a", "src", "v1", "loc-a", "hash-a", trust_plane="admitted")
+        properties: dict[str, object] = {
+            "source_id": "src",
+            "document_version": "v1",
+            "locator": "loc-bare",
+            "content_hash": "hash-bare",
+            "source_policy_version": "policy-1",
+        }
+        if plane != "absent":
+            properties["trust_plane"] = plane
+        bare = NodeRecord(node_id="bare", kinds=("passage",), properties=properties)
+        _left, right = await _two_bases(admitted, bare)
+        merged = await _run_merge([_left[2], right[2]], f"bare-{_evidence_label(plane)}")
+        admitted_id = pipe_candidate("src", "v1", "loc-a", "hash-a")
+        bare_id = pipe_candidate("src", "v1", "loc-bare", "hash-bare")
+        nodes = merged.value.artifact["nodes"]
+        assert [node["id"] for node in nodes] == [admitted_id]
+        assert "bare" not in {node["id"] for node in nodes}
+        assert all(node["properties"].get("content_hash") != "hash-bare" for node in nodes)
+        assert all(node["properties"].get("trust_plane") != plane for node in nodes)
+        match = next(
+            item for item in merged.value.exclusions if item["kind"] == "missing_trust_plane"
+        )
+        assert match["candidate_id"] == bare_id
+        assert match.get("trust_plane") != "admitted"
+        assert right[2].value.digest in match["parent_digests"]
+        assert bare_id not in merged.value.artifact["collection"]["candidate_ids"]
+
+
+async def test_slc_disguised_discovery_plane_is_not_admitted() -> None:
+    for plane in _DISGUISED_DISCOVERY:
+        admitted = structural_node("a", "src", "v1", "loc-a", "hash-a", trust_plane="admitted")
+        discovery = NodeRecord(
+            node_id="d",
+            kinds=("passage",),
+            properties={
+                "source_id": "src",
+                "document_version": "v1",
+                "locator": "loc-d",
+                "content_hash": "hash-d",
+                "source_policy_version": "policy-1",
+                "trust_plane": plane,
+            },
+        )
+        _left, right = await _two_bases(admitted, discovery)
+        merged = await _run_merge([_left[2], right[2]], f"disc-{_evidence_label(plane)}")
+        admitted_id = pipe_candidate("src", "v1", "loc-a", "hash-a")
+        discovery_id = pipe_candidate("src", "v1", "loc-d", "hash-d")
+        nodes = merged.value.artifact["nodes"]
+        ids = {node["id"] for node in nodes}
+        assert ids == {admitted_id}
+        assert "d" not in ids
+        assert all(node["properties"].get("trust_plane") != plane for node in nodes)
+        assert all(node["properties"].get("trust_plane") != "discovery" for node in nodes)
+        assert any(
+            item["kind"] == "discovery_exclusion"
+            and item["candidate_id"] == discovery_id
+            and item["trust_plane"] == "discovery"
+            and right[2].value.digest in item["parent_digests"]
+            for item in merged.value.exclusions
+        )
+
+
+async def test_slc_disguised_discovery_without_provenance_stays_excluded() -> None:
+    for plane in _DISGUISED_DISCOVERY:
+        admitted = structural_node("a", "src", "v1", "loc-a", "hash-a", trust_plane="admitted")
+        discovery = NodeRecord(
+            node_id="d",
+            kinds=("passage",),
+            properties={
+                "source_id": "src",
+                "document_version": "v1",
+                "locator": "loc-d",
+                "source_policy_version": "policy-1",
+                "trust_plane": plane,
+            },
+        )
+        _left, right = await _two_bases(admitted, discovery)
+        merged = await _run_merge([_left[2], right[2]], f"gap-{_evidence_label(plane)}")
+        ids = {node["id"] for node in merged.value.artifact["nodes"]}
+        assert "d" not in ids
+        assert all(node["properties"].get("trust_plane") != plane for node in merged.value.artifact["nodes"])
+        assert any(
+            item["kind"] == "discovery_exclusion"
+            and item["candidate_id"] == "d"
+            and item["trust_plane"] == "discovery"
+            and right[2].value.digest in item["parent_digests"]
+            for item in merged.value.exclusions
+        )

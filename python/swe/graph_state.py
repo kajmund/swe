@@ -40,6 +40,7 @@ FORBIDDEN_KEYS = frozenset(
         "gold",
         "label",
         "labels",
+        "prior_answer_is_evidence",
         "relevance",
         "relevance_regex",
         "relevant",
@@ -720,8 +721,28 @@ def _merge_loaded(
 
 
 def _decide_candidate(candidate: str, records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    planes = {str(record.get("trust_plane") or "admitted") for record in records}
     parents = sorted({str(record["parent_digest"]) for record in records})
+    planes: set[str] = set()
+    missing_plane = False
+    for record in records:
+        plane = record.get("trust_plane")
+        if not isinstance(plane, str) or not plane.strip():
+            missing_plane = True
+            continue
+        planes.add(plane)
+    # An omitted plane is not admission.
+    if missing_plane:
+        return {
+            "admitted": None,
+            "conflicts": [],
+            "exclusions": [
+                {
+                    "candidate_id": candidate,
+                    "kind": "missing_trust_plane",
+                    "parent_digests": parents,
+                }
+            ],
+        }
     if planes == {"discovery"}:
         return {
             "admitted": None,
@@ -969,9 +990,8 @@ def _candidate_record(node: Mapping[str, Any], *, parent_digest: str | None = No
     explicit = properties.get("candidate_id")
     computed = candidate_id(source_id, document_version, locator, content_hash)
     explicit_id = explicit.strip() if isinstance(explicit, str) else ""
-    trust = properties.get("trust_plane", "admitted")
-    if not isinstance(trust, str) or not trust.strip():
-        trust = "admitted"
+    # Design B: trust_plane is mandatory. Do not fill an omission with admitted.
+    trust = _trust_plane(node) or None
     policy_version = properties.get("source_policy_version", "")
     if not isinstance(policy_version, str):
         policy_version = ""
@@ -1057,13 +1077,24 @@ def _text(value: object, code: str) -> str:
 
 
 def _trust_plane(node: Mapping[str, Any]) -> str:
+    """Return the plane token, or empty when the plane is absent.
+
+    Padded or capitalized discovery is still discovery. Any other omitted,
+    blank, or non-string plane stays empty and is not rewritten to admitted.
+    """
+
     properties = node.get("properties")
     if not isinstance(properties, Mapping):
         return ""
     trust = properties.get("trust_plane")
-    if isinstance(trust, str) and trust.strip():
-        return trust.strip()
-    return ""
+    if not isinstance(trust, str):
+        return ""
+    stripped = trust.strip()
+    if not stripped:
+        return ""
+    if stripped.casefold() == "discovery":
+        return "discovery"
+    return stripped
 
 
 def _content_properties(node: Mapping[str, Any]) -> dict[str, Any]:
@@ -1121,8 +1152,6 @@ def _explicit_id_conflicts(
 
 def _forbidden(value: object, *, key: str | None = None) -> bool:
     if key in FORBIDDEN_KEYS:
-        return True
-    if key == "prior_answer_is_evidence" and value is True:
         return True
     if isinstance(value, str):
         if value == "G1" or value in SEALED_TOKENS:
