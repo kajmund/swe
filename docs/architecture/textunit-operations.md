@@ -50,12 +50,15 @@ A unit is a JSON-like record. SWE validates only the fields marked
   "document": {
     "source_uri": "…",                    // mechanical
     "version": "…",                       // mechanical
-    "content_sha256": "…64 hex…"          // mechanical
+    "content_sha256": "…64 hex…",         // mechanical (raw preserved bytes)
+    "normalization_version": "…"          // mechanical, e.g. WHITESPACE_COLLAPSE_V1
   },
   "span": {
-    "locator": "chars:START-END",         // mechanical
-    "text_sha256": "…64 hex…",            // mechanical
-    "quote": "optional exact text"        // mechanical when present
+    "locator": "chars:START-END",         // mechanical; normalized coverage space
+    "raw_locator": "chars:START-END",     // mechanical; raw admitted bytes
+    "raw_text_sha256": "…64 hex…",        // mechanical; hash over raw unit text
+    "coverage_sha256": "…64 hex…",        // mechanical; hash over normalized unit text
+    "quote": "optional exact raw text"    // mechanical when present
   },
   "structure": {
     "kind": "heading|paragraph|sentence|segment|cue",  // Research vocabulary
@@ -69,12 +72,22 @@ A unit is a JSON-like record. SWE validates only the fields marked
 }
 ```
 
-Mechanical checks: `unit_id` unique within the materialization; locator parses
-as `chars:start-end`; `text_sha256` is 64 lowercase hex; when `quote` is present
-`sha256(quote) == text_sha256`; the unit re-slices the preserved original
-(`document[start:end] == quote` when the quote is supplied); a relation target
-is a unit id in the same materialization or an explicitly external id;
-`content_sha256` is 64 lowercase hex.
+Mechanical checks: `unit_id` unique within the materialization; both locators
+parse as `chars:start-end`; `raw_text_sha256` and `coverage_sha256` are 64
+lowercase hex; when `quote` is present `sha256(quote) == raw_text_sha256` and
+the raw locator re-slices the preserved bytes (`raw[start:end] == quote`); a
+relation target is a unit id in the same materialization or an explicitly
+external id; `content_sha256` is 64 lowercase hex.
+
+**Coordinate space (pinned).** Leaf units cover the normalized original text
+for coverage/completeness; `coverage_sha256` hashes the normalized unit text.
+Evidence identity and admission bind to the **raw** preserved bytes:
+`raw_text_sha256`/`quote` hash the raw unit text, and `raw_locator` must
+re-slice the admitted raw bytes. A `normalization_version` change — like a
+`parser_version` or document version change — invalidates unit identity and
+requires re-assessment; locators are never reused across versions or
+coordinate spaces. (Research primitives: `normalize_evidence_text`,
+`NORMALIZATION_KEY`, `RAW_TEXT_KEY`, `bound_raw_text_coordinates`.)
 
 **Coverage.** Sibling units at one structural level must tile the original with
 no gaps and no overlaps, or the materialization must carry a typed exclusion
@@ -91,8 +104,9 @@ ordered events, replay, cancellation, bounded pages.
 ### 3.1 `textunit.materialize.v1`
 
 Inputs: the preserved-original document reference (`source_uri`, `version`,
-`content_sha256`), a declared pure segmenter (`segmenter_id`, `parser_version`)
-**or** a precomputed unit stream, and a page/cursor bound.
+`content_sha256`, `normalization_version` / coordinate space), a declared pure
+segmenter (`segmenter_id`, `parser_version`) **or** a precomputed unit stream,
+and a page/cursor bound.
 
 Behavior: verify the original bytes hash; run the declared segmenter (pure, no
 I/O, Research/OverGraph-owned) or accept the precomputed stream; run the
@@ -226,6 +240,11 @@ Trace checks (run artifact):
    segmenter registration mechanism; the TextUnit store binding (OverGraph
    adapter outside `swe-core`); one materialize operation vs
    materialize + append pages.
+7. Coordinate space is **pinned for design**: normalized leaf coverage +
+   raw-byte evidence identity/admission, with normalization version and both
+   locators on every unit. Remaining implementation choice: how the
+   raw↔normalized mapping is carried (explicit map vs recomputation from the
+   pinned normalization).
 
 ## 9. Review and implementation order
 
