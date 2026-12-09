@@ -49,7 +49,6 @@ FORBIDDEN_KEYS = frozenset(
 )
 SEALED_TOKENS = ("b8a10c7c", "0d2401e0", "de675e37")
 _SEALED_RE = re.compile("|".join(SEALED_TOKENS))
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _PROVENANCE_FIELDS = ("source_id", "document_version", "locator", "content_hash")
 _ARTIFACT_FIELDS = frozenset(
     {"collection", "edges", "fingerprint", "format", "graph_id", "nodes", "version"}
@@ -574,6 +573,7 @@ def _merge_loaded(
     parent_rows = []
     edge_rows: list[dict[str, Any]] = []
     structural: dict[str, dict[str, Any]] = {}
+    discovery_gaps: list[dict[str, Any]] = []
     for digest, artifact in loaded:
         collection = artifact["collection"]
         parent_rows.append({"base_sha256": collection["base_sha256"], "digest": digest})
@@ -581,6 +581,16 @@ def _merge_loaded(
         for node in artifact["nodes"]:
             record = _candidate_record(node, parent_digest=digest)
             if record is None:
+                if _trust_plane(node) == "discovery":
+                    discovery_gaps.append(
+                        {
+                            "candidate_id": str(node.get("id") or ""),
+                            "kind": "discovery_exclusion",
+                            "parent_digests": [digest],
+                            "trust_plane": "discovery",
+                        }
+                    )
+                    continue
                 current = structural.get(node["id"])
                 if current is None:
                     structural[node["id"]] = node
@@ -602,15 +612,17 @@ def _merge_loaded(
                     "edge_id": edge["id"],
                 }
             )
+    explicit_conflicts = _explicit_id_conflicts(grouped)
     admitted: dict[str, dict[str, Any]] = {}
     conflicts: list[dict[str, Any]] = []
-    exclusions: list[dict[str, Any]] = []
+    exclusions: list[dict[str, Any]] = list(discovery_gaps)
     for candidate, records in sorted(grouped.items()):
         decision = _decide_candidate(candidate, records)
         if decision["admitted"] is not None:
             admitted[candidate] = decision["admitted"]
         conflicts.extend(decision["conflicts"])
         exclusions.extend(decision["exclusions"])
+    conflicts.extend(explicit_conflicts)
     for node_id, node in list(structural.items()):
         if node.get("_conflict"):
             conflicts.append(
@@ -738,7 +750,9 @@ def _decide_candidate(candidate: str, records: Sequence[Mapping[str, Any]]) -> d
             "exclusions": [],
         }
     hashes = {str(record["content_hash"]) for record in records}
-    payloads = {canonical_bytes(record["node"]["properties"]) for record in records}
+    payloads = {
+        canonical_bytes(_content_properties(record["node"])) for record in records
+    }
     if len(hashes) > 1 or len(payloads) > 1:
         return {
             "admitted": None,
@@ -954,7 +968,7 @@ def _candidate_record(node: Mapping[str, Any], *, parent_digest: str | None = No
     content_hash = str(properties["content_hash"])
     explicit = properties.get("candidate_id")
     computed = candidate_id(source_id, document_version, locator, content_hash)
-    chosen = explicit if isinstance(explicit, str) and explicit.strip() else computed
+    explicit_id = explicit.strip() if isinstance(explicit, str) else ""
     trust = properties.get("trust_plane", "admitted")
     if not isinstance(trust, str) or not trust.strip():
         trust = "admitted"
@@ -962,8 +976,9 @@ def _candidate_record(node: Mapping[str, Any], *, parent_digest: str | None = No
     if not isinstance(policy_version, str):
         policy_version = ""
     return {
-        "candidate_id": chosen,
+        "candidate_id": computed,
         "content_hash": content_hash,
+        "explicit_candidate_id": explicit_id,
         "document_version": document_version,
         "locator": locator,
         "node": plain(node),
@@ -1011,6 +1026,7 @@ def _renamed_node(node: Mapping[str, Any], node_id: str) -> dict[str, Any]:
     properties = dict(renamed.get("properties") or {})
     properties.pop("label", None)
     properties.pop("support", None)
+    properties["candidate_id"] = node_id
     renamed["properties"] = properties
     return renamed
 
@@ -1040,14 +1056,77 @@ def _text(value: object, code: str) -> str:
     return value
 
 
+def _trust_plane(node: Mapping[str, Any]) -> str:
+    properties = node.get("properties")
+    if not isinstance(properties, Mapping):
+        return ""
+    trust = properties.get("trust_plane")
+    if isinstance(trust, str) and trust.strip():
+        return trust.strip()
+    return ""
+
+
+def _content_properties(node: Mapping[str, Any]) -> dict[str, Any]:
+    properties = plain(node.get("properties") or {})
+    properties.pop("candidate_id", None)
+    return properties
+
+
+def _explicit_id_conflicts(
+    grouped: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Same forged id, different content hashes: quarantine, do not admit."""
+
+    by_explicit: dict[str, list[dict[str, Any]]] = {}
+    for records in grouped.values():
+        for record in records:
+            explicit = record.get("explicit_candidate_id")
+            if (
+                isinstance(explicit, str)
+                and explicit
+                and explicit != record["candidate_id"]
+            ):
+                by_explicit.setdefault(explicit, []).append(record)
+    conflicts: list[dict[str, Any]] = []
+    dropped: set[int] = set()
+    for explicit, records in by_explicit.items():
+        hashes = {str(record["content_hash"]) for record in records}
+        if len(records) < 2 or len(hashes) < 2:
+            continue
+        parents = sorted(
+            {
+                str(record["parent_digest"])
+                for record in records
+                if record.get("parent_digest")
+            }
+        )
+        conflicts.append(
+            {
+                "bodies": [_body(record) for record in records],
+                "candidate_id": explicit,
+                "kind": "candidate_conflict",
+                "parent_digests": parents,
+            }
+        )
+        dropped.update(id(record) for record in records)
+    if dropped:
+        for formula, records in list(grouped.items()):
+            remain = [record for record in records if id(record) not in dropped]
+            if remain:
+                grouped[formula] = remain
+            else:
+                del grouped[formula]
+    return conflicts
+
+
 def _forbidden(value: object, *, key: str | None = None) -> bool:
     if key in FORBIDDEN_KEYS:
+        return True
+    if key == "prior_answer_is_evidence" and value is True:
         return True
     if isinstance(value, str):
         if value == "G1" or value in SEALED_TOKENS:
             return True
-        if _HEX64_RE.fullmatch(value):
-            return False
         return _SEALED_RE.search(value) is not None
     if isinstance(value, Mapping):
         return any(_forbidden(item, key=str(name)) for name, item in value.items())

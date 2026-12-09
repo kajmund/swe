@@ -1453,3 +1453,148 @@ async def test_slc_n15_restore_does_not_promote_to_evidence() -> None:
     assert snap is not None
     assert all("prior_answer_is_evidence" not in node.properties for node in snap.nodes)
     assert all("Evidence" not in node.kinds for node in snap.nodes)
+
+
+async def test_slc_recorded_input_rejected_does_not_restore_later() -> None:
+    _store, _journal, source, saved = await _persist_pair()
+    raw = source.state_store.records[saved.value.digest]
+    run_id = "run-terminal-reject"
+    store, journal = make_journal(run_id)
+    adapter, boundary = await open_boundary(
+        "g",
+        [structural_node("keep", "src", "v1", "keep", "hash-keep")],
+        [],
+        journal=journal,
+    )
+    fresh = runner_for(boundary, journal, run_id=run_id, active=run_id)
+    from swe.graph_operation import OperationEnvelope
+
+    envelope = OperationEnvelope.restore_state(
+        {"graph_id": "g", "digest": saved.value.digest},
+        auth_scope=SCOPE,
+        run_id=run_id,
+        invocation_id="inv-terminal",
+    )
+    before = peek(adapter, "g")
+    arm(adapter, envelope.idempotency_key)
+    with pytest.raises(OperationInputError, match="missing"):
+        await fresh.run(envelope)
+    gets = list(fresh.state_store.gets)
+    fresh.state_store.put_if_absent(saved.value.digest, raw)
+    arm(adapter, envelope.idempotency_key)
+    with pytest.raises(OperationInputError, match="missing"):
+        await fresh.run(envelope)
+    assert fresh.state_store.gets == gets
+    assert "restore" not in adapter.calls
+    assert_unchanged(before, adapter, "g")
+    text = journal_text(store, run_id)
+    assert '"kind": "input_rejected"' in text
+    assert '"kind": "started"' not in text
+    assert '"kind": "result"' not in text
+
+
+async def test_slc_sealed_token_inside_hex_note_is_not_journaled() -> None:
+    token = "0d2401e0"
+    note = (token + ("a" * 64))[:64]
+    assert len(note) == 64 and token in note
+    run_id = "run-hex-seal"
+    store, journal = make_journal(run_id)
+    node = NodeRecord(
+        node_id="n",
+        kinds=("passage",),
+        properties={
+            "source_id": "src",
+            "document_version": "v1",
+            "locator": "loc",
+            "content_hash": "hash-1",
+            "source_policy_version": "policy-1",
+            "note": note,
+        },
+    )
+    adapter, boundary = await open_boundary("g", [node], [], journal=journal)
+    runner = runner_for(boundary, journal, run_id=run_id, active=run_id)
+    envelope = _with_run(_persist(runner, "g", "inv-hex-seal"), run_id)
+    before = peek(adapter, "g")
+    arm(adapter, envelope.idempotency_key)
+    with pytest.raises(OperationForbiddenError):
+        await runner.run(envelope)
+    assert runner.state_store.records == {}
+    assert_unchanged(before, adapter, "g")
+    assert token not in journal_text(store, run_id)
+
+
+async def test_slc_explicit_candidate_id_does_not_split_dedup() -> None:
+    left_node = structural_node("a", "src", "v1", "loc", "hash-same", candidate_id="forged-a")
+    right_node = structural_node("b", "src", "v1", "loc", "hash-same", candidate_id="forged-b")
+    left, right = await _two_bases(left_node, right_node)
+    merged = await _run_merge([left[2], right[2]], "explicit-id")
+    nodes = merged.value.artifact["nodes"]
+    expected = pipe_candidate("src", "v1", "loc", "hash-same")
+    assert len(nodes) == 1
+    assert nodes[0]["id"] == expected
+    assert nodes[0]["properties"]["candidate_id"] == expected
+    provenance = merged.value.artifact["collection"]["provenance"]
+    assert len(provenance) == 1
+    assert provenance[0]["candidate_id"] == expected
+    assert provenance[0]["parent_digests"] == sorted(
+        [left[2].value.digest, right[2].value.digest]
+    )
+    assert merged.value.artifact["collection"]["conflicts"] == []
+
+
+async def test_slc_discovery_missing_provenance_is_excluded() -> None:
+    admitted = structural_node("a", "src", "v1", "loc-a", "hash-a", trust_plane="admitted")
+    base = {
+        "source_id": "src",
+        "document_version": "v1",
+        "locator": "loc-d",
+        "content_hash": "hash-d",
+        "source_policy_version": "policy-1",
+        "trust_plane": "discovery",
+    }
+    for field in ("source_id", "document_version", "locator", "content_hash"):
+        properties = dict(base)
+        del properties[field]
+        discovery = NodeRecord(node_id="d", kinds=("passage",), properties=properties)
+        _left, right = await _two_bases(admitted, discovery)
+        merged = await _run_merge([_left[2], right[2]], f"gap-{field}")
+        ids = {node["id"] for node in merged.value.artifact["nodes"]}
+        assert "d" not in ids
+        assert all(
+            node["properties"].get("trust_plane") != "discovery"
+            for node in merged.value.artifact["nodes"]
+        )
+        assert any(
+            item["kind"] == "discovery_exclusion"
+            and item["candidate_id"] == "d"
+            and item["trust_plane"] == "discovery"
+            and right[2].value.digest in item["parent_digests"]
+            for item in merged.value.exclusions
+        )
+
+
+async def test_slc_prior_answer_is_evidence_true_is_forbidden() -> None:
+    run_id = "run-evidence-bit"
+    store, journal = make_journal(run_id)
+    node = NodeRecord(
+        node_id="n",
+        kinds=("passage",),
+        properties={
+            "source_id": "src",
+            "document_version": "v1",
+            "locator": "loc",
+            "content_hash": "hash-1",
+            "source_policy_version": "policy-1",
+            "prior_answer_is_evidence": True,
+        },
+    )
+    adapter, boundary = await open_boundary("g", [node], [], journal=journal)
+    runner = runner_for(boundary, journal, run_id=run_id, active=run_id)
+    envelope = _with_run(_persist(runner, "g", "inv-evidence"), run_id)
+    before = peek(adapter, "g")
+    arm(adapter, envelope.idempotency_key)
+    with pytest.raises(OperationForbiddenError):
+        await runner.run(envelope)
+    assert runner.state_store.records == {}
+    assert_unchanged(before, adapter, "g")
+    assert "prior_answer_is_evidence" not in journal_text(store, run_id)

@@ -1075,6 +1075,16 @@ class GraphOperationRunner:
                 raise OperationReplayError(
                     "same idempotency key has a different input_digest"
                 )
+        rejected = next(
+            (
+                event
+                for event in recorded_events
+                if event.kind == EVENT_INPUT_REJECTED
+            ),
+            None,
+        )
+        if rejected is not None:
+            _raise_recorded_rejection(rejected)
 
         expected_graph = envelope.parsed_inputs.graph_id
         if self._boundary.graph_id != expected_graph:
@@ -1753,6 +1763,16 @@ def _state_error(exc: GraphStateRejected) -> GraphOperationError:
     if exc.code == "forbidden":
         return OperationForbiddenError()
     return OperationInputError(exc.code, path=exc.code)
+
+
+def _raise_recorded_rejection(event: OperationEvent) -> None:
+    """Replay a recorded ``input_rejected``.  The key does not run again."""
+
+    reason = event.metadata.get("reason")
+    code = reason if isinstance(reason, str) and reason else (event.error or "format")
+    if code == "forbidden" or event.error == "FORBIDDEN":
+        raise OperationForbiddenError()
+    raise OperationInputError(str(code), path=str(code))
 
 
 __all__ = [
