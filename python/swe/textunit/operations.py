@@ -96,7 +96,7 @@ class TextUnitStore:
             if document_length == 0:
                 return Materialization(document_version="", units=())
             raise TextUnitCoverageError("no units for non-empty document")
-        sources = {(u.source_uri, u.document_version) for u in units}
+        sources = {(u.source_uri, u.document_version, u.content_sha256) for u in units}
         if len(sources) != 1:
             raise TextUnitCoverageError("all units must share source_uri/document_version")
         seen: set[str] = set()
@@ -141,8 +141,9 @@ class TextUnitStore:
                 if u.normalized_locator:
                     nm = _LOCATOR.fullmatch(u.normalized_locator)
                     assert nm is not None
-                    if " ".join(decoded[int(nm.group(1)):int(nm.group(2))].split()) != normalized:
-                        raise TextUnitCoverageError("normalized_locator does not match normalized text")
+                    a, b = int(nm.group(1)), int(nm.group(2))
+                    if a < 0 or b > len(normalized) or normalized[a:b] != normalized:
+                        raise TextUnitCoverageError("normalized_locator must cover the unit-relative normalized text")
                 if u.coverage_sha256 and hashlib.sha256(normalized.encode("utf-8")).hexdigest() != u.coverage_sha256:
                     raise TextUnitCoverageError("coverage_sha256 does not match normalized text")
                 if not u.normalization_version or not u.parser_version:

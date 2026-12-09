@@ -178,6 +178,32 @@ def test_multibyte_character_locators_and_identity():
     asyncio.run(run())
 
 
+def test_mixed_content_without_source_bytes_rejected():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        u1 = unit("u1", 0, 5, "a")
+        u2 = replace(unit("u2", 5, 10, "b"), content_sha256="b" * 64)
+        with pytest.raises(Exception):
+            await store.materialize([u1, u2], document_length=10)
+    asyncio.run(run())
+
+
+def test_normalized_locator_is_unit_relative():
+    async def run():
+        raw = "xx Åsa".encode("utf-8")
+        u0 = TextUnitRecord("u0", "svc", "v1", hashlib.sha256(raw).hexdigest(), "chars:0-3",
+                            hashlib.sha256("xx ".encode()).hexdigest(), quote="xx ",
+                            normalization_version="n1", parser_version="p1")
+        u1 = TextUnitRecord("u1", "svc", "v1", hashlib.sha256(raw).hexdigest(), "chars:3-6",
+                            hashlib.sha256("Åsa".encode()).hexdigest(), quote="Åsa",
+                            normalization_version="n1", parser_version="p1", normalized_locator="chars:0-3")
+        store = TextUnitStore()
+        await store.open()
+        await store.materialize([u0, u1], document_length=6, source_bytes=raw)
+    asyncio.run(run())
+
+
 def test_gate_pass_and_failures():
     good = {"units_materialized": True, "ledgers": ["swe:runstore"], "assessed_units": ["u1"], "ledger_before_provider": True}
     assert textunit_pipeline_check(good) == []
