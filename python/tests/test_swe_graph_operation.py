@@ -22,6 +22,7 @@ from swe.budget import (
     RuntimeBudget,
 )
 from swe.graph_boundary import (
+    MAX_LIMIT,
     GraphBoundary,
     GraphCapabilities,
     GraphMutation,
@@ -42,6 +43,8 @@ from swe.graph_operation import (
     EVENT_STARTED,
     GRAPH_OPERATION_JOURNAL_NAMESPACE,
     OPERATION_ID,
+    SIMILAR_OPERATION_ID,
+    SIMILAR_OPERATION_NAME,
     GraphOperationRunner,
     MapCandidatesInputs,
     MemoryOperationEventSink,
@@ -53,10 +56,13 @@ from swe.graph_operation import (
     OperationCapabilityError,
     OperationEnvelope,
     OperationGraphMismatchError,
+    OperationInputError,
     OperationJournalError,
     OperationReplayError,
     OperationUnsupportedError,
     RunStoreOperationJournal,
+    SimilarTextInputs,
+    SimilarTextResult,
     execute_operation,
 )
 from swe.run_store import MemoryRunStore
@@ -275,6 +281,37 @@ def _envelope(
             candidate_ids=tuple(candidate_ids),
             kinds=("Candidate",),
             limit=limit,
+        ),
+        auth_scope=auth_scope,
+        run_id=run_id,
+        invocation_id=invocation_id,
+        budget=budget,
+    )
+
+
+def _similar_envelope(
+    *,
+    query: str = "alpha beta",
+    field: str = "claim",
+    kinds: Sequence[str] = (),
+    limit: int = 10,
+    min_score: float = 0.0,
+    label_field: str | None = None,
+    auth_scope: str = "tenant-a",
+    budget: OperationBudget | None = None,
+    run_id: str = "run-similar",
+    invocation_id: str = "inv-similar",
+    graph_id: str = "research",
+) -> OperationEnvelope:
+    return OperationEnvelope.similar_text(
+        SimilarTextInputs(
+            graph_id=graph_id,
+            query=query,
+            field=field,
+            kinds=tuple(kinds),
+            limit=limit,
+            min_score=min_score,
+            label_field=label_field,
         ),
         auth_scope=auth_scope,
         run_id=run_id,
@@ -871,3 +908,277 @@ def test_module_does_not_import_a_graph_backend() -> None:
         if isinstance(node, ast.ImportFrom) and node.module
     )
     assert not roots.intersection({"overgraph", "traverse"})
+
+
+async def test_similar_text_ranks_the_nearer_claim_first() -> None:
+    adapter = RecordingAdapter()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="exp-near-node",
+                kinds=("Experiment",),
+                properties={
+                    "claim": "cats sit on the warm mat",
+                    "experiment_id": "exp-near",
+                },
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="exp-far-node",
+                kinds=("Experiment",),
+                properties={
+                    "claim": "quarks drift past a glacier",
+                    "experiment_id": "exp-far",
+                },
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="exp-missing-node",
+                kinds=("Experiment",),
+                properties={"experiment_id": "exp-missing"},
+            )
+        ),
+    )
+    runner = GraphOperationRunner(
+        boundary,
+        journal=MemoryOperationJournal(),
+        authorized_scopes={"tenant-a"},
+    )
+
+    result = await runner.run(
+        _similar_envelope(
+            query="cats sit on the warm mat",
+            field="claim",
+            label_field="experiment_id",
+            limit=2,
+        )
+    )
+
+    assert result.operation == SIMILAR_OPERATION_ID
+    value = result.value
+    assert isinstance(value, SimilarTextResult)
+    assert value.matches[0].node_id == "exp-near-node"
+    assert value.matches[0].score == 1.0
+    assert value.matches[0].label == "exp-near"
+    assert value.matches[1].node_id == "exp-far-node"
+    assert value.matches[1].score == 0.0
+    assert value.matches[1].label == "exp-far"
+    assert value.skipped == 1
+    assert value.considered == 3
+    assert value.returned == 2
+    assert value.pages == 2
+
+
+async def test_similar_text_is_deterministic_and_replays_without_querying() -> None:
+    adapter = RecordingAdapter()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-a",
+                kinds=("Claim",),
+                properties={"claim": "alpha beta"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-b",
+                kinds=("Claim",),
+                properties={"claim": "beta gamma"},
+            )
+        ),
+    )
+    journal = MemoryOperationJournal()
+    runner = GraphOperationRunner(
+        boundary, journal=journal, authorized_scopes={"tenant-a"}
+    )
+    envelope = _similar_envelope(query="alpha beta")
+
+    first = await runner.run(envelope)
+    calls_after_first = list(adapter.calls)
+    second = await runner.run(envelope)
+
+    assert second.replayed is True
+    assert second.value == first.value
+    assert second.events == first.events
+    assert adapter.calls == calls_after_first
+    assert adapter.calls == ["adapter"]
+
+
+async def test_similar_text_skips_missing_and_non_string_fields() -> None:
+    boundary = GraphBoundary(RecordingAdapter())
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="has-claim",
+                kinds=("Claim",),
+                properties={"claim": "alpha beta"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="no-claim",
+                kinds=("Claim",),
+                properties={"experiment_id": "exp-none"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="int-claim",
+                kinds=("Claim",),
+                properties={"claim": 7},
+            )
+        ),
+    )
+    runner = GraphOperationRunner(
+        boundary,
+        journal=MemoryOperationJournal(),
+        authorized_scopes={"tenant-a"},
+    )
+
+    result = await runner.run(_similar_envelope(query="alpha beta"))
+
+    value = result.value
+    assert isinstance(value, SimilarTextResult)
+    assert [match.node_id for match in value.matches] == ["has-claim"]
+    assert value.considered == 3
+    assert value.skipped == 2
+    assert value.returned == 1
+
+
+async def test_similar_text_orders_by_score_then_id_and_applies_min_score_and_limit() -> None:
+    boundary = GraphBoundary(RecordingAdapter())
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-a",
+                kinds=("Claim",),
+                properties={"claim": "alpha beta"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-b",
+                kinds=("Claim",),
+                properties={"claim": "alpha beta"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-c",
+                kinds=("Claim",),
+                properties={"claim": "gamma"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-z",
+                kinds=("Claim",),
+                properties={"claim": "delta"},
+            )
+        ),
+    )
+    journal = MemoryOperationJournal()
+    runner = GraphOperationRunner(
+        boundary, journal=journal, authorized_scopes={"tenant-a"}
+    )
+
+    ranked = await runner.run(
+        _similar_envelope(
+            query="alpha beta gamma",
+            min_score=0.3,
+            invocation_id="inv-ranked",
+        )
+    )
+    truncated = await runner.run(
+        _similar_envelope(
+            query="alpha beta gamma",
+            min_score=0.0,
+            limit=2,
+            invocation_id="inv-truncated",
+        )
+    )
+
+    ranked_value = ranked.value
+    assert isinstance(ranked_value, SimilarTextResult)
+    # n-z scores 0.0 and is dropped by min_score.  n-a and n-b tie at 2/3 and
+    # sort by node id before n-c at 1/3.
+    assert [match.node_id for match in ranked_value.matches] == [
+        "n-a",
+        "n-b",
+        "n-c",
+    ]
+    assert ranked_value.matches[0].score == pytest.approx(2 / 3)
+    assert ranked_value.matches[2].score == pytest.approx(1 / 3)
+    assert ranked_value.returned == 3
+
+    truncated_value = truncated.value
+    assert isinstance(truncated_value, SimilarTextResult)
+    assert [match.node_id for match in truncated_value.matches] == ["n-a", "n-b"]
+    assert truncated_value.returned == 2
+    assert truncated_value.considered == 4
+
+
+@pytest.mark.parametrize("capability", ["query", "pagination"])
+async def test_similar_text_capability_refusal_is_typed_before_started(
+    capability: str,
+) -> None:
+    boundary, adapter = await _seeded(
+        capabilities=replace(GraphCapabilities.full(), **{capability: False})
+    )
+    journal = MemoryOperationJournal()
+    runner = GraphOperationRunner(
+        boundary, journal=journal, authorized_scopes={"tenant-a"}
+    )
+    envelope = _similar_envelope()
+
+    with pytest.raises(OperationCapabilityError) as caught:
+        await runner.run(envelope)
+
+    assert caught.value.capability == capability
+    assert adapter.calls == []
+    kinds = [event["kind"] for event in await journal.read(envelope.idempotency_key)]
+    assert EVENT_STARTED not in kinds
+
+
+async def test_similar_text_bad_inputs_fail_closed_before_the_adapter() -> None:
+    _, adapter = await _seeded()
+
+    with pytest.raises(OperationInputError, match="non-empty"):
+        SimilarTextInputs(graph_id="research", query="")
+    with pytest.raises(OperationInputError, match="at least one token"):
+        SimilarTextInputs(graph_id="research", query="!!!")
+    with pytest.raises(OperationInputError, match="unknown fields"):
+        SimilarTextInputs.from_json(
+            {"graph_id": "research", "query": "alpha", "surprise": True}
+        )
+    with pytest.raises(OperationInputError, match="missing fields"):
+        SimilarTextInputs.from_json({"graph_id": "research"})
+    for bad_score in (-0.1, 1.1, True):
+        with pytest.raises(OperationInputError, match="0..1"):
+            SimilarTextInputs(
+                graph_id="research", query="alpha", min_score=bad_score
+            )
+    for bad_limit in (0, MAX_LIMIT + 1):
+        with pytest.raises(OperationInputError, match="limit"):
+            SimilarTextInputs(
+                graph_id="research", query="alpha", limit=bad_limit
+            )
+    with pytest.raises(OperationUnsupportedError):
+        OperationEnvelope(
+            inputs={"graph_id": "research", "query": "alpha"},
+            auth_scope="tenant-a",
+            run_id="run-bad",
+            invocation_id="inv-bad",
+            name=SIMILAR_OPERATION_NAME,
+            version=2,
+        )
+
+    assert adapter.calls == []

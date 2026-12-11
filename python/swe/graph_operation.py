@@ -1,8 +1,8 @@
 """Observable, journaled graph operations over the generic graph boundary.
 
-This module owns ``graph.map_candidates.v1`` and the state operations
-``graph.state.persist.v1``, ``graph.state.restore.v1``, and
-``graph.collections.merge.v1``.  It is the SWE-side execution envelope around
+This module owns ``graph.map_candidates.v1``, ``graph.similar_text.v1``, and
+the state operations ``graph.state.persist.v1``, ``graph.state.restore.v1``,
+and ``graph.collections.merge.v1``.  It is the SWE-side execution envelope around
 a working graph: it validates inputs, checks authorization and capability,
 meters a host budget, appends a durable mark before the adapter call, records
 the exact result and ordered execution events, and replays a recorded result
@@ -20,11 +20,19 @@ builds the envelope.  This module enforces that the asserted scope is in the
 runner's allowed set; it is not an authentication mechanism.  An optional event
 sink is observability only: a sink failure is recorded on the runner and never
 changes the operation's journal or budget state.
+
+``graph.similar_text.v1`` is deterministic token-set (Jaccard) similarity over
+a stored node string property.  It is **not** vector search, embedding search,
+Traverse index search, semantic search, or a wrapper around a retrieval API.
+It reads nodes through the public ``GraphBoundary.query_nodes`` contract, scores
+their token sets in this process, and sorts by ``(-score, node_id)`` so the same
+graph and inputs always produce the same order.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -70,6 +78,9 @@ from swe.runtime_validate import is_json_value
 OPERATION_NAME = "graph.map_candidates"
 OPERATION_VERSION = 1
 OPERATION_ID = f"{OPERATION_NAME}.v{OPERATION_VERSION}"
+SIMILAR_OPERATION_NAME = "graph.similar_text"
+SIMILAR_OPERATION_VERSION = 1
+SIMILAR_OPERATION_ID = f"{SIMILAR_OPERATION_NAME}.v{SIMILAR_OPERATION_VERSION}"
 PERSIST_OPERATION_NAME = "graph.state.persist"
 RESTORE_OPERATION_NAME = "graph.state.restore"
 MERGE_OPERATION_NAME = "graph.collections.merge"
@@ -78,6 +89,7 @@ RESTORE_OPERATION_ID = f"{RESTORE_OPERATION_NAME}.v1"
 MERGE_OPERATION_ID = f"{MERGE_OPERATION_NAME}.v1"
 _IMPLEMENTED_VERSIONS = {
     OPERATION_NAME: OPERATION_VERSION,
+    SIMILAR_OPERATION_NAME: SIMILAR_OPERATION_VERSION,
     PERSIST_OPERATION_NAME: 1,
     RESTORE_OPERATION_NAME: 1,
     MERGE_OPERATION_NAME: 1,
@@ -129,6 +141,25 @@ _RESULT_FIELDS = frozenset(
     {"graph_id", "candidate_ids", "matches", "unmatched", "returned_nodes", "pages"}
 )
 _MATCH_FIELDS = frozenset({"candidate_id", "node_ids"})
+_SIMILAR_INPUT_FIELDS = frozenset(
+    {"graph_id", "query", "field", "kinds", "limit", "min_score", "label_field"}
+)
+_SIMILAR_MATCH_FIELDS = frozenset({"node_id", "score", "label"})
+_SIMILAR_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "query",
+        "field",
+        "matches",
+        "considered",
+        "skipped",
+        "returned",
+        "pages",
+        "min_score",
+        "label_field",
+    }
+)
+_SIMILAR_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 class GraphOperationError(SweRuntimeError):
@@ -258,6 +289,25 @@ def _require_int(value: object, field_name: str, *, minimum: int = 0) -> int:
             f"{field_name} must be an integer >= {minimum}", path=field_name
         )
     return value
+
+
+def _require_score(value: object, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OperationInputError(
+            f"{field_name} must be a number within 0..1", path=field_name
+        )
+    score = float(value)
+    if not 0.0 <= score <= 1.0:
+        raise OperationInputError(
+            f"{field_name} must be within 0..1", path=field_name
+        )
+    return score
+
+
+def _tokens(text: str) -> frozenset[str]:
+    """Casefolded ASCII alphanumeric tokens; the similarity metric's unit."""
+
+    return frozenset(_SIMILAR_TOKEN_RE.findall(text.casefold()))
 
 
 def _require_json(value: object, field_name: str) -> Any:
@@ -537,6 +587,233 @@ class MapCandidatesResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SimilarTextInputs:
+    """Inputs for ``graph.similar_text.v1``.
+
+    Nodes are scored by the Jaccard similarity of the casefolded ASCII
+    alphanumeric token sets of ``query`` and the node property ``field``.
+    ``kinds`` is an inclusion filter.  ``limit`` bounds both one adapter page
+    and the number of returned matches.  ``min_score`` is inclusive: a node
+    matches when its score is greater than or equal to it.  This is token-set
+    similarity over stored properties, not vector, embedding, or Traverse index
+    search.
+    """
+
+    graph_id: str
+    query: str
+    field: str = "claim"
+    kinds: tuple[str, ...] = ()
+    limit: int = 10
+    min_score: float = 0.0
+    label_field: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        query = _require_text(self.query, "query")
+        if not _tokens(query):
+            raise OperationInputError(
+                "query must contain at least one token", path="query"
+            )
+        object.__setattr__(self, "query", query)
+        object.__setattr__(self, "field", _require_text(self.field, "field"))
+        object.__setattr__(self, "kinds", _names(self.kinds, "kinds"))
+        _require_int(self.limit, "limit", minimum=1)
+        if self.limit > MAX_LIMIT:
+            raise OperationInputError(
+                f"limit must be at most {MAX_LIMIT}", path="limit"
+            )
+        object.__setattr__(
+            self, "min_score", _require_score(self.min_score, "min_score")
+        )
+        if self.label_field is not None:
+            object.__setattr__(
+                self,
+                "label_field",
+                _require_text(self.label_field, "label_field"),
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "query": self.query,
+            "field": self.field,
+            "kinds": list(self.kinds),
+            "limit": self.limit,
+            "min_score": self.min_score,
+            "label_field": self.label_field,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarTextInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _SIMILAR_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "query"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            query=value["query"],  # type: ignore[arg-type]
+            field=value.get("field", "claim"),  # type: ignore[arg-type]
+            kinds=value.get("kinds", ()),  # type: ignore[arg-type]
+            limit=value.get("limit", 10),  # type: ignore[arg-type]
+            min_score=value.get("min_score", 0.0),  # type: ignore[arg-type]
+            label_field=value.get("label_field"),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SimilarMatch:
+    """One stored node, its similarity score, and an optional label."""
+
+    node_id: str
+    score: float
+    label: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "node_id", _require_text(self.node_id, "node_id")
+        )
+        object.__setattr__(self, "score", _require_score(self.score, "score"))
+        if self.label is not None and not isinstance(self.label, str):
+            raise OperationInputError(
+                "label must be a string or None", path="label"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "score": self.score,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarMatch:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("a match must be a mapping", path="matches")
+        if set(value) - _SIMILAR_MATCH_FIELDS:
+            raise OperationInputError(
+                "a match has unknown fields", path="matches"
+            )
+        missing = _SIMILAR_MATCH_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"a match is missing fields: {sorted(missing)}", path="matches"
+            )
+        return cls(
+            node_id=value["node_id"],  # type: ignore[arg-type]
+            score=value["score"],  # type: ignore[arg-type]
+            label=value["label"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SimilarTextResult:
+    """Exact, JSON-serializable result of one similarity search."""
+
+    graph_id: str
+    query: str
+    field: str
+    matches: tuple[SimilarMatch, ...]
+    considered: int
+    skipped: int
+    returned: int
+    pages: int
+    min_score: float
+    label_field: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        query = _require_text(self.query, "query")
+        if not _tokens(query):
+            raise OperationInputError(
+                "query must contain at least one token", path="query"
+            )
+        object.__setattr__(self, "query", query)
+        object.__setattr__(self, "field", _require_text(self.field, "field"))
+        object.__setattr__(self, "matches", tuple(self.matches))
+        _require_int(self.considered, "considered", minimum=0)
+        _require_int(self.skipped, "skipped", minimum=0)
+        _require_int(self.returned, "returned", minimum=0)
+        _require_int(self.pages, "pages", minimum=1)
+        object.__setattr__(
+            self, "min_score", _require_score(self.min_score, "min_score")
+        )
+        if self.label_field is not None:
+            object.__setattr__(
+                self,
+                "label_field",
+                _require_text(self.label_field, "label_field"),
+            )
+        if self.returned != len(self.matches):
+            raise OperationInputError(
+                "returned must equal the number of matches", path="returned"
+            )
+        if self.skipped > self.considered:
+            raise OperationInputError(
+                "skipped must not exceed considered", path="skipped"
+            )
+        if self.returned > self.considered - self.skipped:
+            raise OperationInputError(
+                "returned must not exceed considered - skipped", path="returned"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "query": self.query,
+            "field": self.field,
+            "matches": [match.to_json() for match in self.matches],
+            "considered": self.considered,
+            "skipped": self.skipped,
+            "returned": self.returned,
+            "pages": self.pages,
+            "min_score": self.min_score,
+            "label_field": self.label_field,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarTextResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - _SIMILAR_RESULT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = _SIMILAR_RESULT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        matches = value["matches"]
+        if isinstance(matches, str) or not isinstance(matches, Sequence):
+            raise OperationInputError("matches must be a sequence", path="matches")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            query=value["query"],  # type: ignore[arg-type]
+            field=value["field"],  # type: ignore[arg-type]
+            matches=tuple(SimilarMatch.from_json(item) for item in matches),
+            considered=value["considered"],  # type: ignore[arg-type]
+            skipped=value["skipped"],  # type: ignore[arg-type]
+            returned=value["returned"],  # type: ignore[arg-type]
+            pages=value["pages"],  # type: ignore[arg-type]
+            min_score=value["min_score"],  # type: ignore[arg-type]
+            label_field=value["label_field"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StateOperationInputs:
     """Inputs for persist, restore, or merge.  ``body`` is the frozen JSON object."""
 
@@ -554,7 +831,12 @@ class OperationEnvelope:
     different input under the same key fails closed instead of running twice.
     """
 
-    inputs: Mapping[str, Any] | MapCandidatesInputs | StateOperationInputs
+    inputs: (
+        Mapping[str, Any]
+        | MapCandidatesInputs
+        | SimilarTextInputs
+        | StateOperationInputs
+    )
     auth_scope: str
     run_id: str
     invocation_id: str
@@ -572,8 +854,9 @@ class OperationEnvelope:
             or self.version != implemented
         ):
             raise OperationUnsupportedError(
-                "only graph.map_candidates.v1, graph.state.persist.v1, "
-                "graph.state.restore.v1, and graph.collections.merge.v1 are "
+                "only graph.map_candidates.v1, graph.similar_text.v1, "
+                "graph.state.persist.v1, graph.state.restore.v1, and "
+                "graph.collections.merge.v1 are "
                 f"implemented, got {self.name}.v{self.version}"
             )
         object.__setattr__(
@@ -607,6 +890,11 @@ class OperationEnvelope:
             if isinstance(inputs, MapCandidatesInputs):
                 return inputs.to_json()
             return MapCandidatesInputs.from_json(inputs).to_json()
+        if self.name == SIMILAR_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, SimilarTextInputs):
+                return inputs.to_json()
+            return SimilarTextInputs.from_json(inputs).to_json()
         raw: object = self.inputs
         if isinstance(raw, StateOperationInputs):
             raw = raw.body
@@ -616,12 +904,19 @@ class OperationEnvelope:
             raise OperationInputError(exc.code, path=exc.code) from exc
 
     @property
-    def parsed_inputs(self) -> MapCandidatesInputs | StateOperationInputs:
+    def parsed_inputs(
+        self,
+    ) -> MapCandidatesInputs | SimilarTextInputs | StateOperationInputs:
         if self.name == OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, MapCandidatesInputs):
                 return inputs
             return MapCandidatesInputs.from_json(thaw_json(inputs))
+        if self.name == SIMILAR_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, SimilarTextInputs):
+                return inputs
+            return SimilarTextInputs.from_json(thaw_json(inputs))
         body = parse_state_inputs(self.name, thaw_json(self.inputs))
         return StateOperationInputs(graph_id=str(body["graph_id"]), body=body)
 
@@ -656,6 +951,26 @@ class OperationEnvelope:
     ) -> OperationEnvelope:
         return cls(
             inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def similar_text(
+        cls,
+        inputs: SimilarTextInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            name=SIMILAR_OPERATION_NAME,
+            version=SIMILAR_OPERATION_VERSION,
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
@@ -931,7 +1246,7 @@ class OperationResult:
     run_id: str
     invocation_id: str
     auth_scope: str
-    value: MapCandidatesResult | StateOperationValue
+    value: MapCandidatesResult | SimilarTextResult | StateOperationValue
     events: tuple[OperationEvent, ...]
     replayed: bool = False
     budget_spent_milli: int | None = None
@@ -1325,7 +1640,11 @@ class GraphOperationRunner:
             await record(
                 EVENT_ADAPTER_COMPLETED,
                 metadata={
-                    "returned_nodes": value.returned_nodes,
+                    "returned_nodes": (
+                        value.considered
+                        if isinstance(value, SimilarTextResult)
+                        else value.returned_nodes
+                    ),
                     "pages": value.pages,
                 },
             )
@@ -1500,12 +1819,16 @@ class GraphOperationRunner:
         self,
         envelope: OperationEnvelope,
         prepared: PreparedRestore | ArtifactDraft | None,
-    ) -> MapCandidatesResult | StateOperationValue:
+    ) -> MapCandidatesResult | SimilarTextResult | StateOperationValue:
         parsed = envelope.parsed_inputs
         if envelope.name == OPERATION_NAME:
             if not isinstance(parsed, MapCandidatesInputs):
                 raise OperationInputError("format", path="inputs")
             return await self._map_candidates(parsed)
+        if envelope.name == SIMILAR_OPERATION_NAME:
+            if not isinstance(parsed, SimilarTextInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._similar_text(parsed)
         if envelope.name == PERSIST_OPERATION_NAME:
             if not isinstance(parsed, StateOperationInputs):
                 raise OperationInputError("format", path="inputs")
@@ -1650,6 +1973,61 @@ class GraphOperationRunner:
             pages=pages,
         )
 
+    async def _similar_text(
+        self, inputs: SimilarTextInputs
+    ) -> SimilarTextResult:
+        pattern = NodePattern(kinds=frozenset(inputs.kinds))
+        page = await self._boundary.query_nodes(pattern, limit=inputs.limit)
+        nodes = list(page.items)
+        pages = 1
+        while page.next_cursor is not None:
+            if pages >= self._max_pages:
+                raise OperationLimitError(
+                    f"similarity search exceeded {self._max_pages} pages"
+                )
+            page = await self._boundary.query_nodes(
+                pattern, limit=inputs.limit, cursor=page.next_cursor
+            )
+            nodes.extend(page.items)
+            pages += 1
+
+        query_tokens = _tokens(inputs.query)
+        scored: list[SimilarMatch] = []
+        skipped = 0
+        for node in nodes:
+            value = node.properties.get(inputs.field)
+            if not isinstance(value, str):
+                skipped += 1
+                continue
+            node_tokens = _tokens(value)
+            union = query_tokens | node_tokens
+            score = len(query_tokens & node_tokens) / len(union)
+            if score < inputs.min_score:
+                continue
+            label: str | None = None
+            if inputs.label_field is not None:
+                candidate = node.properties.get(inputs.label_field)
+                if isinstance(candidate, str):
+                    label = candidate
+            scored.append(
+                SimilarMatch(node_id=node.node_id, score=score, label=label)
+            )
+
+        scored.sort(key=lambda match: (-match.score, match.node_id))
+        matches = tuple(scored[: inputs.limit])
+        return SimilarTextResult(
+            graph_id=inputs.graph_id,
+            query=inputs.query,
+            field=inputs.field,
+            matches=matches,
+            considered=len(nodes),
+            skipped=skipped,
+            returned=len(matches),
+            pages=pages,
+            min_score=inputs.min_score,
+            label_field=inputs.label_field,
+        )
+
     def _replay(
         self,
         envelope: OperationEnvelope,
@@ -1678,9 +2056,11 @@ class GraphOperationRunner:
         try:
             recorded_value = metadata.get("value")
             if envelope.name == OPERATION_NAME:
-                value: MapCandidatesResult | StateOperationValue = (
-                    MapCandidatesResult.from_json(recorded_value)
-                )
+                value: (
+                    MapCandidatesResult | SimilarTextResult | StateOperationValue
+                ) = MapCandidatesResult.from_json(recorded_value)
+            elif envelope.name == SIMILAR_OPERATION_NAME:
+                value = SimilarTextResult.from_json(recorded_value)
             else:
                 value = StateOperationValue.from_json(recorded_value)
         except (GraphOperationError, GraphStateRejected) as exc:
@@ -1750,7 +2130,7 @@ def _describe(error: BaseException) -> str:
 
 
 def _required_capabilities(name: str) -> tuple[str, ...]:
-    if name == OPERATION_NAME:
+    if name == OPERATION_NAME or name == SIMILAR_OPERATION_NAME:
         return ("query", "pagination")
     if name == PERSIST_OPERATION_NAME:
         return ("snapshot",)
@@ -1787,6 +2167,9 @@ __all__ = [
     "PERSIST_OPERATION_NAME",
     "RESTORE_OPERATION_ID",
     "RESTORE_OPERATION_NAME",
+    "SIMILAR_OPERATION_ID",
+    "SIMILAR_OPERATION_NAME",
+    "SIMILAR_OPERATION_VERSION",
     "CandidateMatch",
     "GraphOperationError",
     "GraphOperationRunner",
@@ -1813,5 +2196,8 @@ __all__ = [
     "OperationResult",
     "OperationUnsupportedError",
     "RunStoreOperationJournal",
+    "SimilarMatch",
+    "SimilarTextInputs",
+    "SimilarTextResult",
     "execute_operation",
 ]
