@@ -27,6 +27,12 @@ Traverse index search, semantic search, or a wrapper around a retrieval API.
 It reads nodes through the public ``GraphBoundary.query_nodes`` contract, scores
 their token sets in this process, and sorts by ``(-score, node_id)`` so the same
 graph and inputs always produce the same order.
+
+``graph.similar_text.v2`` keeps that metric and v1's envelope behaviour and adds
+two declared input behaviours: Unicode alphanumeric tokenization that keeps
+``å``, ``ä`` and ``ö`` inside words, and an opt-in Swedish suffix ``stem``
+(``"none"`` or ``"sv"``).  It is still deterministic token-set similarity over
+stored properties, not vector, embedding, semantic, or Traverse index search.
 """
 
 from __future__ import annotations
@@ -81,6 +87,9 @@ OPERATION_ID = f"{OPERATION_NAME}.v{OPERATION_VERSION}"
 SIMILAR_OPERATION_NAME = "graph.similar_text"
 SIMILAR_OPERATION_VERSION = 1
 SIMILAR_OPERATION_ID = f"{SIMILAR_OPERATION_NAME}.v{SIMILAR_OPERATION_VERSION}"
+SIMILAR_V2_OPERATION_NAME = "graph.similar_text.v2"
+SIMILAR_V2_OPERATION_VERSION = 2
+SIMILAR_V2_OPERATION_ID = "graph.similar_text.v2"
 PERSIST_OPERATION_NAME = "graph.state.persist"
 RESTORE_OPERATION_NAME = "graph.state.restore"
 MERGE_OPERATION_NAME = "graph.collections.merge"
@@ -90,9 +99,21 @@ MERGE_OPERATION_ID = f"{MERGE_OPERATION_NAME}.v1"
 _IMPLEMENTED_VERSIONS = {
     OPERATION_NAME: OPERATION_VERSION,
     SIMILAR_OPERATION_NAME: SIMILAR_OPERATION_VERSION,
+    SIMILAR_V2_OPERATION_NAME: SIMILAR_V2_OPERATION_VERSION,
     PERSIST_OPERATION_NAME: 1,
     RESTORE_OPERATION_NAME: 1,
     MERGE_OPERATION_NAME: 1,
+}
+#: Public operation id per registered operation name.  ``graph.similar_text.v2``
+#: already carries its version in the name, so the generic ``<name>.v<version>``
+#: formula would double the suffix.
+_OPERATION_IDS = {
+    OPERATION_NAME: OPERATION_ID,
+    SIMILAR_OPERATION_NAME: SIMILAR_OPERATION_ID,
+    SIMILAR_V2_OPERATION_NAME: SIMILAR_V2_OPERATION_ID,
+    PERSIST_OPERATION_NAME: PERSIST_OPERATION_ID,
+    RESTORE_OPERATION_NAME: RESTORE_OPERATION_ID,
+    MERGE_OPERATION_NAME: MERGE_OPERATION_ID,
 }
 _STATE_OPERATIONS = frozenset(
     {PERSIST_OPERATION_NAME, RESTORE_OPERATION_NAME, MERGE_OPERATION_NAME}
@@ -160,6 +181,54 @@ _SIMILAR_RESULT_FIELDS = frozenset(
     }
 )
 _SIMILAR_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_SIMILAR_V2_INPUT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "query",
+        "field",
+        "kinds",
+        "limit",
+        "min_score",
+        "label_field",
+        "stem",
+    }
+)
+_SIMILAR_V2_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "query",
+        "field",
+        "stem",
+        "matches",
+        "considered",
+        "skipped",
+        "returned",
+        "pages",
+        "min_score",
+        "label_field",
+    }
+)
+_SIMILAR_V2_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+#: Minimum token length that is eligible for the Swedish suffix rule.
+MIN_TOKEN_LENGTH = 4
+#: Minimum length a Swedish stem must keep; otherwise the token is unchanged.
+MIN_STEM_LENGTH = 3
+#: Swedish suffixes tried longest first, equal lengths in this listed order.
+#: The rule removes at most the first matching suffix; there is no second pass.
+_SV_SUFFIXES = (
+    "arna",
+    "erna",
+    "orna",
+    "ande",
+    "else",
+    "het",
+    "ing",
+    "en",
+    "n",
+    "a",
+    "s",
+)
+_SIMILAR_V2_STEMS = frozenset({"none", "sv"})
 
 
 class GraphOperationError(SweRuntimeError):
@@ -308,6 +377,45 @@ def _tokens(text: str) -> frozenset[str]:
     """Casefolded ASCII alphanumeric tokens; the similarity metric's unit."""
 
     return frozenset(_SIMILAR_TOKEN_RE.findall(text.casefold()))
+
+
+def _tokens_v2(text: str) -> frozenset[str]:
+    """Casefolded Unicode alphanumeric tokens.
+
+    ``[^\\W_]+`` keeps ``å``, ``ä`` and ``ö`` inside words, so ``fågeln`` is one
+    token instead of ASCII fragments such as ``f`` and ``geln``.
+    """
+
+    return frozenset(_SIMILAR_V2_TOKEN_RE.findall(text.casefold()))
+
+
+def _stem_sv(token: str) -> str:
+    """Apply the declared Swedish suffix rule at most once to one token.
+
+    A token shorter than :data:`MIN_TOKEN_LENGTH` is never stemmed.  The first
+    matching suffix in :data:`_SV_SUFFIXES` (longest first) is removed; if the
+    resulting stem is shorter than :data:`MIN_STEM_LENGTH`, the original token
+    is kept.  There is no second pass and no fallback to another suffix.
+    """
+
+    if len(token) < MIN_TOKEN_LENGTH:
+        return token
+    for suffix in _SV_SUFFIXES:
+        if token.endswith(suffix):
+            stem = token[: -len(suffix)]
+            if len(stem) >= MIN_STEM_LENGTH:
+                return stem
+            return token
+    return token
+
+
+def _v2_tokens(text: str, stem: str) -> frozenset[str]:
+    """Tokenize for v2 and, for ``stem="sv"``, stem every token before scoring."""
+
+    tokens = _tokens_v2(text)
+    if stem == "sv":
+        return frozenset(_stem_sv(token) for token in tokens)
+    return tokens
 
 
 def _require_json(value: object, field_name: str) -> Any:
@@ -814,6 +922,248 @@ class SimilarTextResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SimilarTextV2Inputs:
+    """Inputs for ``graph.similar_text.v2``.
+
+    v2 keeps v1's deterministic token-set (Jaccard) metric and adds Unicode
+    alphanumeric tokenization plus an opt-in declared Swedish suffix ``stem``.
+    ``kinds`` is an inclusion filter.  ``limit`` bounds both one adapter page
+    and the number of returned matches.  ``min_score`` is inclusive.  ``stem``
+    is exactly ``"none"`` or ``"sv"``.  This is token-set similarity over stored
+    properties, not vector, embedding, or Traverse index search.
+    """
+
+    graph_id: str
+    query: str
+    field: str = "claim"
+    kinds: tuple[str, ...] = ()
+    limit: int = 10
+    min_score: float = 0.0
+    label_field: str | None = None
+    stem: str = "none"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        query = _require_text(self.query, "query")
+        if not _tokens_v2(query):
+            raise OperationInputError(
+                "query must contain at least one token", path="query"
+            )
+        object.__setattr__(self, "query", query)
+        object.__setattr__(self, "field", _require_text(self.field, "field"))
+        object.__setattr__(self, "kinds", _names(self.kinds, "kinds"))
+        _require_int(self.limit, "limit", minimum=1)
+        if self.limit > MAX_LIMIT:
+            raise OperationInputError(
+                f"limit must be at most {MAX_LIMIT}", path="limit"
+            )
+        object.__setattr__(
+            self, "min_score", _require_score(self.min_score, "min_score")
+        )
+        if self.label_field is not None:
+            object.__setattr__(
+                self,
+                "label_field",
+                _require_text(self.label_field, "label_field"),
+            )
+        if self.stem not in _SIMILAR_V2_STEMS:
+            raise OperationInputError(
+                "stem must be 'none' or 'sv'", path="stem"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "query": self.query,
+            "field": self.field,
+            "kinds": list(self.kinds),
+            "limit": self.limit,
+            "min_score": self.min_score,
+            "label_field": self.label_field,
+            "stem": self.stem,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarTextV2Inputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _SIMILAR_V2_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "query"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            query=value["query"],  # type: ignore[arg-type]
+            field=value.get("field", "claim"),  # type: ignore[arg-type]
+            kinds=value.get("kinds", ()),  # type: ignore[arg-type]
+            limit=value.get("limit", 10),  # type: ignore[arg-type]
+            min_score=value.get("min_score", 0.0),  # type: ignore[arg-type]
+            label_field=value.get("label_field"),  # type: ignore[arg-type]
+            stem=value.get("stem", "none"),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SimilarTextV2Match:
+    """One stored node, its v2 similarity score, and an optional label."""
+
+    node_id: str
+    score: float
+    label: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "node_id", _require_text(self.node_id, "node_id")
+        )
+        object.__setattr__(self, "score", _require_score(self.score, "score"))
+        if self.label is not None and not isinstance(self.label, str):
+            raise OperationInputError(
+                "label must be a string or None", path="label"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "score": self.score,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarTextV2Match:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("a match must be a mapping", path="matches")
+        if set(value) - _SIMILAR_MATCH_FIELDS:
+            raise OperationInputError(
+                "a match has unknown fields", path="matches"
+            )
+        missing = _SIMILAR_MATCH_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"a match is missing fields: {sorted(missing)}", path="matches"
+            )
+        return cls(
+            node_id=value["node_id"],  # type: ignore[arg-type]
+            score=value["score"],  # type: ignore[arg-type]
+            label=value["label"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SimilarTextV2Result:
+    """Exact, JSON-serializable result of one v2 similarity search."""
+
+    graph_id: str
+    query: str
+    field: str
+    stem: str
+    matches: tuple[SimilarTextV2Match, ...]
+    considered: int
+    skipped: int
+    returned: int
+    pages: int
+    min_score: float
+    label_field: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        query = _require_text(self.query, "query")
+        if not _tokens_v2(query):
+            raise OperationInputError(
+                "query must contain at least one token", path="query"
+            )
+        object.__setattr__(self, "query", query)
+        object.__setattr__(self, "field", _require_text(self.field, "field"))
+        if self.stem not in _SIMILAR_V2_STEMS:
+            raise OperationInputError(
+                "stem must be 'none' or 'sv'", path="stem"
+            )
+        object.__setattr__(self, "matches", tuple(self.matches))
+        _require_int(self.considered, "considered", minimum=0)
+        _require_int(self.skipped, "skipped", minimum=0)
+        _require_int(self.returned, "returned", minimum=0)
+        _require_int(self.pages, "pages", minimum=1)
+        object.__setattr__(
+            self, "min_score", _require_score(self.min_score, "min_score")
+        )
+        if self.label_field is not None:
+            object.__setattr__(
+                self,
+                "label_field",
+                _require_text(self.label_field, "label_field"),
+            )
+        if self.returned != len(self.matches):
+            raise OperationInputError(
+                "returned must equal the number of matches", path="returned"
+            )
+        if self.skipped > self.considered:
+            raise OperationInputError(
+                "skipped must not exceed considered", path="skipped"
+            )
+        if self.returned > self.considered - self.skipped:
+            raise OperationInputError(
+                "returned must not exceed considered - skipped", path="returned"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "query": self.query,
+            "field": self.field,
+            "stem": self.stem,
+            "matches": [match.to_json() for match in self.matches],
+            "considered": self.considered,
+            "skipped": self.skipped,
+            "returned": self.returned,
+            "pages": self.pages,
+            "min_score": self.min_score,
+            "label_field": self.label_field,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarTextV2Result:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - _SIMILAR_V2_RESULT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = _SIMILAR_V2_RESULT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        matches = value["matches"]
+        if isinstance(matches, str) or not isinstance(matches, Sequence):
+            raise OperationInputError("matches must be a sequence", path="matches")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            query=value["query"],  # type: ignore[arg-type]
+            field=value["field"],  # type: ignore[arg-type]
+            stem=value["stem"],  # type: ignore[arg-type]
+            matches=tuple(
+                SimilarTextV2Match.from_json(item) for item in matches
+            ),
+            considered=value["considered"],  # type: ignore[arg-type]
+            skipped=value["skipped"],  # type: ignore[arg-type]
+            returned=value["returned"],  # type: ignore[arg-type]
+            pages=value["pages"],  # type: ignore[arg-type]
+            min_score=value["min_score"],  # type: ignore[arg-type]
+            label_field=value["label_field"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StateOperationInputs:
     """Inputs for persist, restore, or merge.  ``body`` is the frozen JSON object."""
 
@@ -835,6 +1185,7 @@ class OperationEnvelope:
         Mapping[str, Any]
         | MapCandidatesInputs
         | SimilarTextInputs
+        | SimilarTextV2Inputs
         | StateOperationInputs
     )
     auth_scope: str
@@ -855,8 +1206,8 @@ class OperationEnvelope:
         ):
             raise OperationUnsupportedError(
                 "only graph.map_candidates.v1, graph.similar_text.v1, "
-                "graph.state.persist.v1, graph.state.restore.v1, and "
-                "graph.collections.merge.v1 are "
+                "graph.similar_text.v2, graph.state.persist.v1, "
+                "graph.state.restore.v1, and graph.collections.merge.v1 are "
                 f"implemented, got {self.name}.v{self.version}"
             )
         object.__setattr__(
@@ -895,6 +1246,11 @@ class OperationEnvelope:
             if isinstance(inputs, SimilarTextInputs):
                 return inputs.to_json()
             return SimilarTextInputs.from_json(inputs).to_json()
+        if self.name == SIMILAR_V2_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, SimilarTextV2Inputs):
+                return inputs.to_json()
+            return SimilarTextV2Inputs.from_json(inputs).to_json()
         raw: object = self.inputs
         if isinstance(raw, StateOperationInputs):
             raw = raw.body
@@ -906,7 +1262,12 @@ class OperationEnvelope:
     @property
     def parsed_inputs(
         self,
-    ) -> MapCandidatesInputs | SimilarTextInputs | StateOperationInputs:
+    ) -> (
+        MapCandidatesInputs
+        | SimilarTextInputs
+        | SimilarTextV2Inputs
+        | StateOperationInputs
+    ):
         if self.name == OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, MapCandidatesInputs):
@@ -917,12 +1278,17 @@ class OperationEnvelope:
             if isinstance(inputs, SimilarTextInputs):
                 return inputs
             return SimilarTextInputs.from_json(thaw_json(inputs))
+        if self.name == SIMILAR_V2_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, SimilarTextV2Inputs):
+                return inputs
+            return SimilarTextV2Inputs.from_json(thaw_json(inputs))
         body = parse_state_inputs(self.name, thaw_json(self.inputs))
         return StateOperationInputs(graph_id=str(body["graph_id"]), body=body)
 
     @property
     def operation(self) -> str:
-        return f"{self.name}.v{self.version}"
+        return _OPERATION_IDS.get(self.name, f"{self.name}.v{self.version}")
 
     @property
     def input_digest(self) -> str:
@@ -971,6 +1337,26 @@ class OperationEnvelope:
             inputs=inputs,
             name=SIMILAR_OPERATION_NAME,
             version=SIMILAR_OPERATION_VERSION,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def similar_text_v2(
+        cls,
+        inputs: SimilarTextV2Inputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            name=SIMILAR_V2_OPERATION_NAME,
+            version=SIMILAR_V2_OPERATION_VERSION,
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
@@ -1246,7 +1632,12 @@ class OperationResult:
     run_id: str
     invocation_id: str
     auth_scope: str
-    value: MapCandidatesResult | SimilarTextResult | StateOperationValue
+    value: (
+        MapCandidatesResult
+        | SimilarTextResult
+        | SimilarTextV2Result
+        | StateOperationValue
+    )
     events: tuple[OperationEvent, ...]
     replayed: bool = False
     budget_spent_milli: int | None = None
@@ -1642,7 +2033,9 @@ class GraphOperationRunner:
                 metadata={
                     "returned_nodes": (
                         value.considered
-                        if isinstance(value, SimilarTextResult)
+                        if isinstance(
+                            value, (SimilarTextResult, SimilarTextV2Result)
+                        )
                         else value.returned_nodes
                     ),
                     "pages": value.pages,
@@ -1819,7 +2212,12 @@ class GraphOperationRunner:
         self,
         envelope: OperationEnvelope,
         prepared: PreparedRestore | ArtifactDraft | None,
-    ) -> MapCandidatesResult | SimilarTextResult | StateOperationValue:
+    ) -> (
+        MapCandidatesResult
+        | SimilarTextResult
+        | SimilarTextV2Result
+        | StateOperationValue
+    ):
         parsed = envelope.parsed_inputs
         if envelope.name == OPERATION_NAME:
             if not isinstance(parsed, MapCandidatesInputs):
@@ -1829,6 +2227,10 @@ class GraphOperationRunner:
             if not isinstance(parsed, SimilarTextInputs):
                 raise OperationInputError("format", path="inputs")
             return await self._similar_text(parsed)
+        if envelope.name == SIMILAR_V2_OPERATION_NAME:
+            if not isinstance(parsed, SimilarTextV2Inputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._similar_text_v2(parsed)
         if envelope.name == PERSIST_OPERATION_NAME:
             if not isinstance(parsed, StateOperationInputs):
                 raise OperationInputError("format", path="inputs")
@@ -2028,6 +2430,64 @@ class GraphOperationRunner:
             label_field=inputs.label_field,
         )
 
+    async def _similar_text_v2(
+        self, inputs: SimilarTextV2Inputs
+    ) -> SimilarTextV2Result:
+        pattern = NodePattern(kinds=frozenset(inputs.kinds))
+        page = await self._boundary.query_nodes(pattern, limit=inputs.limit)
+        nodes = list(page.items)
+        pages = 1
+        while page.next_cursor is not None:
+            if pages >= self._max_pages:
+                raise OperationLimitError(
+                    f"similarity search exceeded {self._max_pages} pages"
+                )
+            page = await self._boundary.query_nodes(
+                pattern, limit=inputs.limit, cursor=page.next_cursor
+            )
+            nodes.extend(page.items)
+            pages += 1
+
+        query_tokens = _v2_tokens(inputs.query, inputs.stem)
+        scored: list[SimilarTextV2Match] = []
+        skipped = 0
+        for node in nodes:
+            value = node.properties.get(inputs.field)
+            if not isinstance(value, str):
+                skipped += 1
+                continue
+            node_tokens = _v2_tokens(value, inputs.stem)
+            union = query_tokens | node_tokens
+            score = len(query_tokens & node_tokens) / len(union)
+            if score < inputs.min_score:
+                continue
+            label: str | None = None
+            if inputs.label_field is not None:
+                candidate = node.properties.get(inputs.label_field)
+                if isinstance(candidate, str):
+                    label = candidate
+            scored.append(
+                SimilarTextV2Match(
+                    node_id=node.node_id, score=score, label=label
+                )
+            )
+
+        scored.sort(key=lambda match: (-match.score, match.node_id))
+        matches = tuple(scored[: inputs.limit])
+        return SimilarTextV2Result(
+            graph_id=inputs.graph_id,
+            query=inputs.query,
+            field=inputs.field,
+            stem=inputs.stem,
+            matches=matches,
+            considered=len(nodes),
+            skipped=skipped,
+            returned=len(matches),
+            pages=pages,
+            min_score=inputs.min_score,
+            label_field=inputs.label_field,
+        )
+
     def _replay(
         self,
         envelope: OperationEnvelope,
@@ -2057,10 +2517,15 @@ class GraphOperationRunner:
             recorded_value = metadata.get("value")
             if envelope.name == OPERATION_NAME:
                 value: (
-                    MapCandidatesResult | SimilarTextResult | StateOperationValue
+                    MapCandidatesResult
+                    | SimilarTextResult
+                    | SimilarTextV2Result
+                    | StateOperationValue
                 ) = MapCandidatesResult.from_json(recorded_value)
             elif envelope.name == SIMILAR_OPERATION_NAME:
                 value = SimilarTextResult.from_json(recorded_value)
+            elif envelope.name == SIMILAR_V2_OPERATION_NAME:
+                value = SimilarTextV2Result.from_json(recorded_value)
             else:
                 value = StateOperationValue.from_json(recorded_value)
         except (GraphOperationError, GraphStateRejected) as exc:
@@ -2130,7 +2595,11 @@ def _describe(error: BaseException) -> str:
 
 
 def _required_capabilities(name: str) -> tuple[str, ...]:
-    if name == OPERATION_NAME or name == SIMILAR_OPERATION_NAME:
+    if name in (
+        OPERATION_NAME,
+        SIMILAR_OPERATION_NAME,
+        SIMILAR_V2_OPERATION_NAME,
+    ):
         return ("query", "pagination")
     if name == PERSIST_OPERATION_NAME:
         return ("snapshot",)
@@ -2160,6 +2629,8 @@ __all__ = [
     "JOURNAL_KEY_FIELD",
     "MERGE_OPERATION_ID",
     "MERGE_OPERATION_NAME",
+    "MIN_STEM_LENGTH",
+    "MIN_TOKEN_LENGTH",
     "OPERATION_ID",
     "OPERATION_NAME",
     "OPERATION_VERSION",
@@ -2170,6 +2641,9 @@ __all__ = [
     "SIMILAR_OPERATION_ID",
     "SIMILAR_OPERATION_NAME",
     "SIMILAR_OPERATION_VERSION",
+    "SIMILAR_V2_OPERATION_ID",
+    "SIMILAR_V2_OPERATION_NAME",
+    "SIMILAR_V2_OPERATION_VERSION",
     "CandidateMatch",
     "GraphOperationError",
     "GraphOperationRunner",
@@ -2199,5 +2673,8 @@ __all__ = [
     "SimilarMatch",
     "SimilarTextInputs",
     "SimilarTextResult",
+    "SimilarTextV2Inputs",
+    "SimilarTextV2Match",
+    "SimilarTextV2Result",
     "execute_operation",
 ]

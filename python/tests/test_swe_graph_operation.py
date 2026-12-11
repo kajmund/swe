@@ -42,9 +42,14 @@ from swe.graph_operation import (
     EVENT_RESULT,
     EVENT_STARTED,
     GRAPH_OPERATION_JOURNAL_NAMESPACE,
+    MIN_STEM_LENGTH,
+    MIN_TOKEN_LENGTH,
     OPERATION_ID,
     SIMILAR_OPERATION_ID,
     SIMILAR_OPERATION_NAME,
+    SIMILAR_V2_OPERATION_ID,
+    SIMILAR_V2_OPERATION_NAME,
+    SIMILAR_V2_OPERATION_VERSION,
     GraphOperationRunner,
     MapCandidatesInputs,
     MemoryOperationEventSink,
@@ -63,6 +68,11 @@ from swe.graph_operation import (
     RunStoreOperationJournal,
     SimilarTextInputs,
     SimilarTextResult,
+    SimilarTextV2Inputs,
+    SimilarTextV2Match,
+    SimilarTextV2Result,
+    _stem_sv,
+    _tokens_v2,
     execute_operation,
 )
 from swe.run_store import MemoryRunStore
@@ -312,6 +322,39 @@ def _similar_envelope(
             limit=limit,
             min_score=min_score,
             label_field=label_field,
+        ),
+        auth_scope=auth_scope,
+        run_id=run_id,
+        invocation_id=invocation_id,
+        budget=budget,
+    )
+
+
+def _similar_v2_envelope(
+    *,
+    query: str = "alpha beta",
+    field: str = "claim",
+    kinds: Sequence[str] = (),
+    limit: int = 10,
+    min_score: float = 0.0,
+    label_field: str | None = None,
+    stem: str = "none",
+    auth_scope: str = "tenant-a",
+    budget: OperationBudget | None = None,
+    run_id: str = "run-similar-v2",
+    invocation_id: str = "inv-similar-v2",
+    graph_id: str = "research",
+) -> OperationEnvelope:
+    return OperationEnvelope.similar_text_v2(
+        SimilarTextV2Inputs(
+            graph_id=graph_id,
+            query=query,
+            field=field,
+            kinds=tuple(kinds),
+            limit=limit,
+            min_score=min_score,
+            label_field=label_field,
+            stem=stem,
         ),
         auth_scope=auth_scope,
         run_id=run_id,
@@ -1179,6 +1222,339 @@ async def test_similar_text_bad_inputs_fail_closed_before_the_adapter() -> None:
             invocation_id="inv-bad",
             name=SIMILAR_OPERATION_NAME,
             version=2,
+        )
+
+    assert adapter.calls == []
+
+
+def test_similar_text_v2_tokenizes_unicode_words_without_ascii_fragments() -> None:
+    tokens = _tokens_v2("fågeln sitter på den varma mattan")
+
+    assert {"fågeln", "på", "varma"} <= tokens
+    assert tokens == {
+        "fågeln",
+        "sitter",
+        "på",
+        "den",
+        "varma",
+        "mattan",
+    }
+    assert "geln" not in tokens
+    assert "p" not in tokens
+
+
+@pytest.mark.parametrize(
+    ("token", "stem"),
+    [
+        ("fågeln", "fågel"),
+        ("varma", "varm"),
+        ("mattan", "matta"),
+        ("fågarna", "fåg"),
+        ("kvarkar", "kvarkar"),
+        ("glaciär", "glaciär"),
+        ("hus", "hus"),
+    ],
+)
+def test_similar_text_v2_swedish_stem_table(token: str, stem: str) -> None:
+    assert _stem_sv(token) == stem
+
+
+def test_similar_text_v2_stem_length_boundaries() -> None:
+    assert MIN_TOKEN_LENGTH == 4
+    assert MIN_STEM_LENGTH == 3
+    # "hus" is shorter than the eligibility floor and is never stemmed.
+    assert len("hus") < MIN_TOKEN_LENGTH
+    assert _stem_sv("hus") == "hus"
+    # "glas" is eligible; removing "s" leaves a 3-character stem and is kept.
+    assert _stem_sv("glas") == "gla"
+    # The full-token suffix "ande" leaves an empty stem; the guard keeps the
+    # original token and there is no fallback to a shorter suffix.
+    assert _stem_sv("ande") == "ande"
+
+
+def test_similar_text_v2_json_round_trips_and_exact_field_sets() -> None:
+    assert SIMILAR_V2_OPERATION_VERSION == 2
+    assert SIMILAR_V2_OPERATION_NAME == SIMILAR_V2_OPERATION_ID
+
+    inputs = SimilarTextV2Inputs(
+        graph_id="research",
+        query="fågeln",
+        stem="sv",
+        label_field="experiment_id",
+    )
+    assert set(inputs.to_json()) == {
+        "graph_id",
+        "query",
+        "field",
+        "kinds",
+        "limit",
+        "min_score",
+        "label_field",
+        "stem",
+    }
+    assert SimilarTextV2Inputs.from_json(inputs.to_json()) == inputs
+
+    result = SimilarTextV2Result(
+        graph_id="research",
+        query="fågeln",
+        field="claim",
+        stem="sv",
+        matches=(SimilarTextV2Match(node_id="n1", score=1.0, label="x"),),
+        considered=1,
+        skipped=0,
+        returned=1,
+        pages=1,
+        min_score=0.0,
+        label_field="experiment_id",
+    )
+    assert set(result.to_json()) == {
+        "graph_id",
+        "query",
+        "field",
+        "stem",
+        "matches",
+        "considered",
+        "skipped",
+        "returned",
+        "pages",
+        "min_score",
+        "label_field",
+    }
+    assert SimilarTextV2Result.from_json(result.to_json()) == result
+
+
+async def test_similar_text_v2_swedish_paraphrase_ranks_the_near_claim_first() -> None:
+    adapter = RecordingAdapter()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="sv-near-node",
+                kinds=("Experiment",),
+                properties={
+                    "claim": "fågeln sitter på den varma mattan",
+                    "experiment_id": "sv-near",
+                },
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="sv-far-node",
+                kinds=("Experiment",),
+                properties={
+                    "claim": "kvarkar driver förbi en glaciär",
+                    "experiment_id": "sv-far",
+                },
+            )
+        ),
+    )
+    runner = GraphOperationRunner(
+        boundary,
+        journal=MemoryOperationJournal(),
+        authorized_scopes={"tenant-a"},
+    )
+
+    result = await runner.run(
+        _similar_v2_envelope(
+            query="en fågel vilar på en varm matta",
+            field="claim",
+            label_field="experiment_id",
+            stem="sv",
+            limit=2,
+        )
+    )
+
+    assert result.operation == SIMILAR_V2_OPERATION_ID
+    value = result.value
+    assert isinstance(value, SimilarTextV2Result)
+    assert value.stem == "sv"
+    assert all(
+        isinstance(match, SimilarTextV2Match) for match in value.matches
+    )
+    assert [match.node_id for match in value.matches] == [
+        "sv-near-node",
+        "sv-far-node",
+    ]
+    assert value.matches[0].label == "sv-near"
+    assert value.matches[0].score == pytest.approx(3 / 9)
+    assert value.matches[1].score == pytest.approx(1 / 10)
+    assert value.matches[0].score > value.matches[1].score
+    assert value.returned == 2
+
+
+async def test_similar_text_v2_english_stem_none_matches_v1_token_set_answer() -> None:
+    adapter = RecordingAdapter()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="en-near-node",
+                kinds=("Experiment",),
+                properties={"claim": "cats sit on the warm mat"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="en-far-node",
+                kinds=("Experiment",),
+                properties={"claim": "quarks drift past a glacier"},
+            )
+        ),
+    )
+    runner = GraphOperationRunner(
+        boundary,
+        journal=MemoryOperationJournal(),
+        authorized_scopes={"tenant-a"},
+    )
+
+    v1 = await runner.run(
+        _similar_envelope(
+            query="cats sit on the warm mat",
+            invocation_id="inv-english-v1",
+        )
+    )
+    v2 = await runner.run(
+        _similar_v2_envelope(
+            query="cats sit on the warm mat",
+            stem="none",
+            invocation_id="inv-english-v2",
+        )
+    )
+
+    v1_value = v1.value
+    v2_value = v2.value
+    assert isinstance(v1_value, SimilarTextResult)
+    assert isinstance(v2_value, SimilarTextV2Result)
+    assert v2_value.stem == "none"
+    assert [match.node_id for match in v2_value.matches] == [
+        match.node_id for match in v1_value.matches
+    ]
+    assert [match.score for match in v2_value.matches] == [
+        match.score for match in v1_value.matches
+    ]
+    assert v2_value.matches[0].node_id == "en-near-node"
+    assert v2_value.matches[0].score == 1.0
+
+    synonym = await runner.run(
+        _similar_v2_envelope(
+            query="kittens repose atop a heated rug",
+            stem="none",
+            invocation_id="inv-english-synonym",
+        )
+    )
+    synonym_value = synonym.value
+    assert isinstance(synonym_value, SimilarTextV2Result)
+    near = next(
+        match
+        for match in synonym_value.matches
+        if match.node_id == "en-near-node"
+    )
+    # Token-set answer, not a semantic one: no token overlaps.
+    assert near.score == 0.0
+
+
+async def test_similar_text_v2_is_deterministic_and_replays_without_querying() -> None:
+    adapter = RecordingAdapter()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-a",
+                kinds=("Claim",),
+                properties={"claim": "fågeln sitter på den varma mattan"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-b",
+                kinds=("Claim",),
+                properties={"claim": "kvarkar driver förbi en glaciär"},
+            )
+        ),
+    )
+    journal = MemoryOperationJournal()
+    runner = GraphOperationRunner(
+        boundary, journal=journal, authorized_scopes={"tenant-a"}
+    )
+    envelope = _similar_v2_envelope(
+        query="en fågel vilar på en varm matta", stem="sv"
+    )
+
+    first = await runner.run(envelope)
+    calls_after_first = list(adapter.calls)
+    second = await runner.run(envelope)
+
+    assert second.replayed is True
+    assert second.value == first.value
+    assert second.events == first.events
+    assert adapter.calls == calls_after_first
+    assert adapter.calls == ["adapter"]
+
+
+@pytest.mark.parametrize("capability", ["query", "pagination"])
+async def test_similar_text_v2_capability_refusal_is_typed_before_started(
+    capability: str,
+) -> None:
+    boundary, adapter = await _seeded(
+        capabilities=replace(GraphCapabilities.full(), **{capability: False})
+    )
+    journal = MemoryOperationJournal()
+    runner = GraphOperationRunner(
+        boundary, journal=journal, authorized_scopes={"tenant-a"}
+    )
+    envelope = _similar_v2_envelope()
+
+    with pytest.raises(OperationCapabilityError) as caught:
+        await runner.run(envelope)
+
+    assert caught.value.capability == capability
+    assert adapter.calls == []
+    kinds = [
+        event["kind"]
+        for event in await journal.read(envelope.idempotency_key)
+    ]
+    assert EVENT_STARTED not in kinds
+
+
+async def test_similar_text_v2_bad_inputs_fail_closed_before_the_adapter() -> None:
+    _, adapter = await _seeded()
+
+    with pytest.raises(OperationInputError, match="non-empty"):
+        SimilarTextV2Inputs(graph_id="research", query="")
+    with pytest.raises(OperationInputError, match="at least one token"):
+        SimilarTextV2Inputs(graph_id="research", query="!!!")
+    with pytest.raises(OperationInputError, match="unknown fields"):
+        SimilarTextV2Inputs.from_json(
+            {"graph_id": "research", "query": "alpha", "surprise": True}
+        )
+    with pytest.raises(OperationInputError, match="missing fields"):
+        SimilarTextV2Inputs.from_json({"graph_id": "research"})
+    for bad_stem in ("en", "SV", "", None, True):
+        with pytest.raises(OperationInputError, match="stem"):
+            SimilarTextV2Inputs(
+                graph_id="research", query="alpha", stem=bad_stem
+            )
+    for bad_score in (-0.1, 1.1, True):
+        with pytest.raises(OperationInputError, match="0..1"):
+            SimilarTextV2Inputs(
+                graph_id="research", query="alpha", min_score=bad_score
+            )
+    for bad_limit in (0, MAX_LIMIT + 1):
+        with pytest.raises(OperationInputError, match="limit"):
+            SimilarTextV2Inputs(
+                graph_id="research", query="alpha", limit=bad_limit
+            )
+    with pytest.raises(OperationUnsupportedError):
+        OperationEnvelope(
+            inputs={"graph_id": "research", "query": "alpha"},
+            auth_scope="tenant-a",
+            run_id="run-bad",
+            invocation_id="inv-bad",
+            name=SIMILAR_V2_OPERATION_NAME,
+            version=3,
         )
 
     assert adapter.calls == []
