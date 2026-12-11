@@ -50,6 +50,9 @@ from swe.graph_operation import (
     SIMILAR_V2_OPERATION_ID,
     SIMILAR_V2_OPERATION_NAME,
     SIMILAR_V2_OPERATION_VERSION,
+    SIMILAR_VECTORS_OPERATION_ID,
+    SIMILAR_VECTORS_OPERATION_NAME,
+    SIMILAR_VECTORS_OPERATION_VERSION,
     GraphOperationRunner,
     MapCandidatesInputs,
     MemoryOperationEventSink,
@@ -71,6 +74,9 @@ from swe.graph_operation import (
     SimilarTextV2Inputs,
     SimilarTextV2Match,
     SimilarTextV2Result,
+    SimilarVectorMatch,
+    SimilarVectorsInputs,
+    SimilarVectorsResult,
     _stem_sv,
     _tokens_v2,
     execute_operation,
@@ -355,6 +361,37 @@ def _similar_v2_envelope(
             min_score=min_score,
             label_field=label_field,
             stem=stem,
+        ),
+        auth_scope=auth_scope,
+        run_id=run_id,
+        invocation_id=invocation_id,
+        budget=budget,
+    )
+
+
+def _similar_vectors_envelope(
+    *,
+    query_vector: Sequence[float] = (1.0, 0.0),
+    vector_field: str = "embedding",
+    kinds: Sequence[str] = (),
+    limit: int = 10,
+    min_score: float = -1.0,
+    label_field: str | None = None,
+    auth_scope: str = "tenant-a",
+    budget: OperationBudget | None = None,
+    run_id: str = "run-vectors",
+    invocation_id: str = "inv-vectors",
+    graph_id: str = "research",
+) -> OperationEnvelope:
+    return OperationEnvelope.similar_vectors(
+        SimilarVectorsInputs(
+            graph_id=graph_id,
+            query_vector=tuple(query_vector),
+            vector_field=vector_field,
+            kinds=tuple(kinds),
+            limit=limit,
+            min_score=min_score,
+            label_field=label_field,
         ),
         auth_scope=auth_scope,
         run_id=run_id,
@@ -1558,3 +1595,327 @@ async def test_similar_text_v2_bad_inputs_fail_closed_before_the_adapter() -> No
         )
 
     assert adapter.calls == []
+
+
+def _vector_node(
+    node_id: str, vector: Sequence[float], *kinds: str, label: str | None = None
+) -> NodeRecord:
+    properties: dict[str, Any] = {"embedding": list(vector)}
+    if label is not None:
+        properties["experiment_id"] = label
+    return NodeRecord(
+        node_id=node_id,
+        kinds=kinds or ("Vector",),
+        properties=properties,
+    )
+
+
+async def test_similar_vectors_cosine_positive_negative_orthogonal_and_zero_skip() -> None:
+    adapter = RecordingAdapter()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(_vector_node("pos", (1.0, 0.0), label="e-pos")),
+        GraphMutation.upsert_node(_vector_node("neg", (-1.0, 0.0))),
+        GraphMutation.upsert_node(_vector_node("orth", (0.0, 2.0))),
+        GraphMutation.upsert_node(_vector_node("zero", (0.0, 0.0))),
+        GraphMutation.upsert_node(_vector_node("wrong-dim", (1.0, 0.0, 0.0))),
+        GraphMutation.upsert_node(
+            _vector_node("nan", (float("nan"), 0.0))
+        ),
+        GraphMutation.upsert_node(
+            _vector_node("inf", (float("inf"), 0.0))
+        ),
+    )
+    runner = GraphOperationRunner(
+        boundary,
+        journal=MemoryOperationJournal(),
+        authorized_scopes={"tenant-a"},
+    )
+
+    result = await runner.run(
+        _similar_vectors_envelope(
+            query_vector=(1.0, 0.0), label_field="experiment_id"
+        )
+    )
+
+    assert result.operation == SIMILAR_VECTORS_OPERATION_ID
+    value = result.value
+    assert isinstance(value, SimilarVectorsResult)
+    assert isinstance(value.matches[0], SimilarVectorMatch)
+    assert value.dimension == 2
+    assert [match.node_id for match in value.matches] == ["pos", "orth", "neg"]
+    assert value.matches[0].score == pytest.approx(1.0)
+    assert value.matches[1].score == pytest.approx(0.0)
+    assert value.matches[2].score == pytest.approx(-1.0)
+    assert value.matches[0].label == "e-pos"
+    assert value.matches[1].label is None
+    assert value.considered == 7
+    assert value.skipped == 4
+    assert value.returned == 3
+    assert value.pages == 1
+    assert value.min_score == -1.0
+
+
+async def test_similar_vectors_orders_by_score_then_id_and_applies_min_score_and_limit() -> None:
+    boundary = GraphBoundary(RecordingAdapter())
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(_vector_node("b", (1.0, 0.0))),
+        GraphMutation.upsert_node(_vector_node("a", (1.0, 0.0))),
+        GraphMutation.upsert_node(_vector_node("c", (0.6, 0.8))),
+        GraphMutation.upsert_node(_vector_node("d", (-1.0, 0.0))),
+    )
+    runner = GraphOperationRunner(
+        boundary,
+        journal=MemoryOperationJournal(),
+        authorized_scopes={"tenant-a"},
+    )
+
+    ranked = await runner.run(
+        _similar_vectors_envelope(
+            query_vector=(1.0, 0.0),
+            min_score=0.0,
+            invocation_id="inv-vectors-ranked",
+        )
+    )
+    truncated = await runner.run(
+        _similar_vectors_envelope(
+            query_vector=(1.0, 0.0),
+            min_score=0.0,
+            limit=2,
+            invocation_id="inv-vectors-truncated",
+        )
+    )
+
+    ranked_value = ranked.value
+    assert isinstance(ranked_value, SimilarVectorsResult)
+    # a and b tie at 1.0 and sort by node id before c at 0.6. d at -1.0 is
+    # dropped by min_score.
+    assert [match.node_id for match in ranked_value.matches] == ["a", "b", "c"]
+    assert ranked_value.matches[0].score == pytest.approx(1.0)
+    assert ranked_value.matches[2].score == pytest.approx(0.6)
+    assert ranked_value.returned == 3
+    assert ranked_value.skipped == 0
+
+    truncated_value = truncated.value
+    assert isinstance(truncated_value, SimilarVectorsResult)
+    assert [match.node_id for match in truncated_value.matches] == ["a", "b"]
+    assert truncated_value.returned == 2
+    assert truncated_value.considered == 4
+
+
+async def test_similar_vectors_is_deterministic_and_replays_without_querying() -> None:
+    adapter = RecordingAdapter()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(_vector_node("n-a", (1.0, 0.0))),
+        GraphMutation.upsert_node(_vector_node("n-b", (0.0, 1.0))),
+    )
+    journal = MemoryOperationJournal()
+    runner = GraphOperationRunner(
+        boundary, journal=journal, authorized_scopes={"tenant-a"}
+    )
+    envelope = _similar_vectors_envelope(query_vector=(1.0, 0.0))
+
+    first = await runner.run(envelope)
+    calls_after_first = list(adapter.calls)
+    second = await runner.run(envelope)
+
+    assert second.replayed is True
+    assert second.value == first.value
+    assert second.events == first.events
+    assert adapter.calls == calls_after_first
+    assert adapter.calls == ["adapter"]
+
+
+@pytest.mark.parametrize("capability", ["query", "pagination"])
+async def test_similar_vectors_capability_refusal_is_typed_before_started(
+    capability: str,
+) -> None:
+    boundary, adapter = await _seeded(
+        capabilities=replace(GraphCapabilities.full(), **{capability: False})
+    )
+    journal = MemoryOperationJournal()
+    runner = GraphOperationRunner(
+        boundary, journal=journal, authorized_scopes={"tenant-a"}
+    )
+    envelope = _similar_vectors_envelope()
+
+    with pytest.raises(OperationCapabilityError) as caught:
+        await runner.run(envelope)
+
+    assert caught.value.capability == capability
+    assert adapter.calls == []
+    kinds = [event["kind"] for event in await journal.read(envelope.idempotency_key)]
+    assert EVENT_STARTED not in kinds
+
+
+async def test_similar_vectors_bad_inputs_fail_closed_before_the_adapter() -> None:
+    _, adapter = await _seeded()
+
+    with pytest.raises(OperationInputError, match="must not be empty"):
+        SimilarVectorsInputs(graph_id="research", query_vector=())
+    with pytest.raises(OperationInputError, match="list or tuple"):
+        SimilarVectorsInputs(graph_id="research", query_vector="abc")  # type: ignore[arg-type]
+    with pytest.raises(OperationInputError, match="only numbers"):
+        SimilarVectorsInputs(graph_id="research", query_vector=(True, 0.0))  # type: ignore[arg-type]
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(OperationInputError, match="finite"):
+            SimilarVectorsInputs(
+                graph_id="research", query_vector=(bad_value, 0.0)
+            )
+    with pytest.raises(OperationInputError, match="non-empty"):
+        SimilarVectorsInputs(
+            graph_id="research", query_vector=(1.0,), vector_field=""
+        )
+    with pytest.raises(OperationInputError, match="unknown fields"):
+        SimilarVectorsInputs.from_json(
+            {
+                "graph_id": "research",
+                "query_vector": [1.0],
+                "surprise": True,
+            }
+        )
+    with pytest.raises(OperationInputError, match="missing fields"):
+        SimilarVectorsInputs.from_json({"graph_id": "research"})
+    for bad_score in (-1.1, 1.1, True, float("nan"), float("inf")):
+        with pytest.raises(OperationInputError):
+            SimilarVectorsInputs(
+                graph_id="research",
+                query_vector=(1.0,),
+                min_score=bad_score,  # type: ignore[arg-type]
+            )
+    for bad_limit in (0, MAX_LIMIT + 1):
+        with pytest.raises(OperationInputError, match="limit"):
+            SimilarVectorsInputs(
+                graph_id="research", query_vector=(1.0,), limit=bad_limit
+            )
+    with pytest.raises(OperationUnsupportedError):
+        OperationEnvelope(
+            inputs={"graph_id": "research", "query_vector": [1.0]},
+            auth_scope="tenant-a",
+            run_id="run-bad",
+            invocation_id="inv-bad",
+            name=SIMILAR_VECTORS_OPERATION_NAME,
+            version=2,
+        )
+
+    assert adapter.calls == []
+
+
+def test_similar_vectors_json_round_trips_and_exact_field_sets() -> None:
+    assert SIMILAR_VECTORS_OPERATION_NAME == "graph.similar_vectors"
+    assert SIMILAR_VECTORS_OPERATION_VERSION == 1
+    assert SIMILAR_VECTORS_OPERATION_ID == "graph.similar_vectors.v1"
+
+    inputs = SimilarVectorsInputs(
+        graph_id="research",
+        query_vector=(0.5, -0.25, 1.0),
+        vector_field="embedding",
+        label_field="experiment_id",
+    )
+    assert set(inputs.to_json()) == {
+        "graph_id",
+        "query_vector",
+        "vector_field",
+        "kinds",
+        "limit",
+        "min_score",
+        "label_field",
+    }
+    assert SimilarVectorsInputs.from_json(inputs.to_json()) == inputs
+
+    result = SimilarVectorsResult(
+        graph_id="research",
+        vector_field="embedding",
+        dimension=3,
+        matches=(
+            SimilarVectorMatch(node_id="n1", score=-0.5, label="x"),
+        ),
+        considered=2,
+        skipped=1,
+        returned=1,
+        pages=1,
+        min_score=-1.0,
+        label_field="experiment_id",
+    )
+    assert set(result.to_json()) == {
+        "graph_id",
+        "vector_field",
+        "dimension",
+        "matches",
+        "considered",
+        "skipped",
+        "returned",
+        "pages",
+        "min_score",
+        "label_field",
+    }
+    assert SimilarVectorsResult.from_json(result.to_json()) == result
+
+
+def test_module_does_not_import_a_model_backend() -> None:
+    source = Path(__file__).parents[1] / "swe" / "graph_operation.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    roots = {
+        alias.name.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    roots.update(
+        node.module.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+    )
+    assert not roots.intersection(
+        {"torch", "transformers", "sentence_transformers", "numpy"}
+    )
+
+
+async def test_v1_and_v2_regression_after_registering_vectors() -> None:
+    boundary = GraphBoundary(RecordingAdapter())
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-a",
+                kinds=("Claim",),
+                properties={"claim": "alpha beta"},
+            )
+        ),
+        GraphMutation.upsert_node(
+            NodeRecord(
+                node_id="n-b",
+                kinds=("Claim",),
+                properties={"claim": "beta gamma"},
+            )
+        ),
+    )
+    runner = GraphOperationRunner(
+        boundary,
+        journal=MemoryOperationJournal(),
+        authorized_scopes={"tenant-a"},
+    )
+
+    v1 = await runner.run(
+        _similar_envelope(query="alpha beta", invocation_id="inv-reg-v1")
+    )
+    v2 = await runner.run(
+        _similar_v2_envelope(query="alpha beta", invocation_id="inv-reg-v2")
+    )
+
+    v1_value = v1.value
+    v2_value = v2.value
+    assert v1.operation == SIMILAR_OPERATION_ID
+    assert v2.operation == SIMILAR_V2_OPERATION_ID
+    assert isinstance(v1_value, SimilarTextResult)
+    assert isinstance(v2_value, SimilarTextV2Result)
+    assert [match.node_id for match in v1_value.matches] == ["n-a", "n-b"]
+    assert [match.node_id for match in v2_value.matches] == ["n-a", "n-b"]
+    assert v1_value.matches[0].score == pytest.approx(1.0)
+    assert v2_value.matches[0].score == pytest.approx(1.0)
+    assert v1_value.matches[1].score == pytest.approx(1 / 3)
+    assert v2_value.matches[1].score == pytest.approx(1 / 3)

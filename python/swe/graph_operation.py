@@ -1,8 +1,9 @@
 """Observable, journaled graph operations over the generic graph boundary.
 
-This module owns ``graph.map_candidates.v1``, ``graph.similar_text.v1``, and
-the state operations ``graph.state.persist.v1``, ``graph.state.restore.v1``,
-and ``graph.collections.merge.v1``.  It is the SWE-side execution envelope around
+This module owns ``graph.map_candidates.v1``, ``graph.similar_text.v1``,
+``graph.similar_text.v2``, ``graph.similar_vectors.v1``, and the state
+operations ``graph.state.persist.v1``, ``graph.state.restore.v1``, and
+``graph.collections.merge.v1``.  It is the SWE-side execution envelope around
 a working graph: it validates inputs, checks authorization and capability,
 meters a host budget, appends a durable mark before the adapter call, records
 the exact result and ordered execution events, and replays a recorded result
@@ -33,11 +34,19 @@ two declared input behaviours: Unicode alphanumeric tokenization that keeps
 ``å``, ``ä`` and ``ö`` inside words, and an opt-in Swedish suffix ``stem``
 (``"none"`` or ``"sv"``).  It is still deterministic token-set similarity over
 stored properties, not vector, embedding, semantic, or Traverse index search.
+
+``graph.similar_vectors.v1`` is deterministic cosine similarity between a
+caller-supplied query vector and a stored node vector property.  The vector
+arithmetic is pure standard-library math evaluated in this process.  This
+module imports no ``torch``, ``transformers``, ``sentence-transformers``,
+``numpy``, or model code; producing the embeddings is a skill-side concern and
+never enters SWE.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -90,6 +99,11 @@ SIMILAR_OPERATION_ID = f"{SIMILAR_OPERATION_NAME}.v{SIMILAR_OPERATION_VERSION}"
 SIMILAR_V2_OPERATION_NAME = "graph.similar_text.v2"
 SIMILAR_V2_OPERATION_VERSION = 2
 SIMILAR_V2_OPERATION_ID = "graph.similar_text.v2"
+SIMILAR_VECTORS_OPERATION_NAME = "graph.similar_vectors"
+SIMILAR_VECTORS_OPERATION_VERSION = 1
+SIMILAR_VECTORS_OPERATION_ID = (
+    f"{SIMILAR_VECTORS_OPERATION_NAME}.v{SIMILAR_VECTORS_OPERATION_VERSION}"
+)
 PERSIST_OPERATION_NAME = "graph.state.persist"
 RESTORE_OPERATION_NAME = "graph.state.restore"
 MERGE_OPERATION_NAME = "graph.collections.merge"
@@ -100,6 +114,7 @@ _IMPLEMENTED_VERSIONS = {
     OPERATION_NAME: OPERATION_VERSION,
     SIMILAR_OPERATION_NAME: SIMILAR_OPERATION_VERSION,
     SIMILAR_V2_OPERATION_NAME: SIMILAR_V2_OPERATION_VERSION,
+    SIMILAR_VECTORS_OPERATION_NAME: SIMILAR_VECTORS_OPERATION_VERSION,
     PERSIST_OPERATION_NAME: 1,
     RESTORE_OPERATION_NAME: 1,
     MERGE_OPERATION_NAME: 1,
@@ -111,6 +126,7 @@ _OPERATION_IDS = {
     OPERATION_NAME: OPERATION_ID,
     SIMILAR_OPERATION_NAME: SIMILAR_OPERATION_ID,
     SIMILAR_V2_OPERATION_NAME: SIMILAR_V2_OPERATION_ID,
+    SIMILAR_VECTORS_OPERATION_NAME: SIMILAR_VECTORS_OPERATION_ID,
     PERSIST_OPERATION_NAME: PERSIST_OPERATION_ID,
     RESTORE_OPERATION_NAME: RESTORE_OPERATION_ID,
     MERGE_OPERATION_NAME: MERGE_OPERATION_ID,
@@ -229,6 +245,32 @@ _SV_SUFFIXES = (
     "s",
 )
 _SIMILAR_V2_STEMS = frozenset({"none", "sv"})
+_SIMILAR_VECTORS_INPUT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "query_vector",
+        "vector_field",
+        "kinds",
+        "limit",
+        "min_score",
+        "label_field",
+    }
+)
+_SIMILAR_VECTORS_MATCH_FIELDS = frozenset({"node_id", "score", "label"})
+_SIMILAR_VECTORS_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "vector_field",
+        "dimension",
+        "matches",
+        "considered",
+        "skipped",
+        "returned",
+        "pages",
+        "min_score",
+        "label_field",
+    }
+)
 
 
 class GraphOperationError(SweRuntimeError):
@@ -373,6 +415,59 @@ def _require_score(value: object, field_name: str) -> float:
     return score
 
 
+def _require_similar_score(value: object, field_name: str) -> float:
+    """A finite cosine score in the inclusive range ``-1..1``.
+
+    ``bool`` is rejected even though it is an ``int`` subclass: a boolean is not
+    a similarity score.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OperationInputError(
+            f"{field_name} must be a number within -1..1", path=field_name
+        )
+    score = float(value)
+    if not math.isfinite(score):
+        raise OperationInputError(
+            f"{field_name} must be finite", path=field_name
+        )
+    if not -1.0 <= score <= 1.0:
+        raise OperationInputError(
+            f"{field_name} must be within -1..1", path=field_name
+        )
+    return score
+
+
+def _require_vector(value: object, field_name: str) -> tuple[float, ...]:
+    """A non-empty list/tuple of finite numbers; every value becomes a float.
+
+    ``bool`` is rejected element-wise, and non-finite values are refused.  The
+    returned tuple is the canonical stored form used by both inputs and results.
+    """
+
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        raise OperationInputError(
+            f"{field_name} must be a list or tuple of numbers", path=field_name
+        )
+    if not value:
+        raise OperationInputError(
+            f"{field_name} must not be empty", path=field_name
+        )
+    vector: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise OperationInputError(
+                f"{field_name} must contain only numbers", path=field_name
+            )
+        number = float(item)
+        if not math.isfinite(number):
+            raise OperationInputError(
+                f"{field_name} must contain only finite numbers", path=field_name
+            )
+        vector.append(number)
+    return tuple(vector)
+
+
 def _tokens(text: str) -> frozenset[str]:
     """Casefolded ASCII alphanumeric tokens; the similarity metric's unit."""
 
@@ -416,6 +511,55 @@ def _v2_tokens(text: str, stem: str) -> frozenset[str]:
     if stem == "sv":
         return frozenset(_stem_sv(token) for token in tokens)
     return tokens
+
+
+def _cosine(
+    query: tuple[float, ...], vector: tuple[float, ...]
+) -> float | None:
+    """Cosine similarity of two equal-length vectors, or ``None`` for a zero norm.
+
+    The arithmetic is plain Python ``float`` math: dot product and Euclidean
+    norms.  A zero-norm side has no direction, so it is reported as ``None``
+    and the caller counts the node as skipped.  The result is clamped to
+    ``-1..1`` so binary floating-point rounding cannot violate the result
+    contract at the extremes.
+    """
+
+    dot = 0.0
+    norm_query = 0.0
+    norm_vector = 0.0
+    for left, right in zip(query, vector):
+        dot += left * right
+        norm_query += left * left
+        norm_vector += right * right
+    if norm_query == 0.0 or norm_vector == 0.0:
+        return None
+    score = dot / (math.sqrt(norm_query) * math.sqrt(norm_vector))
+    return max(-1.0, min(1.0, score))
+
+
+def _node_vector(value: object, dimension: int) -> tuple[float, ...] | None:
+    """A usable stored vector, or ``None`` when the node must be skipped.
+
+    A stored value is usable only when it is a list/tuple of exactly
+    ``dimension`` finite numbers.  ``bool`` and non-finite elements make it
+    unusable.  Unlike the input query vector, a bad stored value is a per-node
+    skip, not an operation error.
+    """
+
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        return None
+    if len(value) != dimension:
+        return None
+    vector: list[float] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        number = float(item)
+        if not math.isfinite(number):
+            return None
+        vector.append(number)
+    return tuple(vector)
 
 
 def _require_json(value: object, field_name: str) -> Any:
@@ -1164,6 +1308,233 @@ class SimilarTextV2Result:
 
 
 @dataclass(frozen=True, slots=True)
+class SimilarVectorsInputs:
+    """Inputs for ``graph.similar_vectors.v1``.
+
+    Nodes are scored by the cosine similarity of ``query_vector`` and the
+    stored node property ``vector_field``.  A node is skipped when that property
+    is missing, is not a list/tuple of finite numbers, has a different length
+    than ``query_vector``, or has a zero norm.  ``kinds`` is an inclusion
+    filter.  ``limit`` bounds both one adapter page and the number of returned
+    matches.  ``min_score`` is inclusive over ``-1..1``.  The arithmetic is pure
+    standard-library math; no model or embedding backend is imported.
+    """
+
+    graph_id: str
+    query_vector: tuple[float, ...]
+    vector_field: str = "embedding"
+    kinds: tuple[str, ...] = ()
+    limit: int = 10
+    min_score: float = -1.0
+    label_field: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(
+            self, "query_vector", _require_vector(self.query_vector, "query_vector")
+        )
+        object.__setattr__(
+            self, "vector_field", _require_text(self.vector_field, "vector_field")
+        )
+        object.__setattr__(self, "kinds", _names(self.kinds, "kinds"))
+        _require_int(self.limit, "limit", minimum=1)
+        if self.limit > MAX_LIMIT:
+            raise OperationInputError(
+                f"limit must be at most {MAX_LIMIT}", path="limit"
+            )
+        object.__setattr__(
+            self, "min_score", _require_similar_score(self.min_score, "min_score")
+        )
+        if self.label_field is not None:
+            object.__setattr__(
+                self,
+                "label_field",
+                _require_text(self.label_field, "label_field"),
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "query_vector": list(self.query_vector),
+            "vector_field": self.vector_field,
+            "kinds": list(self.kinds),
+            "limit": self.limit,
+            "min_score": self.min_score,
+            "label_field": self.label_field,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarVectorsInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _SIMILAR_VECTORS_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "query_vector"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            query_vector=value["query_vector"],  # type: ignore[arg-type]
+            vector_field=value.get("vector_field", "embedding"),  # type: ignore[arg-type]
+            kinds=value.get("kinds", ()),  # type: ignore[arg-type]
+            limit=value.get("limit", 10),  # type: ignore[arg-type]
+            min_score=value.get("min_score", -1.0),  # type: ignore[arg-type]
+            label_field=value.get("label_field"),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SimilarVectorMatch:
+    """One stored node, its cosine score in ``-1..1``, and an optional label."""
+
+    node_id: str
+    score: float
+    label: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "node_id", _require_text(self.node_id, "node_id")
+        )
+        object.__setattr__(
+            self, "score", _require_similar_score(self.score, "score")
+        )
+        if self.label is not None and not isinstance(self.label, str):
+            raise OperationInputError(
+                "label must be a string or None", path="label"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "score": self.score,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarVectorMatch:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("a match must be a mapping", path="matches")
+        if set(value) - _SIMILAR_VECTORS_MATCH_FIELDS:
+            raise OperationInputError(
+                "a match has unknown fields", path="matches"
+            )
+        missing = _SIMILAR_VECTORS_MATCH_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"a match is missing fields: {sorted(missing)}", path="matches"
+            )
+        return cls(
+            node_id=value["node_id"],  # type: ignore[arg-type]
+            score=value["score"],  # type: ignore[arg-type]
+            label=value["label"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SimilarVectorsResult:
+    """Exact, JSON-serializable result of one cosine similarity search."""
+
+    graph_id: str
+    vector_field: str
+    dimension: int
+    matches: tuple[SimilarVectorMatch, ...]
+    considered: int
+    skipped: int
+    returned: int
+    pages: int
+    min_score: float
+    label_field: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(
+            self, "vector_field", _require_text(self.vector_field, "vector_field")
+        )
+        _require_int(self.dimension, "dimension", minimum=1)
+        object.__setattr__(self, "matches", tuple(self.matches))
+        _require_int(self.considered, "considered", minimum=0)
+        _require_int(self.skipped, "skipped", minimum=0)
+        _require_int(self.returned, "returned", minimum=0)
+        _require_int(self.pages, "pages", minimum=1)
+        object.__setattr__(
+            self, "min_score", _require_similar_score(self.min_score, "min_score")
+        )
+        if self.label_field is not None:
+            object.__setattr__(
+                self,
+                "label_field",
+                _require_text(self.label_field, "label_field"),
+            )
+        if self.returned != len(self.matches):
+            raise OperationInputError(
+                "returned must equal the number of matches", path="returned"
+            )
+        if self.skipped > self.considered:
+            raise OperationInputError(
+                "skipped must not exceed considered", path="skipped"
+            )
+        if self.returned > self.considered - self.skipped:
+            raise OperationInputError(
+                "returned must not exceed considered - skipped", path="returned"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "vector_field": self.vector_field,
+            "dimension": self.dimension,
+            "matches": [match.to_json() for match in self.matches],
+            "considered": self.considered,
+            "skipped": self.skipped,
+            "returned": self.returned,
+            "pages": self.pages,
+            "min_score": self.min_score,
+            "label_field": self.label_field,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> SimilarVectorsResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - _SIMILAR_VECTORS_RESULT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = _SIMILAR_VECTORS_RESULT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        matches = value["matches"]
+        if isinstance(matches, str) or not isinstance(matches, Sequence):
+            raise OperationInputError("matches must be a sequence", path="matches")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            vector_field=value["vector_field"],  # type: ignore[arg-type]
+            dimension=value["dimension"],  # type: ignore[arg-type]
+            matches=tuple(
+                SimilarVectorMatch.from_json(item) for item in matches
+            ),
+            considered=value["considered"],  # type: ignore[arg-type]
+            skipped=value["skipped"],  # type: ignore[arg-type]
+            returned=value["returned"],  # type: ignore[arg-type]
+            pages=value["pages"],  # type: ignore[arg-type]
+            min_score=value["min_score"],  # type: ignore[arg-type]
+            label_field=value["label_field"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StateOperationInputs:
     """Inputs for persist, restore, or merge.  ``body`` is the frozen JSON object."""
 
@@ -1186,6 +1557,7 @@ class OperationEnvelope:
         | MapCandidatesInputs
         | SimilarTextInputs
         | SimilarTextV2Inputs
+        | SimilarVectorsInputs
         | StateOperationInputs
     )
     auth_scope: str
@@ -1206,8 +1578,9 @@ class OperationEnvelope:
         ):
             raise OperationUnsupportedError(
                 "only graph.map_candidates.v1, graph.similar_text.v1, "
-                "graph.similar_text.v2, graph.state.persist.v1, "
-                "graph.state.restore.v1, and graph.collections.merge.v1 are "
+                "graph.similar_text.v2, graph.similar_vectors.v1, "
+                "graph.state.persist.v1, graph.state.restore.v1, and "
+                "graph.collections.merge.v1 are "
                 f"implemented, got {self.name}.v{self.version}"
             )
         object.__setattr__(
@@ -1251,6 +1624,11 @@ class OperationEnvelope:
             if isinstance(inputs, SimilarTextV2Inputs):
                 return inputs.to_json()
             return SimilarTextV2Inputs.from_json(inputs).to_json()
+        if self.name == SIMILAR_VECTORS_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, SimilarVectorsInputs):
+                return inputs.to_json()
+            return SimilarVectorsInputs.from_json(inputs).to_json()
         raw: object = self.inputs
         if isinstance(raw, StateOperationInputs):
             raw = raw.body
@@ -1266,6 +1644,7 @@ class OperationEnvelope:
         MapCandidatesInputs
         | SimilarTextInputs
         | SimilarTextV2Inputs
+        | SimilarVectorsInputs
         | StateOperationInputs
     ):
         if self.name == OPERATION_NAME:
@@ -1283,6 +1662,11 @@ class OperationEnvelope:
             if isinstance(inputs, SimilarTextV2Inputs):
                 return inputs
             return SimilarTextV2Inputs.from_json(thaw_json(inputs))
+        if self.name == SIMILAR_VECTORS_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, SimilarVectorsInputs):
+                return inputs
+            return SimilarVectorsInputs.from_json(thaw_json(inputs))
         body = parse_state_inputs(self.name, thaw_json(self.inputs))
         return StateOperationInputs(graph_id=str(body["graph_id"]), body=body)
 
@@ -1357,6 +1741,26 @@ class OperationEnvelope:
             inputs=inputs,
             name=SIMILAR_V2_OPERATION_NAME,
             version=SIMILAR_V2_OPERATION_VERSION,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def similar_vectors(
+        cls,
+        inputs: SimilarVectorsInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            name=SIMILAR_VECTORS_OPERATION_NAME,
+            version=SIMILAR_VECTORS_OPERATION_VERSION,
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
@@ -1636,6 +2040,7 @@ class OperationResult:
         MapCandidatesResult
         | SimilarTextResult
         | SimilarTextV2Result
+        | SimilarVectorsResult
         | StateOperationValue
     )
     events: tuple[OperationEvent, ...]
@@ -2034,7 +2439,12 @@ class GraphOperationRunner:
                     "returned_nodes": (
                         value.considered
                         if isinstance(
-                            value, (SimilarTextResult, SimilarTextV2Result)
+                            value,
+                            (
+                                SimilarTextResult,
+                                SimilarTextV2Result,
+                                SimilarVectorsResult,
+                            ),
                         )
                         else value.returned_nodes
                     ),
@@ -2216,6 +2626,7 @@ class GraphOperationRunner:
         MapCandidatesResult
         | SimilarTextResult
         | SimilarTextV2Result
+        | SimilarVectorsResult
         | StateOperationValue
     ):
         parsed = envelope.parsed_inputs
@@ -2231,6 +2642,10 @@ class GraphOperationRunner:
             if not isinstance(parsed, SimilarTextV2Inputs):
                 raise OperationInputError("format", path="inputs")
             return await self._similar_text_v2(parsed)
+        if envelope.name == SIMILAR_VECTORS_OPERATION_NAME:
+            if not isinstance(parsed, SimilarVectorsInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._similar_vectors(parsed)
         if envelope.name == PERSIST_OPERATION_NAME:
             if not isinstance(parsed, StateOperationInputs):
                 raise OperationInputError("format", path="inputs")
@@ -2488,6 +2903,63 @@ class GraphOperationRunner:
             label_field=inputs.label_field,
         )
 
+    async def _similar_vectors(
+        self, inputs: SimilarVectorsInputs
+    ) -> SimilarVectorsResult:
+        pattern = NodePattern(kinds=frozenset(inputs.kinds))
+        page = await self._boundary.query_nodes(pattern, limit=inputs.limit)
+        nodes = list(page.items)
+        pages = 1
+        while page.next_cursor is not None:
+            if pages >= self._max_pages:
+                raise OperationLimitError(
+                    f"similarity search exceeded {self._max_pages} pages"
+                )
+            page = await self._boundary.query_nodes(
+                pattern, limit=inputs.limit, cursor=page.next_cursor
+            )
+            nodes.extend(page.items)
+            pages += 1
+
+        dimension = len(inputs.query_vector)
+        scored: list[SimilarVectorMatch] = []
+        skipped = 0
+        for node in nodes:
+            value = node.properties.get(inputs.vector_field)
+            vector = _node_vector(value, dimension)
+            if vector is None:
+                skipped += 1
+                continue
+            score = _cosine(inputs.query_vector, vector)
+            if score is None:
+                skipped += 1
+                continue
+            if score < inputs.min_score:
+                continue
+            label: str | None = None
+            if inputs.label_field is not None:
+                candidate = node.properties.get(inputs.label_field)
+                if isinstance(candidate, str):
+                    label = candidate
+            scored.append(
+                SimilarVectorMatch(node_id=node.node_id, score=score, label=label)
+            )
+
+        scored.sort(key=lambda match: (-match.score, match.node_id))
+        matches = tuple(scored[: inputs.limit])
+        return SimilarVectorsResult(
+            graph_id=inputs.graph_id,
+            vector_field=inputs.vector_field,
+            dimension=dimension,
+            matches=matches,
+            considered=len(nodes),
+            skipped=skipped,
+            returned=len(matches),
+            pages=pages,
+            min_score=inputs.min_score,
+            label_field=inputs.label_field,
+        )
+
     def _replay(
         self,
         envelope: OperationEnvelope,
@@ -2520,12 +2992,15 @@ class GraphOperationRunner:
                     MapCandidatesResult
                     | SimilarTextResult
                     | SimilarTextV2Result
+                    | SimilarVectorsResult
                     | StateOperationValue
                 ) = MapCandidatesResult.from_json(recorded_value)
             elif envelope.name == SIMILAR_OPERATION_NAME:
                 value = SimilarTextResult.from_json(recorded_value)
             elif envelope.name == SIMILAR_V2_OPERATION_NAME:
                 value = SimilarTextV2Result.from_json(recorded_value)
+            elif envelope.name == SIMILAR_VECTORS_OPERATION_NAME:
+                value = SimilarVectorsResult.from_json(recorded_value)
             else:
                 value = StateOperationValue.from_json(recorded_value)
         except (GraphOperationError, GraphStateRejected) as exc:
@@ -2599,6 +3074,7 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         OPERATION_NAME,
         SIMILAR_OPERATION_NAME,
         SIMILAR_V2_OPERATION_NAME,
+        SIMILAR_VECTORS_OPERATION_NAME,
     ):
         return ("query", "pagination")
     if name == PERSIST_OPERATION_NAME:
@@ -2644,6 +3120,9 @@ __all__ = [
     "SIMILAR_V2_OPERATION_ID",
     "SIMILAR_V2_OPERATION_NAME",
     "SIMILAR_V2_OPERATION_VERSION",
+    "SIMILAR_VECTORS_OPERATION_ID",
+    "SIMILAR_VECTORS_OPERATION_NAME",
+    "SIMILAR_VECTORS_OPERATION_VERSION",
     "CandidateMatch",
     "GraphOperationError",
     "GraphOperationRunner",
@@ -2676,5 +3155,8 @@ __all__ = [
     "SimilarTextV2Inputs",
     "SimilarTextV2Match",
     "SimilarTextV2Result",
+    "SimilarVectorMatch",
+    "SimilarVectorsInputs",
+    "SimilarVectorsResult",
     "execute_operation",
 ]
