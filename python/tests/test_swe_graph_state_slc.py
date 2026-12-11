@@ -383,7 +383,7 @@ async def test_slc_v1_persist_matches_snapshot_and_collection() -> None:
 
 
 def _persist(runner: GraphOperationRunner, graph_id: str, invocation: str, *, budget: OperationBudget | None = None):  # type: ignore[no-untyped-def]
-    return __import__("swe.graph_operation", fromlist=["OperationEnvelope"]).OperationEnvelope.persist_state(
+    return __import__("swe.graph_operation", fromlist=["OperationEnvelope"]).OperationEnvelope.state_persist(
         {"graph_id": graph_id},
         auth_scope=SCOPE,
         run_id=RUN,
@@ -396,7 +396,7 @@ def _restore(artifact: dict[str, Any], digest: str, graph_id: str, invocation: s
     from swe.graph_operation import OperationEnvelope
 
     body: dict[str, Any] = {"graph_id": graph_id, "digest": digest, "artifact": artifact, "backend": backend}
-    return OperationEnvelope.restore_state(
+    return OperationEnvelope.state_restore(
         body, auth_scope=SCOPE, run_id=RUN, invocation_id=invocation, budget=budget
     )
 
@@ -404,7 +404,7 @@ def _restore(artifact: dict[str, Any], digest: str, graph_id: str, invocation: s
 def _merge(bases: list[dict[str, Any]], invocation: str, *, question: str = "q-1", need: str = "n-1", merge_policy=None, budget=None):  # type: ignore[no-untyped-def]
     from swe.graph_operation import OperationEnvelope
 
-    return OperationEnvelope.merge_collections(
+    return OperationEnvelope.state_merge(
         {
             "graph_id": "scratch",
             "question_id": question,
@@ -691,7 +691,7 @@ async def test_slc_n5_missing_or_wrong_format_fails_closed() -> None:
     fresh = runner_for(boundary, journal, run_id=run_id, active=run_id)
     from swe.graph_operation import OperationEnvelope
 
-    missing = OperationEnvelope.restore_state(
+    missing = OperationEnvelope.state_restore(
         {"graph_id": "g", "digest": "b" * 64},
         auth_scope=SCOPE,
         run_id=run_id,
@@ -1473,7 +1473,7 @@ async def test_slc_recorded_input_rejected_does_not_restore_later() -> None:
     fresh = runner_for(boundary, journal, run_id=run_id, active=run_id)
     from swe.graph_operation import OperationEnvelope
 
-    envelope = OperationEnvelope.restore_state(
+    envelope = OperationEnvelope.state_restore(
         {"graph_id": "g", "digest": saved.value.digest},
         auth_scope=SCOPE,
         run_id=run_id,

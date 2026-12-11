@@ -1,26 +1,28 @@
 """Observable, journaled graph operations over the generic graph boundary.
 
-This module owns ``graph.map_candidates.v1``, ``graph.similar_text.v1``,
-``graph.similar_text.v2``, ``graph.similar_vectors.v1``, and the state
-operations ``graph.state.persist.v1``, ``graph.state.restore.v1``, and
-``graph.collections.merge.v1``.  It is the SWE-side execution envelope around
-a working graph: it validates inputs, checks authorization and capability,
-meters a host budget, appends a durable mark before the adapter call, records
-the exact result and ordered execution events, and replays a recorded result
-without touching the adapter again.
+This module owns the read-only operations ``graph.map_candidates.v1``,
+``graph.similar_text.v1``, ``graph.similar_text.v2`` and
+``graph.similar_vectors.v1``, two families of state operations, and the
+similarity/state execution envelope around a working graph.
 
-The graph backend is always the merged :class:`swe.graph_boundary.GraphBoundary`.
-OverGraph and Traverse stay adapters supplied by the host; this module imports
-neither.  There is no GUI here, no second ledger, and no new runtime: events use
-the existing ``GraphBoundary`` and ``RuntimeBudget`` contracts, and the optional
-``RunStoreOperationJournal`` reuses an existing ``RunStore`` journal under a
-separate namespace so it never mixes with the runtime's journal v1 event list.
+Two state-operation families are supported side by side and must not be
+confused:
 
-``OperationEnvelope.auth_scope`` is asserted by the trusted host layer that
-builds the envelope.  This module enforces that the asserted scope is in the
-runner's allowed set; it is not an authentication mechanism.  An optional event
-sink is observability only: a sink failure is recorded on the runner and never
-changes the operation's journal or budget state.
+* ``graph.persist_state.v1``, ``graph.restore_state.v1`` and
+  ``graph.merge_collections.v1`` (host-supplied adapter path).  They read and
+  write through whatever :class:`GraphAdapter` the host injected into the
+  :class:`GraphBoundary`.  The in-memory adapter remains the test default; a
+  host supplies a durable adapter (for example an OverGraph/Traverse-backed
+  one) without this module importing either.  An absent or invalid adapter
+  fails closed with a named cause before any effect starts.
+* ``graph.state.persist.v1``, ``graph.state.restore.v1`` and
+  ``graph.collections.merge.v1`` (the content-addressed state path over
+  :mod:`swe.graph_state`, with its runner-owned ``state_store``).
+
+Each operation validates inputs, checks authorization and capability, meters a
+host budget, appends a durable mark before the adapter call, records the exact
+result and ordered execution events, and replays a recorded result without
+touching the adapter again.
 
 ``graph.similar_text.v1`` is deterministic token-set (Jaccard) similarity over
 a stored node string property.  It is **not** vector search, embedding search,
@@ -41,6 +43,19 @@ arithmetic is pure standard-library math evaluated in this process.  This
 module imports no ``torch``, ``transformers``, ``sentence-transformers``,
 ``numpy``, or model code; producing the embeddings is a skill-side concern and
 never enters SWE.
+
+The graph backend is always the merged :class:`swe.graph_boundary.GraphBoundary`.
+OverGraph and Traverse stay adapters supplied by the host; this module imports
+neither.  There is no GUI here, no second ledger, and no new runtime: events use
+the existing ``GraphBoundary`` and ``RuntimeBudget`` contracts, and the optional
+``RunStoreOperationJournal`` reuses an existing ``RunStore`` journal under a
+separate namespace so it never mixes with the runtime's journal v1 event list.
+
+``OperationEnvelope.auth_scope`` is asserted by the trusted host layer that
+builds the envelope.  This module enforces that the asserted scope is in the
+runner's allowed set; it is not an authentication mechanism.  An optional event
+sink is observability only: a sink failure is recorded on the runner and never
+changes the operation's journal or budget state.
 """
 
 from __future__ import annotations
@@ -61,11 +76,16 @@ from swe.budget import (
     BudgetReservation,
     RuntimeBudget,
 )
-from swe.canonicalize import sha256_hex
+from swe.canonicalize import canonicalize, sha256_hex
 from swe.graph_boundary import (
     MAX_LIMIT,
+    EdgePattern,
+    EdgeRecord,
     GraphBoundary,
+    GraphCapabilities,
+    GraphMutation,
     NodePattern,
+    NodeRecord,
     PropertyFilter,
     UnsupportedCapabilityError,
 )
@@ -110,6 +130,15 @@ MERGE_OPERATION_NAME = "graph.collections.merge"
 PERSIST_OPERATION_ID = f"{PERSIST_OPERATION_NAME}.v1"
 RESTORE_OPERATION_ID = f"{RESTORE_OPERATION_NAME}.v1"
 MERGE_OPERATION_ID = f"{MERGE_OPERATION_NAME}.v1"
+PERSIST_STATE_OPERATION_NAME = "graph.persist_state"
+PERSIST_STATE_OPERATION_VERSION = 1
+PERSIST_STATE_OPERATION_ID = "graph.persist_state.v1"
+RESTORE_STATE_OPERATION_NAME = "graph.restore_state"
+RESTORE_STATE_OPERATION_VERSION = 1
+RESTORE_STATE_OPERATION_ID = "graph.restore_state.v1"
+MERGE_COLLECTIONS_OPERATION_NAME = "graph.merge_collections"
+MERGE_COLLECTIONS_OPERATION_VERSION = 1
+MERGE_COLLECTIONS_OPERATION_ID = "graph.merge_collections.v1"
 _IMPLEMENTED_VERSIONS = {
     OPERATION_NAME: OPERATION_VERSION,
     SIMILAR_OPERATION_NAME: SIMILAR_OPERATION_VERSION,
@@ -118,6 +147,9 @@ _IMPLEMENTED_VERSIONS = {
     PERSIST_OPERATION_NAME: 1,
     RESTORE_OPERATION_NAME: 1,
     MERGE_OPERATION_NAME: 1,
+    PERSIST_STATE_OPERATION_NAME: PERSIST_STATE_OPERATION_VERSION,
+    RESTORE_STATE_OPERATION_NAME: RESTORE_STATE_OPERATION_VERSION,
+    MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
 }
 #: Public operation id per registered operation name.  ``graph.similar_text.v2``
 #: already carries its version in the name, so the generic ``<name>.v<version>``
@@ -130,10 +162,61 @@ _OPERATION_IDS = {
     PERSIST_OPERATION_NAME: PERSIST_OPERATION_ID,
     RESTORE_OPERATION_NAME: RESTORE_OPERATION_ID,
     MERGE_OPERATION_NAME: MERGE_OPERATION_ID,
+    PERSIST_STATE_OPERATION_NAME: PERSIST_STATE_OPERATION_ID,
+    RESTORE_STATE_OPERATION_NAME: RESTORE_STATE_OPERATION_ID,
+    MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
 }
 _STATE_OPERATIONS = frozenset(
     {PERSIST_OPERATION_NAME, RESTORE_OPERATION_NAME, MERGE_OPERATION_NAME}
 )
+
+_CAPABILITY_STATE_OPERATION_NAMES = frozenset(
+    {
+        PERSIST_STATE_OPERATION_NAME,
+        RESTORE_STATE_OPERATION_NAME,
+        MERGE_COLLECTIONS_OPERATION_NAME,
+    }
+)
+_CAPABILITY_STATE_OPERATION_IDS = frozenset(
+    {
+        PERSIST_STATE_OPERATION_ID,
+        RESTORE_STATE_OPERATION_ID,
+        MERGE_COLLECTIONS_OPERATION_ID,
+    }
+)
+
+#: Every operation id this module implements, in stable order.  The first is
+#: the original read-only operation and keeps its exact behavior.
+SUPPORTED_OPERATION_IDS = (
+    OPERATION_ID,
+    SIMILAR_OPERATION_ID,
+    SIMILAR_V2_OPERATION_ID,
+    SIMILAR_VECTORS_OPERATION_ID,
+    PERSIST_OPERATION_ID,
+    RESTORE_OPERATION_ID,
+    MERGE_OPERATION_ID,
+    PERSIST_STATE_OPERATION_ID,
+    RESTORE_STATE_OPERATION_ID,
+    MERGE_COLLECTIONS_OPERATION_ID,
+)
+
+#: Versioned state-envelope format carried by persist/restore/merge artifacts.
+STATE_FORMAT = "swe.graph.state"
+STATE_VERSION = 1
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_STATE_FIELDS = frozenset(
+    {"format", "version", "graph_id", "digest", "nodes", "edges"}
+)
+_STATE_NODE_FIELDS = frozenset({"id", "kinds", "properties"})
+_STATE_EDGE_FIELDS = frozenset({"id", "source", "target", "kind", "properties"})
+_PERSIST_INPUT_FIELDS = frozenset({"graph_id"})
+_RESTORE_INPUT_FIELDS = frozenset({"graph_id", "digest", "artifact", "backend"})
+_MERGE_INPUT_FIELDS = frozenset(
+    {"graph_id", "question_id", "need_id", "policy", "bases"}
+)
+_BASIS_FIELDS = frozenset({"digest", "artifact"})
+_POLICY_FIELDS = frozenset({"declarative", "current_version_precedence"})
 
 #: Journal field that stores the operation idempotency key in a ``RunStore``.
 JOURNAL_KEY_FIELD = "idempotency_key"
@@ -373,10 +456,22 @@ class OperationLimitError(GraphOperationError):
 
 
 class OperationAdapterError(GraphOperationError):
-    """The adapter returned a value that violates the operation contract."""
+    """The adapter is absent/invalid or returned a value outside the contract.
 
-    def __init__(self, message: str, *, path: str = "adapter") -> None:
+    ``cause`` is a stable, machine-readable name (``adapter_absent``,
+    ``adapter_invalid``, ``adapter_result``) so a caller can branch on it
+    instead of parsing prose.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "adapter",
+        cause: str = "adapter_result",
+    ) -> None:
         super().__init__(message, kind="adapter", path=path)
+        self.cause = cause
 
 
 class OperationBudgetRefused(BudgetExceeded):
@@ -836,6 +931,718 @@ class MapCandidatesResult:
             returned_nodes=value["returned_nodes"],  # type: ignore[arg-type]
             pages=value["pages"],  # type: ignore[arg-type]
         )
+
+
+def _require_digest(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+        raise OperationInputError(
+            f"{field_name} must be 64 lowercase hex characters", path=field_name
+        )
+    return value
+
+
+def _require_rows(value: object, field_name: str) -> tuple[Any, ...]:
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise OperationInputError(
+            f"{field_name} must be a sequence", path=field_name
+        )
+    return tuple(value)
+
+
+@dataclass(frozen=True, slots=True)
+class PersistStateInputs:
+    """Inputs for ``graph.persist_state.v1``: the graph to snapshot."""
+
+    graph_id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {"graph_id": self.graph_id}
+
+    @classmethod
+    def from_json(cls, value: object) -> PersistStateInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _PERSIST_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = _PERSIST_INPUT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(graph_id=value["graph_id"])  # type: ignore[arg-type]
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreStateInputs:
+    """Inputs for ``graph.restore_state.v1``.
+
+    ``artifact`` is the versioned state envelope returned by
+    ``graph.persist_state.v1``.  ``backend`` is an informational adapter class
+    label; the adapter itself is the one the host injected into the boundary.
+    """
+
+    graph_id: str
+    digest: str
+    artifact: Mapping[str, Any]
+    backend: str = "A2"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(self, "digest", _require_digest(self.digest, "digest"))
+        object.__setattr__(
+            self, "backend", _require_text(self.backend, "backend")
+        )
+        if not isinstance(self.artifact, Mapping):
+            raise OperationInputError("artifact must be a mapping", path="artifact")
+        _require_json(dict(self.artifact), "artifact")
+        object.__setattr__(
+            self, "artifact", _freeze_mapping(dict(self.artifact), "artifact")
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "digest": self.digest,
+            "artifact": thaw_json(self.artifact),
+            "backend": self.backend,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> RestoreStateInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _RESTORE_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "digest", "artifact"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            digest=value["digest"],  # type: ignore[arg-type]
+            artifact=value["artifact"],  # type: ignore[arg-type]
+            backend=value.get("backend", "A2"),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MergeBasis:
+    """One persisted state envelope offered to a merge, with its digest."""
+
+    digest: str
+    artifact: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "digest", _require_digest(self.digest, "bases.digest"))
+        if not isinstance(self.artifact, Mapping):
+            raise OperationInputError(
+                "bases.artifact must be a mapping", path="bases.artifact"
+            )
+        _require_json(dict(self.artifact), "bases.artifact")
+        object.__setattr__(
+            self, "artifact", _freeze_mapping(dict(self.artifact), "bases.artifact")
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {"digest": self.digest, "artifact": thaw_json(self.artifact)}
+
+    @classmethod
+    def from_json(cls, value: object) -> MergeBasis:
+        if not isinstance(value, Mapping):
+            raise OperationInputError(
+                "a merge basis must be a mapping", path="bases"
+            )
+        unknown = set(value) - _BASIS_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"a merge basis has unknown fields: {sorted(unknown)}", path="bases"
+            )
+        missing = _BASIS_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"a merge basis is missing fields: {sorted(missing)}", path="bases"
+            )
+        return cls(
+            digest=value["digest"],  # type: ignore[arg-type]
+            artifact=value["artifact"],  # type: ignore[arg-type]
+        )
+
+
+_DEFAULT_MERGE_POLICY: Mapping[str, Any] = MappingProxyType(
+    {"declarative": True, "current_version_precedence": False}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MergeCollectionsInputs:
+    """Inputs for ``graph.merge_collections.v1``.
+
+    ``bases`` are persisted state envelopes.  ``policy`` is declarative only:
+    ``current_version_precedence`` selects last-basis-wins for a conflicting
+    record id; without it the lexicographically smallest base digest wins, so
+    the merge is independent of basis order.
+    """
+
+    graph_id: str
+    bases: tuple[MergeBasis, ...]
+    question_id: str | None = None
+    need_id: str | None = None
+    policy: Mapping[str, Any] = field(default_factory=lambda: _DEFAULT_MERGE_POLICY)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        bases = tuple(self.bases)
+        if not bases:
+            raise OperationInputError(
+                "bases must contain at least one basis", path="bases"
+            )
+        for basis in bases:
+            if not isinstance(basis, MergeBasis):
+                raise OperationInputError(
+                    "bases must contain MergeBasis values", path="bases"
+                )
+        object.__setattr__(self, "bases", bases)
+        if self.question_id is not None:
+            object.__setattr__(
+                self, "question_id", _require_text(self.question_id, "question_id")
+            )
+        if self.need_id is not None:
+            object.__setattr__(
+                self, "need_id", _require_text(self.need_id, "need_id")
+            )
+        if not isinstance(self.policy, Mapping):
+            raise OperationInputError("policy must be a mapping", path="policy")
+        unknown = set(self.policy) - _POLICY_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"policy has unknown fields: {sorted(unknown)}", path="policy"
+            )
+        for key in ("declarative", "current_version_precedence"):
+            if key in self.policy and not isinstance(self.policy[key], bool):
+                raise OperationInputError(
+                    f"policy.{key} must be a boolean", path=f"policy.{key}"
+                )
+        object.__setattr__(
+            self, "policy", _freeze_mapping(dict(self.policy), "policy")
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "question_id": self.question_id,
+            "need_id": self.need_id,
+            "policy": thaw_json(self.policy),
+            "bases": [basis.to_json() for basis in self.bases],
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> MergeCollectionsInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _MERGE_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "bases"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        bases = _require_rows(value["bases"], "bases")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            bases=tuple(MergeBasis.from_json(item) for item in bases),
+            question_id=value.get("question_id"),  # type: ignore[arg-type]
+            need_id=value.get("need_id"),  # type: ignore[arg-type]
+            policy=value.get("policy", _DEFAULT_MERGE_POLICY),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PersistStateResult:
+    """Versioned state envelope plus its canonical content digest."""
+
+    graph_id: str
+    digest: str
+    artifact: Mapping[str, Any]
+    node_count: int
+    edge_count: int
+    state_version: int = STATE_VERSION
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(self, "digest", _require_digest(self.digest, "digest"))
+        if not isinstance(self.artifact, Mapping):
+            raise OperationInputError("artifact must be a mapping", path="artifact")
+        # The artifact is returned to the host and must be JSON-serializable
+        # as-is (the host writes it into its own durable record), so it keeps
+        # plain dict/list shapes rather than frozen proxies.
+        _require_json(dict(self.artifact), "artifact")
+        object.__setattr__(self, "artifact", thaw_json(dict(self.artifact)))
+        _require_int(self.node_count, "node_count", minimum=0)
+        _require_int(self.edge_count, "edge_count", minimum=0)
+        if self.state_version != STATE_VERSION:
+            raise OperationInputError(
+                f"state_version must be {STATE_VERSION}", path="state_version"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "digest": self.digest,
+            "artifact": thaw_json(self.artifact),
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "state_version": self.state_version,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> PersistStateResult:
+        fields = {
+            "graph_id",
+            "digest",
+            "artifact",
+            "node_count",
+            "edge_count",
+            "state_version",
+        }
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - fields
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = fields - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            digest=value["digest"],  # type: ignore[arg-type]
+            artifact=value["artifact"],  # type: ignore[arg-type]
+            node_count=value["node_count"],  # type: ignore[arg-type]
+            edge_count=value["edge_count"],  # type: ignore[arg-type]
+            state_version=value["state_version"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreStateResult:
+    """Content digest and applied count of a restore."""
+
+    graph_id: str
+    digest: str
+    applied: int
+    node_count: int
+    edge_count: int
+    backend: str = "A2"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(self, "digest", _require_digest(self.digest, "digest"))
+        _require_int(self.applied, "applied", minimum=0)
+        _require_int(self.node_count, "node_count", minimum=0)
+        _require_int(self.edge_count, "edge_count", minimum=0)
+        object.__setattr__(
+            self, "backend", _require_text(self.backend, "backend")
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "digest": self.digest,
+            "applied": self.applied,
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "backend": self.backend,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> RestoreStateResult:
+        fields = {
+            "graph_id",
+            "digest",
+            "applied",
+            "node_count",
+            "edge_count",
+            "backend",
+        }
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - fields
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = fields - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            digest=value["digest"],  # type: ignore[arg-type]
+            applied=value["applied"],  # type: ignore[arg-type]
+            node_count=value["node_count"],  # type: ignore[arg-type]
+            edge_count=value["edge_count"],  # type: ignore[arg-type]
+            backend=value["backend"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MergeCollectionsResult:
+    """Deterministic merged content digest and counts."""
+
+    graph_id: str
+    digest: str
+    node_count: int
+    edge_count: int
+    applied: int
+    merged_from: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(self, "digest", _require_digest(self.digest, "digest"))
+        _require_int(self.node_count, "node_count", minimum=0)
+        _require_int(self.edge_count, "edge_count", minimum=0)
+        _require_int(self.applied, "applied", minimum=0)
+        object.__setattr__(self, "merged_from", tuple(self.merged_from))
+        for digest in self.merged_from:
+            _require_digest(digest, "merged_from")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "digest": self.digest,
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "applied": self.applied,
+            "merged_from": list(self.merged_from),
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> MergeCollectionsResult:
+        fields = {
+            "graph_id",
+            "digest",
+            "node_count",
+            "edge_count",
+            "applied",
+            "merged_from",
+        }
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - fields
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = fields - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        merged_from = _require_rows(value["merged_from"], "merged_from")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            digest=value["digest"],  # type: ignore[arg-type]
+            node_count=value["node_count"],  # type: ignore[arg-type]
+            edge_count=value["edge_count"],  # type: ignore[arg-type]
+            applied=value["applied"],  # type: ignore[arg-type]
+            merged_from=tuple(merged_from),
+        )
+
+
+def _state_node_dict(node: NodeRecord) -> dict[str, Any]:
+    return {
+        "id": node.node_id,
+        "kinds": list(node.kinds),
+        "properties": canonicalize(dict(node.properties)),
+    }
+
+
+def _state_edge_dict(edge: EdgeRecord) -> dict[str, Any]:
+    return {
+        "id": edge.edge_id,
+        "source": edge.source_id,
+        "target": edge.target_id,
+        "kind": edge.kind,
+        "properties": canonicalize(dict(edge.properties)),
+    }
+
+
+def _state_content(
+    nodes: Sequence[NodeRecord], edges: Sequence[EdgeRecord]
+) -> dict[str, Any]:
+    return {
+        "nodes": sorted((_state_node_dict(node) for node in nodes), key=lambda d: d["id"]),
+        "edges": sorted((_state_edge_dict(edge) for edge in edges), key=lambda d: d["id"]),
+    }
+
+
+def _state_digest(
+    nodes: Sequence[NodeRecord], edges: Sequence[EdgeRecord]
+) -> str:
+    """Canonical content digest: sha256 over the sorted nodes+edges only.
+
+    The graph id is deliberately excluded so the same records digest identically
+    wherever they are restored (persist and restore agree; merge is stable).
+    """
+
+    return sha256_hex(_state_content(nodes, edges))
+
+
+def _state_artifact(
+    graph_id: str, nodes: Sequence[NodeRecord], edges: Sequence[EdgeRecord]
+) -> dict[str, Any]:
+    content = _state_content(nodes, edges)
+    return {
+        "format": STATE_FORMAT,
+        "version": STATE_VERSION,
+        "graph_id": graph_id,
+        "digest": sha256_hex(content),
+        "nodes": content["nodes"],
+        "edges": content["edges"],
+    }
+
+
+def _state_node_from_json(value: object) -> NodeRecord:
+    if not isinstance(value, Mapping):
+        raise OperationInputError(
+            "an artifact node must be a mapping", path="artifact.nodes"
+        )
+    unknown = set(value) - _STATE_NODE_FIELDS
+    if unknown:
+        raise OperationInputError(
+            f"an artifact node has unknown fields: {sorted(unknown)}",
+            path="artifact.nodes",
+        )
+    missing = _STATE_NODE_FIELDS - set(value)
+    if missing:
+        raise OperationInputError(
+            f"an artifact node is missing fields: {sorted(missing)}",
+            path="artifact.nodes",
+        )
+    kinds = _require_rows(value["kinds"], "artifact.nodes.kinds")
+    if not isinstance(value["properties"], Mapping):
+        raise OperationInputError(
+            "artifact node properties must be a mapping", path="artifact.nodes"
+        )
+    return NodeRecord(
+        node_id=value["id"],  # type: ignore[arg-type]
+        kinds=tuple(kinds),
+        properties=_require_json(dict(value["properties"]), "artifact.nodes.properties"),
+    )
+
+
+def _state_edge_from_json(value: object) -> EdgeRecord:
+    if not isinstance(value, Mapping):
+        raise OperationInputError(
+            "an artifact edge must be a mapping", path="artifact.edges"
+        )
+    unknown = set(value) - _STATE_EDGE_FIELDS
+    if unknown:
+        raise OperationInputError(
+            f"an artifact edge has unknown fields: {sorted(unknown)}",
+            path="artifact.edges",
+        )
+    missing = _STATE_EDGE_FIELDS - set(value)
+    if missing:
+        raise OperationInputError(
+            f"an artifact edge is missing fields: {sorted(missing)}",
+            path="artifact.edges",
+        )
+    if not isinstance(value["properties"], Mapping):
+        raise OperationInputError(
+            "artifact edge properties must be a mapping", path="artifact.edges"
+        )
+    return EdgeRecord(
+        edge_id=value["id"],  # type: ignore[arg-type]
+        source_id=value["source"],  # type: ignore[arg-type]
+        target_id=value["target"],  # type: ignore[arg-type]
+        kind=value["kind"],  # type: ignore[arg-type]
+        properties=_require_json(dict(value["properties"]), "artifact.edges.properties"),
+    )
+
+
+def _read_state_artifact(
+    artifact: object, expected_digest: str
+) -> tuple[str, str, tuple[NodeRecord, ...], tuple[EdgeRecord, ...]]:
+    """Validate a versioned state envelope and return its content."""
+
+    if not isinstance(artifact, Mapping):
+        raise OperationInputError("artifact must be a mapping", path="artifact")
+    unknown = set(artifact) - _STATE_FIELDS
+    if unknown:
+        raise OperationInputError(
+            f"artifact has unknown fields: {sorted(unknown)}", path="artifact"
+        )
+    missing = _STATE_FIELDS - set(artifact)
+    if missing:
+        raise OperationInputError(
+            f"artifact is missing fields: {sorted(missing)}", path="artifact"
+        )
+    if artifact["format"] != STATE_FORMAT:
+        raise OperationInputError(
+            f"artifact format must be {STATE_FORMAT!r}", path="artifact.format"
+        )
+    version = artifact["version"]
+    if isinstance(version, bool) or version != STATE_VERSION:
+        raise OperationInputError(
+            f"artifact version must be {STATE_VERSION}", path="artifact.version"
+        )
+    graph_id = _require_text(artifact["graph_id"], "artifact.graph_id")
+    digest = _require_digest(artifact["digest"], "artifact.digest")
+    _require_digest(expected_digest, "digest")
+    if digest != expected_digest:
+        raise OperationInputError(
+            "artifact digest does not match the requested digest",
+            path="artifact.digest",
+        )
+    nodes = tuple(
+        _state_node_from_json(item)
+        for item in _require_rows(artifact["nodes"], "artifact.nodes")
+    )
+    edges = tuple(
+        _state_edge_from_json(item)
+        for item in _require_rows(artifact["edges"], "artifact.edges")
+    )
+    if len({node.node_id for node in nodes}) != len(nodes):
+        raise OperationInputError(
+            "artifact repeats a node id", path="artifact.nodes"
+        )
+    if len({edge.edge_id for edge in edges}) != len(edges):
+        raise OperationInputError(
+            "artifact repeats an edge id", path="artifact.edges"
+        )
+    if _state_digest(nodes, edges) != digest:
+        raise OperationInputError(
+            "artifact content does not match its canonical digest",
+            path="artifact.digest",
+        )
+    return graph_id, digest, nodes, edges
+
+
+def _resolve_conflict(
+    candidates: Sequence[tuple[int, str, Any]],
+    *,
+    current_version_precedence: bool,
+    canonical: Any,
+) -> Any:
+    record = candidates[0][2]
+    if all(canonical(item[2]) == canonical(record) for item in candidates[1:]):
+        return record
+    if current_version_precedence:
+        return max(candidates, key=lambda item: item[0])[2]
+    # Deterministic and order-independent: the smallest base digest wins.
+    return min(candidates, key=lambda item: item[1])[2]
+
+
+def _merge_state_bases(
+    bases: Sequence[MergeBasis], policy: Mapping[str, Any]
+) -> tuple[tuple[NodeRecord, ...], tuple[EdgeRecord, ...], tuple[str, ...]]:
+    precedence = bool(policy.get("current_version_precedence", False))
+    node_candidates: dict[str, list[tuple[int, str, NodeRecord]]] = {}
+    edge_candidates: dict[str, list[tuple[int, str, EdgeRecord]]] = {}
+    merged_from: list[str] = []
+    for position, basis in enumerate(bases):
+        _graph_id, digest, nodes, edges = _read_state_artifact(
+            basis.artifact, basis.digest
+        )
+        merged_from.append(digest)
+        for node in nodes:
+            node_candidates.setdefault(node.node_id, []).append(
+                (position, digest, node)
+            )
+        for edge in edges:
+            edge_candidates.setdefault(edge.edge_id, []).append(
+                (position, digest, edge)
+            )
+    merged_nodes = tuple(
+        _resolve_conflict(
+            node_candidates[node_id],
+            current_version_precedence=precedence,
+            canonical=_state_node_dict,
+        )
+        for node_id in sorted(node_candidates)
+    )
+    node_ids = {node.node_id for node in merged_nodes}
+    merged_edges = tuple(
+        _resolve_conflict(
+            edge_candidates[edge_id],
+            current_version_precedence=precedence,
+            canonical=_state_edge_dict,
+        )
+        for edge_id in sorted(edge_candidates)
+    )
+    for edge in merged_edges:
+        if edge.source_id not in node_ids or edge.target_id not in node_ids:
+            raise OperationInputError(
+                f"merged edge {edge.edge_id!r} has an endpoint outside the merged nodes",
+                path="bases",
+            )
+    return merged_nodes, merged_edges, tuple(merged_from)
+
+
+@dataclass(frozen=True, slots=True)
+class _OperationSpec:
+    inputs: type
+    result: type
+    capabilities: tuple[str, ...]
+
+
+_OPERATION_SPECS: dict[str, _OperationSpec] = {
+    OPERATION_ID: _OperationSpec(
+        MapCandidatesInputs, MapCandidatesResult, ("query", "pagination")
+    ),
+    PERSIST_STATE_OPERATION_ID: _OperationSpec(
+        PersistStateInputs, PersistStateResult, ("query", "pagination")
+    ),
+    RESTORE_STATE_OPERATION_ID: _OperationSpec(
+        RestoreStateInputs, RestoreStateResult, ("mutate",)
+    ),
+    MERGE_COLLECTIONS_OPERATION_ID: _OperationSpec(
+        MergeCollectionsInputs, MergeCollectionsResult, ("mutate",)
+    ),
+}
+
+_ADAPTER_METHODS = {
+    "query": ("query_nodes", "query_edges"),
+    "mutate": ("mutate",),
+}
+
+
+def _supported_operations_text() -> str:
+    return (
+        ", ".join(SUPPORTED_OPERATION_IDS[:-1])
+        + " and "
+        + SUPPORTED_OPERATION_IDS[-1]
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1559,6 +2366,9 @@ class OperationEnvelope:
         | SimilarTextV2Inputs
         | SimilarVectorsInputs
         | StateOperationInputs
+        | PersistStateInputs
+        | RestoreStateInputs
+        | MergeCollectionsInputs
     )
     auth_scope: str
     run_id: str
@@ -1577,11 +2387,8 @@ class OperationEnvelope:
             or self.version != implemented
         ):
             raise OperationUnsupportedError(
-                "only graph.map_candidates.v1, graph.similar_text.v1, "
-                "graph.similar_text.v2, graph.similar_vectors.v1, "
-                "graph.state.persist.v1, graph.state.restore.v1, and "
-                "graph.collections.merge.v1 are "
-                f"implemented, got {self.name}.v{self.version}"
+                f"only {_supported_operations_text()} are implemented, "
+                f"got {self.name}.v{self.version}"
             )
         object.__setattr__(
             self, "auth_scope", _require_text(self.auth_scope, "auth_scope")
@@ -1629,6 +2436,21 @@ class OperationEnvelope:
             if isinstance(inputs, SimilarVectorsInputs):
                 return inputs.to_json()
             return SimilarVectorsInputs.from_json(inputs).to_json()
+        if self.name == PERSIST_STATE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, PersistStateInputs):
+                return inputs.to_json()
+            return PersistStateInputs.from_json(inputs).to_json()
+        if self.name == RESTORE_STATE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, RestoreStateInputs):
+                return inputs.to_json()
+            return RestoreStateInputs.from_json(inputs).to_json()
+        if self.name == MERGE_COLLECTIONS_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, MergeCollectionsInputs):
+                return inputs.to_json()
+            return MergeCollectionsInputs.from_json(inputs).to_json()
         raw: object = self.inputs
         if isinstance(raw, StateOperationInputs):
             raw = raw.body
@@ -1646,6 +2468,9 @@ class OperationEnvelope:
         | SimilarTextV2Inputs
         | SimilarVectorsInputs
         | StateOperationInputs
+        | PersistStateInputs
+        | RestoreStateInputs
+        | MergeCollectionsInputs
     ):
         if self.name == OPERATION_NAME:
             inputs = self.inputs
@@ -1667,6 +2492,21 @@ class OperationEnvelope:
             if isinstance(inputs, SimilarVectorsInputs):
                 return inputs
             return SimilarVectorsInputs.from_json(thaw_json(inputs))
+        if self.name == PERSIST_STATE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, PersistStateInputs):
+                return inputs
+            return PersistStateInputs.from_json(thaw_json(inputs))
+        if self.name == RESTORE_STATE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, RestoreStateInputs):
+                return inputs
+            return RestoreStateInputs.from_json(thaw_json(inputs))
+        if self.name == MERGE_COLLECTIONS_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, MergeCollectionsInputs):
+                return inputs
+            return MergeCollectionsInputs.from_json(thaw_json(inputs))
         body = parse_state_inputs(self.name, thaw_json(self.inputs))
         return StateOperationInputs(graph_id=str(body["graph_id"]), body=body)
 
@@ -1768,7 +2608,7 @@ class OperationEnvelope:
         )
 
     @classmethod
-    def persist_state(
+    def state_persist(
         cls,
         inputs: Mapping[str, Any],
         *,
@@ -1788,7 +2628,7 @@ class OperationEnvelope:
         )
 
     @classmethod
-    def restore_state(
+    def state_restore(
         cls,
         inputs: Mapping[str, Any],
         *,
@@ -1808,7 +2648,7 @@ class OperationEnvelope:
         )
 
     @classmethod
-    def merge_collections(
+    def state_merge(
         cls,
         inputs: Mapping[str, Any],
         *,
@@ -1824,6 +2664,66 @@ class OperationEnvelope:
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def persist_state(
+        cls,
+        inputs: PersistStateInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name="graph.persist_state",
+            version=1,
+            budget=budget,
+        )
+
+    @classmethod
+    def restore_state(
+        cls,
+        inputs: RestoreStateInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name="graph.restore_state",
+            version=1,
+            budget=budget,
+        )
+
+    @classmethod
+    def merge_collections(
+        cls,
+        inputs: MergeCollectionsInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name="graph.merge_collections",
+            version=1,
             budget=budget,
         )
 
@@ -2042,6 +2942,9 @@ class OperationResult:
         | SimilarTextV2Result
         | SimilarVectorsResult
         | StateOperationValue
+        | PersistStateResult
+        | RestoreStateResult
+        | MergeCollectionsResult
     )
     events: tuple[OperationEvent, ...]
     replayed: bool = False
@@ -2054,6 +2957,10 @@ class OperationResult:
 
     @property
     def mapping(self) -> Mapping[str, tuple[str, ...]]:
+        if not isinstance(self.value, MapCandidatesResult):
+            raise AttributeError(
+                "mapping is only defined for graph.map_candidates.v1 results"
+            )
         return self.value.mapping
 
 
@@ -2140,6 +3047,16 @@ class GraphOperationRunner:
             raise OperationAuthorizationError(
                 "no active invocation", path="invocation_id"
             )
+        if envelope.name in _CAPABILITY_STATE_OPERATION_NAMES:
+            if (
+                self._active_run_id is not None
+                and envelope.run_id != self._active_run_id
+            ):
+                raise OperationAuthorizationError(
+                    f"envelope run {envelope.run_id!r} is not the active run "
+                    f"{self._active_run_id!r}",
+                    path="run_id",
+                )
         key = envelope.idempotency_key
         recorded = await self._read(key)
         recorded_events = tuple(self._parse_event(event) for event in recorded)
@@ -2241,6 +3158,25 @@ class GraphOperationRunner:
                     ),
                 )
                 raise _state_error(exc) from exc
+
+        # The host-supplied adapter path for the graph.persist_state /
+        # restore_state / merge_collections family fails closed with a named
+        # cause before ``started`` so no effect or idempotency key is burned.
+        if envelope.operation in _CAPABILITY_STATE_OPERATION_IDS:
+            adapter_error = self._invalid_adapter(envelope.operation)
+            if adapter_error is not None:
+                await self._append(
+                    key,
+                    self._event(
+                        len(recorded_events),
+                        EVENT_ADAPTER_FAILED,
+                        envelope,
+                        ok=False,
+                        error=str(adapter_error),
+                        metadata={"cause": adapter_error.cause},
+                    ),
+                )
+                raise adapter_error
 
         # Capabilities are required before ``started`` so a refusal cannot burn a key.
         for capability in _required_capabilities(envelope.name):
@@ -2435,21 +3371,7 @@ class GraphOperationRunner:
 
             await record(
                 EVENT_ADAPTER_COMPLETED,
-                metadata={
-                    "returned_nodes": (
-                        value.considered
-                        if isinstance(
-                            value,
-                            (
-                                SimilarTextResult,
-                                SimilarTextV2Result,
-                                SimilarVectorsResult,
-                            ),
-                        )
-                        else value.returned_nodes
-                    ),
-                    "pages": value.pages,
-                },
+                metadata=self._completed_metadata(value),
             )
             # Record the exact result before settlement: the adapter effect is
             # the thing replay must never repeat, even if metering then fails.
@@ -2618,6 +3540,41 @@ class GraphOperationRunner:
         except Exception as settle_error:  # noqa: BLE001 - preserve adapter error
             error.add_note(f"budget settlement failed: {settle_error}")
 
+    def _invalid_adapter(self, operation: str) -> OperationAdapterError | None:
+        """Return a named-cause error when the boundary's adapter is unusable."""
+
+        adapter = self._boundary.adapter
+        if adapter is None:
+            return OperationAdapterError(
+                f"adapter_absent: no graph adapter is supplied for {operation}",
+                path="adapter",
+                cause="adapter_absent",
+            )
+        name = getattr(adapter, "name", None)
+        capabilities = getattr(adapter, "capabilities", None)
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(capabilities, GraphCapabilities)
+        ):
+            label = name if isinstance(name, str) and name else type(adapter).__name__
+            return OperationAdapterError(
+                f"adapter_invalid: adapter {label!r} does not expose a name and "
+                f"GraphCapabilities for {operation}",
+                path="adapter",
+                cause="adapter_invalid",
+            )
+        for capability in _OPERATION_SPECS[operation].capabilities:
+            for method in _ADAPTER_METHODS.get(capability, ()):
+                if not callable(getattr(adapter, method, None)):
+                    return OperationAdapterError(
+                        f"adapter_invalid: adapter {name!r} lacks {method}() "
+                        f"required by {operation}",
+                        path="adapter",
+                        cause="adapter_invalid",
+                    )
+        return None
+
     async def _dispatch(
         self,
         envelope: OperationEnvelope,
@@ -2628,6 +3585,9 @@ class GraphOperationRunner:
         | SimilarTextV2Result
         | SimilarVectorsResult
         | StateOperationValue
+        | PersistStateResult
+        | RestoreStateResult
+        | MergeCollectionsResult
     ):
         parsed = envelope.parsed_inputs
         if envelope.name == OPERATION_NAME:
@@ -2646,19 +3606,31 @@ class GraphOperationRunner:
             if not isinstance(parsed, SimilarVectorsInputs):
                 raise OperationInputError("format", path="inputs")
             return await self._similar_vectors(parsed)
+        if envelope.name == PERSIST_STATE_OPERATION_NAME:
+            if not isinstance(parsed, PersistStateInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._persist_state(parsed)
+        if envelope.name == RESTORE_STATE_OPERATION_NAME:
+            if not isinstance(parsed, RestoreStateInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._restore_state(parsed)
+        if envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
+            if not isinstance(parsed, MergeCollectionsInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._merge_collections(parsed)
         if envelope.name == PERSIST_OPERATION_NAME:
             if not isinstance(parsed, StateOperationInputs):
                 raise OperationInputError("format", path="inputs")
-            return await self._persist_state(parsed.graph_id)
+            return await self._state_persist(parsed.graph_id)
         if envelope.name == RESTORE_OPERATION_NAME:
             if not isinstance(prepared, PreparedRestore):
                 raise OperationInputError("format", path="inputs")
-            return await self._restore_state(prepared)
+            return await self._state_restore(prepared)
         if not isinstance(prepared, ArtifactDraft):
             raise OperationInputError("format", path="inputs")
-        return await self._merge_state(prepared)
+        return await self._state_merge(prepared)
 
-    async def _persist_state(self, graph_id: str) -> StateOperationValue:
+    async def _state_persist(self, graph_id: str) -> StateOperationValue:
         snapshot = await self._boundary.snapshot()
         if snapshot.graph_id != graph_id:
             raise OperationGraphMismatchError(
@@ -2671,9 +3643,9 @@ class GraphOperationRunner:
             raise _state_error(exc) from exc
         return value_from_draft(draft)
 
-    async def _restore_state(self, prepared: PreparedRestore) -> StateOperationValue:
+    async def _state_restore(self, prepared: PreparedRestore) -> StateOperationValue:
         if prepared.backend == BACKEND_A1:
-            return await self._restore_a1(prepared)
+            return await self._state_restore_a1(prepared)
         if prepared.backend != BACKEND_A2:
             raise OperationInputError("backend", path="backend")
         before = await self._boundary.snapshot()
@@ -2701,7 +3673,7 @@ class GraphOperationRunner:
             prepared.draft, graph_id=prepared.graph_id, backend=BACKEND_A2
         )
 
-    async def _restore_a1(self, prepared: PreparedRestore) -> StateOperationValue:
+    async def _state_restore_a1(self, prepared: PreparedRestore) -> StateOperationValue:
         caller = prepared.graph_id
         staging_id = f"{caller}::staging::{prepared.draft.digest[:16]}"
         await self._boundary.open_graph(staging_id)
@@ -2723,12 +3695,119 @@ class GraphOperationRunner:
             raise OperationInputError("verify", path="verify")
         return value_from_draft(prepared.draft, graph_id=caller, backend=BACKEND_A1)
 
-    async def _merge_state(self, draft: ArtifactDraft) -> StateOperationValue:
+    async def _state_merge(self, draft: ArtifactDraft) -> StateOperationValue:
         try:
             self.state_store.put_if_absent(draft.digest, draft.raw)
         except GraphStateRejected as exc:
             raise _state_error(exc) from exc
         return value_from_draft(draft)
+
+    def _completed_metadata(self, value: Any) -> dict[str, Any]:
+        if isinstance(value, MapCandidatesResult):
+            return {"returned_nodes": value.returned_nodes, "pages": value.pages}
+        if isinstance(
+            value, (SimilarTextResult, SimilarTextV2Result, SimilarVectorsResult)
+        ):
+            return {"returned_nodes": value.considered, "pages": value.pages}
+        return {"nodes": value.node_count, "edges": value.edge_count}
+
+    async def _collect_nodes(self) -> tuple[NodeRecord, ...]:
+        pattern = NodePattern()
+        page = await self._boundary.query_nodes(pattern, limit=MAX_LIMIT)
+        items = list(page.items)
+        pages = 1
+        while page.next_cursor is not None:
+            if pages >= self._max_pages:
+                raise OperationLimitError(
+                    f"state persist exceeded {self._max_pages} node pages"
+                )
+            page = await self._boundary.query_nodes(
+                pattern, limit=MAX_LIMIT, cursor=page.next_cursor
+            )
+            items.extend(page.items)
+            pages += 1
+        return tuple(items)
+
+    async def _collect_edges(self) -> tuple[EdgeRecord, ...]:
+        pattern = EdgePattern()
+        page = await self._boundary.query_edges(pattern, limit=MAX_LIMIT)
+        items = list(page.items)
+        pages = 1
+        while page.next_cursor is not None:
+            if pages >= self._max_pages:
+                raise OperationLimitError(
+                    f"state persist exceeded {self._max_pages} edge pages"
+                )
+            page = await self._boundary.query_edges(
+                pattern, limit=MAX_LIMIT, cursor=page.next_cursor
+            )
+            items.extend(page.items)
+            pages += 1
+        return tuple(items)
+
+    async def _persist_state(
+        self, inputs: PersistStateInputs
+    ) -> PersistStateResult:
+        nodes = await self._collect_nodes()
+        edges = await self._collect_edges()
+        digest = _state_digest(nodes, edges)
+        artifact = _state_artifact(inputs.graph_id, nodes, edges)
+        return PersistStateResult(
+            graph_id=inputs.graph_id,
+            digest=digest,
+            artifact=artifact,
+            node_count=len(nodes),
+            edge_count=len(edges),
+        )
+
+    async def _restore_state(
+        self, inputs: RestoreStateInputs
+    ) -> RestoreStateResult:
+        graph_id, digest, nodes, edges = _read_state_artifact(
+            inputs.artifact, inputs.digest
+        )
+        if graph_id != inputs.graph_id:
+            raise OperationInputError(
+                f"artifact graph {graph_id!r} is not the target graph "
+                f"{inputs.graph_id!r}",
+                path="artifact.graph_id",
+            )
+        mutations: list[GraphMutation] = [
+            GraphMutation.upsert_node(node) for node in nodes
+        ] + [GraphMutation.upsert_edge(edge) for edge in edges]
+        applied = 0
+        if mutations:
+            result = await self._boundary.mutate(*mutations)
+            applied = result.applied
+        return RestoreStateResult(
+            graph_id=inputs.graph_id,
+            digest=digest,
+            applied=applied,
+            node_count=len(nodes),
+            edge_count=len(edges),
+            backend=inputs.backend,
+        )
+
+    async def _merge_collections(
+        self, inputs: MergeCollectionsInputs
+    ) -> MergeCollectionsResult:
+        nodes, edges, merged_from = _merge_state_bases(inputs.bases, inputs.policy)
+        digest = _state_digest(nodes, edges)
+        mutations: list[GraphMutation] = [
+            GraphMutation.upsert_node(node) for node in nodes
+        ] + [GraphMutation.upsert_edge(edge) for edge in edges]
+        applied = 0
+        if mutations:
+            result = await self._boundary.mutate(*mutations)
+            applied = result.applied
+        return MergeCollectionsResult(
+            graph_id=inputs.graph_id,
+            digest=digest,
+            node_count=len(nodes),
+            edge_count=len(edges),
+            applied=applied,
+            merged_from=merged_from,
+        )
 
     async def _map_candidates(
         self, inputs: MapCandidatesInputs
@@ -2994,6 +4073,9 @@ class GraphOperationRunner:
                     | SimilarTextV2Result
                     | SimilarVectorsResult
                     | StateOperationValue
+                    | PersistStateResult
+                    | RestoreStateResult
+                    | MergeCollectionsResult
                 ) = MapCandidatesResult.from_json(recorded_value)
             elif envelope.name == SIMILAR_OPERATION_NAME:
                 value = SimilarTextResult.from_json(recorded_value)
@@ -3001,6 +4083,12 @@ class GraphOperationRunner:
                 value = SimilarTextV2Result.from_json(recorded_value)
             elif envelope.name == SIMILAR_VECTORS_OPERATION_NAME:
                 value = SimilarVectorsResult.from_json(recorded_value)
+            elif envelope.name == PERSIST_STATE_OPERATION_NAME:
+                value = PersistStateResult.from_json(recorded_value)
+            elif envelope.name == RESTORE_STATE_OPERATION_NAME:
+                value = RestoreStateResult.from_json(recorded_value)
+            elif envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
+                value = MergeCollectionsResult.from_json(recorded_value)
             else:
                 value = StateOperationValue.from_json(recorded_value)
         except (GraphOperationError, GraphStateRejected) as exc:
@@ -3075,12 +4163,18 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         SIMILAR_OPERATION_NAME,
         SIMILAR_V2_OPERATION_NAME,
         SIMILAR_VECTORS_OPERATION_NAME,
+        PERSIST_STATE_OPERATION_NAME,
     ):
         return ("query", "pagination")
     if name == PERSIST_OPERATION_NAME:
         return ("snapshot",)
     if name == RESTORE_OPERATION_NAME:
         return ("restore",)
+    if name in (
+        RESTORE_STATE_OPERATION_NAME,
+        MERGE_COLLECTIONS_OPERATION_NAME,
+    ):
+        return ("mutate",)
     return ()
 
 
@@ -3103,6 +4197,9 @@ def _raise_recorded_rejection(event: OperationEvent) -> None:
 __all__ = [
     "GRAPH_OPERATION_JOURNAL_NAMESPACE",
     "JOURNAL_KEY_FIELD",
+    "MERGE_COLLECTIONS_OPERATION_ID",
+    "MERGE_COLLECTIONS_OPERATION_NAME",
+    "MERGE_COLLECTIONS_OPERATION_VERSION",
     "MERGE_OPERATION_ID",
     "MERGE_OPERATION_NAME",
     "MIN_STEM_LENGTH",
@@ -3112,8 +4209,17 @@ __all__ = [
     "OPERATION_VERSION",
     "PERSIST_OPERATION_ID",
     "PERSIST_OPERATION_NAME",
+    "PERSIST_STATE_OPERATION_ID",
+    "PERSIST_STATE_OPERATION_NAME",
+    "PERSIST_STATE_OPERATION_VERSION",
     "RESTORE_OPERATION_ID",
     "RESTORE_OPERATION_NAME",
+    "RESTORE_STATE_OPERATION_ID",
+    "RESTORE_STATE_OPERATION_NAME",
+    "RESTORE_STATE_OPERATION_VERSION",
+    "STATE_FORMAT",
+    "STATE_VERSION",
+    "SUPPORTED_OPERATION_IDS",
     "SIMILAR_OPERATION_ID",
     "SIMILAR_OPERATION_NAME",
     "SIMILAR_OPERATION_VERSION",
@@ -3128,6 +4234,9 @@ __all__ = [
     "GraphOperationRunner",
     "MapCandidatesInputs",
     "MapCandidatesResult",
+    "MergeBasis",
+    "MergeCollectionsInputs",
+    "MergeCollectionsResult",
     "MemoryOperationEventSink",
     "MemoryOperationJournal",
     "OperationAdapterError",
@@ -3148,6 +4257,10 @@ __all__ = [
     "OperationReplayError",
     "OperationResult",
     "OperationUnsupportedError",
+    "PersistStateInputs",
+    "PersistStateResult",
+    "RestoreStateInputs",
+    "RestoreStateResult",
     "RunStoreOperationJournal",
     "SimilarMatch",
     "SimilarTextInputs",
