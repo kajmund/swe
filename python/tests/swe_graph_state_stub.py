@@ -340,7 +340,7 @@ async def _writer(db_path: Path) -> dict[str, Any]:
         authorized_scopes=frozenset({"scope"}),
     )
     persisted = await source_runner.execute(
-        OperationEnvelope.persist_state(
+        OperationEnvelope.graph_persist_state(
             {"graph_id": "scratch-state"},
             auth_scope="scope",
             run_id="durable-write",
@@ -357,7 +357,7 @@ async def _writer(db_path: Path) -> dict[str, Any]:
         authorized_scopes=frozenset({"scope"}),
     )
     restored = await restore_runner.execute(
-        OperationEnvelope.restore_state(
+        OperationEnvelope.graph_restore_state(
             {
                 "graph_id": "scratch-state",
                 "digest": persisted.value.digest,
@@ -388,7 +388,7 @@ async def _reader(db_path: Path) -> dict[str, Any]:
         authorized_scopes=frozenset({"scope"}),
     )
     persisted = await runner.execute(
-        OperationEnvelope.persist_state(
+        OperationEnvelope.graph_persist_state(
             {"graph_id": "scratch-state"},
             auth_scope="scope",
             run_id="durable-read",

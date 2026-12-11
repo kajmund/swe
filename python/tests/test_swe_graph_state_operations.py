@@ -157,7 +157,7 @@ async def _persist(
     boundary: GraphBoundary, graph_id: str, invocation_id: str
 ) -> Any:
     return await _runner(boundary).execute(
-        OperationEnvelope.persist_state(
+        OperationEnvelope.graph_persist_state(
             {"graph_id": graph_id},
             auth_scope="scope",
             run_id=graph_id,
@@ -174,7 +174,7 @@ def _restore_envelope(
     digest: str | None = None,
     artifact: Any = None,
 ) -> OperationEnvelope:
-    return OperationEnvelope.restore_state(
+    return OperationEnvelope.graph_restore_state(
         {
             "graph_id": graph_id,
             "digest": digest or value.digest,
@@ -283,7 +283,7 @@ async def test_active_run_id_binds_the_runner() -> None:
         active_run_id="run-a",
     )
     ok = await runner.execute(
-        OperationEnvelope.persist_state(
+        OperationEnvelope.graph_persist_state(
             {"graph_id": "scratch-state"},
             auth_scope="scope",
             run_id="run-a",
@@ -294,7 +294,7 @@ async def test_active_run_id_binds_the_runner() -> None:
 
     with pytest.raises(OperationAuthorizationError, match="not the active run"):
         await runner.execute(
-            OperationEnvelope.persist_state(
+            OperationEnvelope.graph_persist_state(
                 {"graph_id": "scratch-state"},
                 auth_scope="scope",
                 run_id="run-b",
@@ -322,7 +322,7 @@ async def test_persist_artifact_is_json_serializable_for_the_skill_path() -> Non
     target = GraphBoundary(InMemoryGraphAdapter())
     await target.open_graph("scratch-state")
     restored = await _runner(target).execute(
-        OperationEnvelope.restore_state(
+        OperationEnvelope.graph_restore_state(
             {
                 "graph_id": "scratch-state",
                 "digest": document["digest"],
@@ -412,7 +412,7 @@ async def test_state_operations_are_journaled_and_replay_without_effect() -> Non
 
     journal = MemoryOperationJournal()
     runner = _runner(boundary, journal)
-    envelope = OperationEnvelope.persist_state(
+    envelope = OperationEnvelope.graph_persist_state(
         {"graph_id": "scratch-state"},
         auth_scope="scope",
         run_id="journal-check",
@@ -466,7 +466,7 @@ async def test_merge_collections_is_deterministic_and_idempotent() -> None:
         *,
         precedence: bool = False,
     ) -> OperationEnvelope:
-        return OperationEnvelope.merge_collections(
+        return OperationEnvelope.graph_merge_collections(
             {
                 "graph_id": "merged",
                 "question_id": "q-merge",
@@ -545,7 +545,7 @@ async def test_merge_conflict_rule_is_declared_and_order_independent() -> None:
     def envelope(
         order: tuple[str, str], invocation_id: str, *, precedence: bool
     ) -> OperationEnvelope:
-        return OperationEnvelope.merge_collections(
+        return OperationEnvelope.graph_merge_collections(
             {
                 "graph_id": "merged",
                 "policy": {"current_version_precedence": precedence},

@@ -19,6 +19,13 @@ confused:
   ``graph.collections.merge.v1`` (the content-addressed state path over
   :mod:`swe.graph_state`, with its runner-owned ``state_store``).
 
+Constructor names are kept unambiguous by owner decision F2.  The landed
+family's names from ``5b959d12``/``46ec527`` -- ``OperationEnvelope.persist_state``,
+``restore_state`` and ``merge_collections`` -- remain aliases of the landed
+family and never build the capability family.  The capability family uses the
+operation-qualified ``OperationEnvelope.graph_persist_state``,
+``graph_restore_state`` and ``graph_merge_collections``.
+
 Each operation validates inputs, checks authorization and capability, meters a
 host budget, appends a durable mark before the adapter call, records the exact
 result and ordered execution events, and replays a recorded result without
@@ -247,7 +254,6 @@ EVENT_COMPLETED = "completed"
 _POST_START_EVENTS = frozenset(
     {
         EVENT_ADAPTER_COMPLETED,
-        EVENT_ADAPTER_FAILED,
         EVENT_BUDGET_SETTLED,
         EVENT_BUDGET_FAILED,
         EVENT_RESULT,
@@ -2667,8 +2673,99 @@ class OperationEnvelope:
             budget=budget,
         )
 
+    # ------------------------------------------------------------------
+    # Landed ``graph.state.*`` compatibility aliases (owner decision F2).
+    #
+    # ``5b959d12`` / ``46ec527`` exposed these three names as the public
+    # constructors for the landed content-addressed family.  They keep that
+    # exact meaning here; they must never silently build the capability
+    # ``graph.persist_state`` / ``restore_state`` / ``merge_collections``
+    # family.  ``state_persist`` / ``state_restore`` / ``state_merge`` are the
+    # preferred spellings; these aliases exist so a consumer of main's landed
+    # API is not given a different operation and result type after the
+    # fast-forward.
+    # ------------------------------------------------------------------
+
     @classmethod
     def persist_state(
+        cls,
+        inputs: Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        """Alias of :meth:`state_persist` for the landed ``graph.state.persist.v1``.
+
+        This is the name main used at ``5b959d12``/``46ec527``.  It builds the
+        landed family, not the capability ``graph.persist_state.v1`` family.
+        """
+
+        return cls.state_persist(
+            inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def restore_state(
+        cls,
+        inputs: Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        """Alias of :meth:`state_restore` for the landed ``graph.state.restore.v1``.
+
+        This is the name main used at ``5b959d12``/``46ec527``.  It builds the
+        landed family, not the capability ``graph.restore_state.v1`` family.
+        """
+
+        return cls.state_restore(
+            inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def merge_collections(
+        cls,
+        inputs: Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        """Alias of :meth:`state_merge` for the landed ``graph.collections.merge.v1``.
+
+        This is the name main used at ``5b959d12``/``46ec527``.  It builds the
+        landed family, not the capability ``graph.merge_collections.v1`` family.
+        """
+
+        return cls.state_merge(
+            inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    # ------------------------------------------------------------------
+    # Capability ``graph.*_state`` constructors.  Their operation ids are
+    # distinct from the landed family, so their constructor names are
+    # operation-qualified as well: ``graph_persist_state`` etc.
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def graph_persist_state(
         cls,
         inputs: PersistStateInputs | Mapping[str, Any],
         *,
@@ -2682,13 +2779,13 @@ class OperationEnvelope:
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
-            name="graph.persist_state",
-            version=1,
+            name=PERSIST_STATE_OPERATION_NAME,
+            version=PERSIST_STATE_OPERATION_VERSION,
             budget=budget,
         )
 
     @classmethod
-    def restore_state(
+    def graph_restore_state(
         cls,
         inputs: RestoreStateInputs | Mapping[str, Any],
         *,
@@ -2702,13 +2799,13 @@ class OperationEnvelope:
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
-            name="graph.restore_state",
-            version=1,
+            name=RESTORE_STATE_OPERATION_NAME,
+            version=RESTORE_STATE_OPERATION_VERSION,
             budget=budget,
         )
 
     @classmethod
-    def merge_collections(
+    def graph_merge_collections(
         cls,
         inputs: MergeCollectionsInputs | Mapping[str, Any],
         *,
@@ -2722,8 +2819,8 @@ class OperationEnvelope:
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
-            name="graph.merge_collections",
-            version=1,
+            name=MERGE_COLLECTIONS_OPERATION_NAME,
+            version=MERGE_COLLECTIONS_OPERATION_VERSION,
             budget=budget,
         )
 
@@ -3161,7 +3258,12 @@ class GraphOperationRunner:
 
         # The host-supplied adapter path for the graph.persist_state /
         # restore_state / merge_collections family fails closed with a named
-        # cause before ``started`` so no effect or idempotency key is burned.
+        # cause before ``started``.  The ``adapter_failed`` marker is recorded
+        # under the idempotency key, but that key is not consumed: no adapter
+        # effect happened, and EVENT_ADAPTER_FAILED is deliberately not a
+        # post-start event, so a retry with the same invocation id re-runs the
+        # fail-closed preflight.  A real post-start failure also records
+        # EVENT_STARTED and is refused as an unfinished replay.
         if envelope.operation in _CAPABILITY_STATE_OPERATION_IDS:
             adapter_error = self._invalid_adapter(envelope.operation)
             if adapter_error is not None:
