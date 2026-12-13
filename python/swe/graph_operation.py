@@ -1,9 +1,10 @@
 """Observable, journaled graph operations over the generic graph boundary.
 
 This module owns the read-only operations ``graph.map_candidates.v1``,
-``graph.similar_text.v1``, ``graph.similar_text.v2`` and
-``graph.similar_vectors.v1``, two families of state operations, and the
-similarity/state execution envelope around a working graph.
+``graph.similar_text.v1``, ``graph.similar_text.v2``,
+``graph.similar_vectors.v1`` and ``graph.read.v1``, two families of state
+operations, and the similarity/state execution envelope around a working
+graph.
 
 Two state-operation families are supported side by side and must not be
 confused:
@@ -50,6 +51,14 @@ arithmetic is pure standard-library math evaluated in this process.  This
 module imports no ``torch``, ``transformers``, ``sentence-transformers``,
 ``numpy``, or model code; producing the embeddings is a skill-side concern and
 never enters SWE.
+
+``graph.read.v1`` is the generic authorized read: explicit start ids, an
+optional bounded breadth-first expansion (``out``/``in``/``both``, depth
+``0..5``, node and edge limits with an explicit ``truncated`` flag), and the
+exact node/edge records it saw.  It uses only ``GraphBoundary.subgraph`` for
+node lookup and ``GraphBoundary.query_edges`` for expansion, and carries the
+same authorization, budget, journal and replay envelope as every other
+operation here.  It never mutates.
 
 The graph backend is always the merged :class:`swe.graph_boundary.GraphBoundary`.
 OverGraph and Traverse stay adapters supplied by the host; this module imports
@@ -146,6 +155,15 @@ RESTORE_STATE_OPERATION_ID = "graph.restore_state.v1"
 MERGE_COLLECTIONS_OPERATION_NAME = "graph.merge_collections"
 MERGE_COLLECTIONS_OPERATION_VERSION = 1
 MERGE_COLLECTIONS_OPERATION_ID = "graph.merge_collections.v1"
+READ_OPERATION_NAME = "graph.read"
+READ_OPERATION_VERSION = 1
+READ_OPERATION_ID = f"{READ_OPERATION_NAME}.v{READ_OPERATION_VERSION}"
+#: Largest BFS depth ``graph.read.v1`` accepts; ``0`` reads the start nodes only.
+MAX_READ_DEPTH = 5
+#: Largest number of explicit start ids in one ``graph.read.v1`` invocation.
+MAX_READ_STARTS = 100
+#: Edge directions ``graph.read.v1`` can expand along.
+READ_DIRECTIONS = ("out", "in", "both")
 _IMPLEMENTED_VERSIONS = {
     OPERATION_NAME: OPERATION_VERSION,
     SIMILAR_OPERATION_NAME: SIMILAR_OPERATION_VERSION,
@@ -157,6 +175,7 @@ _IMPLEMENTED_VERSIONS = {
     PERSIST_STATE_OPERATION_NAME: PERSIST_STATE_OPERATION_VERSION,
     RESTORE_STATE_OPERATION_NAME: RESTORE_STATE_OPERATION_VERSION,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
+    READ_OPERATION_NAME: READ_OPERATION_VERSION,
 }
 #: Public operation id per registered operation name.  ``graph.similar_text.v2``
 #: already carries its version in the name, so the generic ``<name>.v<version>``
@@ -172,6 +191,7 @@ _OPERATION_IDS = {
     PERSIST_STATE_OPERATION_NAME: PERSIST_STATE_OPERATION_ID,
     RESTORE_STATE_OPERATION_NAME: RESTORE_STATE_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
+    READ_OPERATION_NAME: READ_OPERATION_ID,
 }
 _STATE_OPERATIONS = frozenset(
     {PERSIST_OPERATION_NAME, RESTORE_OPERATION_NAME, MERGE_OPERATION_NAME}
@@ -205,6 +225,7 @@ SUPPORTED_OPERATION_IDS = (
     PERSIST_STATE_OPERATION_ID,
     RESTORE_STATE_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_ID,
+    READ_OPERATION_ID,
 )
 
 #: Versioned state-envelope format carried by persist/restore/merge artifacts.
@@ -346,6 +367,33 @@ _SIMILAR_VECTORS_INPUT_FIELDS = frozenset(
     }
 )
 _SIMILAR_VECTORS_MATCH_FIELDS = frozenset({"node_id", "score", "label"})
+_READ_INPUT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "start_ids",
+        "max_depth",
+        "direction",
+        "edge_kinds",
+        "limit",
+        "edge_limit",
+    }
+)
+_READ_NODE_FIELDS = frozenset({"id", "kinds", "properties", "depth"})
+_READ_EDGE_FIELDS = frozenset({"id", "source", "target", "kind", "properties"})
+_READ_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "start_ids",
+        "max_depth",
+        "direction",
+        "edge_kinds",
+        "nodes",
+        "edges",
+        "missing",
+        "truncated",
+        "pages",
+    }
+)
 _SIMILAR_VECTORS_RESULT_FIELDS = frozenset(
     {
         "graph_id",
@@ -2348,6 +2396,333 @@ class SimilarVectorsResult:
 
 
 @dataclass(frozen=True, slots=True)
+class GraphReadInputs:
+    """Inputs for ``graph.read.v1``.
+
+    ``start_ids`` are explicit anchors.  ``max_depth == 0`` reads only those
+    nodes; a positive depth expands breadth-first along edges in
+    ``direction`` (``"out"``, ``"in"`` or ``"both"``) whose kind is in
+    ``edge_kinds`` (empty means every kind).  ``limit`` bounds the returned
+    nodes, ``edge_limit`` the returned edges; hitting either sets
+    ``truncated`` on the result instead of silently dropping work.
+    """
+
+    graph_id: str
+    start_ids: tuple[str, ...]
+    max_depth: int = 0
+    direction: str = "out"
+    edge_kinds: tuple[str, ...] = ()
+    limit: int = 100
+    edge_limit: int = MAX_LIMIT
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        start_ids = _names(self.start_ids, "start_ids")
+        if not start_ids:
+            raise OperationInputError(
+                "start_ids must name at least one node", path="start_ids"
+            )
+        if len(start_ids) > MAX_READ_STARTS:
+            raise OperationInputError(
+                f"start_ids must name at most {MAX_READ_STARTS} nodes",
+                path="start_ids",
+            )
+        object.__setattr__(self, "start_ids", start_ids)
+        _require_int(self.max_depth, "max_depth", minimum=0)
+        if self.max_depth > MAX_READ_DEPTH:
+            raise OperationInputError(
+                f"max_depth must be at most {MAX_READ_DEPTH}", path="max_depth"
+            )
+        if not isinstance(self.direction, str) or self.direction not in READ_DIRECTIONS:
+            raise OperationInputError(
+                f"direction must be one of {list(READ_DIRECTIONS)}",
+                path="direction",
+            )
+        object.__setattr__(
+            self, "edge_kinds", _names(self.edge_kinds, "edge_kinds")
+        )
+        for field_name in ("limit", "edge_limit"):
+            value = getattr(self, field_name)
+            _require_int(value, field_name, minimum=1)
+            if value > MAX_LIMIT:
+                raise OperationInputError(
+                    f"{field_name} must be at most {MAX_LIMIT}", path=field_name
+                )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "start_ids": list(self.start_ids),
+            "max_depth": self.max_depth,
+            "direction": self.direction,
+            "edge_kinds": list(self.edge_kinds),
+            "limit": self.limit,
+            "edge_limit": self.edge_limit,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> GraphReadInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _READ_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "start_ids"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            start_ids=value["start_ids"],  # type: ignore[arg-type]
+            max_depth=value.get("max_depth", 0),  # type: ignore[arg-type]
+            direction=value.get("direction", "out"),  # type: ignore[arg-type]
+            edge_kinds=value.get("edge_kinds", ()),  # type: ignore[arg-type]
+            limit=value.get("limit", 100),  # type: ignore[arg-type]
+            edge_limit=value.get("edge_limit", MAX_LIMIT),  # type: ignore[arg-type]
+        )
+
+
+def _json_properties(value: object, field_name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise OperationInputError(f"{field_name} must be a mapping", path=field_name)
+    return _freeze(_require_json(value, field_name))
+
+
+@dataclass(frozen=True, slots=True)
+class GraphReadNode:
+    """One node returned by ``graph.read.v1`` and its BFS depth from a start."""
+
+    node_id: str
+    kinds: tuple[str, ...]
+    properties: Mapping[str, Any]
+    depth: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "node_id", _require_text(self.node_id, "node_id")
+        )
+        object.__setattr__(self, "kinds", _names(self.kinds, "kinds"))
+        object.__setattr__(
+            self, "properties", _json_properties(self.properties, "properties")
+        )
+        _require_int(self.depth, "depth", minimum=0)
+
+    @classmethod
+    def from_record(cls, node: NodeRecord, depth: int) -> GraphReadNode:
+        return cls(
+            node_id=node.node_id,
+            kinds=node.kinds,
+            properties=node.properties,
+            depth=depth,
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "id": self.node_id,
+            "kinds": list(self.kinds),
+            "properties": thaw_json(self.properties),
+            "depth": self.depth,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> GraphReadNode:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("a node must be a mapping", path="nodes")
+        if set(value) != _READ_NODE_FIELDS:
+            raise OperationInputError(
+                f"a node must have exactly {sorted(_READ_NODE_FIELDS)}",
+                path="nodes",
+            )
+        return cls(
+            node_id=value["id"],  # type: ignore[arg-type]
+            kinds=value["kinds"],  # type: ignore[arg-type]
+            properties=value["properties"],  # type: ignore[arg-type]
+            depth=value["depth"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class GraphReadEdge:
+    """One directed edge traversed by ``graph.read.v1``."""
+
+    edge_id: str
+    source_id: str
+    target_id: str
+    kind: str
+    properties: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        for field_name in ("edge_id", "source_id", "target_id", "kind"):
+            object.__setattr__(
+                self, field_name, _require_text(getattr(self, field_name), field_name)
+            )
+        object.__setattr__(
+            self, "properties", _json_properties(self.properties, "properties")
+        )
+
+    @classmethod
+    def from_record(cls, edge: EdgeRecord) -> GraphReadEdge:
+        return cls(
+            edge_id=edge.edge_id,
+            source_id=edge.source_id,
+            target_id=edge.target_id,
+            kind=edge.kind,
+            properties=edge.properties,
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "id": self.edge_id,
+            "source": self.source_id,
+            "target": self.target_id,
+            "kind": self.kind,
+            "properties": thaw_json(self.properties),
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> GraphReadEdge:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("an edge must be a mapping", path="edges")
+        if set(value) != _READ_EDGE_FIELDS:
+            raise OperationInputError(
+                f"an edge must have exactly {sorted(_READ_EDGE_FIELDS)}",
+                path="edges",
+            )
+        return cls(
+            edge_id=value["id"],  # type: ignore[arg-type]
+            source_id=value["source"],  # type: ignore[arg-type]
+            target_id=value["target"],  # type: ignore[arg-type]
+            kind=value["kind"],  # type: ignore[arg-type]
+            properties=value["properties"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class GraphReadResult:
+    """Exact, JSON-serializable result of one bounded ``graph.read.v1``.
+
+    ``nodes`` are ordered by ``(depth, node_id)`` and ``edges`` by ``edge_id``.
+    Every edge endpoint is a returned node.  Every start id is either a
+    returned node at depth 0 or listed in ``missing``; a missing start is a
+    fact about the graph, not an error.
+    """
+
+    graph_id: str
+    start_ids: tuple[str, ...]
+    max_depth: int
+    direction: str
+    edge_kinds: tuple[str, ...]
+    nodes: tuple[GraphReadNode, ...]
+    edges: tuple[GraphReadEdge, ...]
+    missing: tuple[str, ...]
+    truncated: bool
+    pages: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(self, "start_ids", _names(self.start_ids, "start_ids"))
+        _require_int(self.max_depth, "max_depth", minimum=0)
+        if self.direction not in READ_DIRECTIONS:
+            raise OperationInputError("direction is not supported", path="direction")
+        object.__setattr__(self, "edge_kinds", _names(self.edge_kinds, "edge_kinds"))
+        object.__setattr__(self, "nodes", tuple(self.nodes))
+        object.__setattr__(self, "edges", tuple(self.edges))
+        object.__setattr__(self, "missing", _names(self.missing, "missing"))
+        if not isinstance(self.truncated, bool):
+            raise OperationInputError("truncated must be a boolean", path="truncated")
+        _require_int(self.pages, "pages", minimum=0)
+
+        node_ids = [node.node_id for node in self.nodes]
+        if len(set(node_ids)) != len(node_ids):
+            raise OperationInputError("node ids must be unique", path="nodes")
+        if list(self.nodes) != sorted(
+            self.nodes, key=lambda node: (node.depth, node.node_id)
+        ):
+            raise OperationInputError(
+                "nodes must be ordered by (depth, node_id)", path="nodes"
+            )
+        starts = set(self.start_ids)
+        for node in self.nodes:
+            if node.depth > self.max_depth:
+                raise OperationInputError(
+                    "a node depth exceeds max_depth", path="nodes"
+                )
+            if (node.depth == 0) != (node.node_id in starts):
+                raise OperationInputError(
+                    "exactly the found start ids have depth 0", path="nodes"
+                )
+        missing = set(self.missing)
+        if not missing <= starts or missing & set(node_ids):
+            raise OperationInputError(
+                "missing must list start ids that were not returned",
+                path="missing",
+            )
+        if not self.truncated and starts - missing - set(node_ids):
+            raise OperationInputError(
+                "every start id must be returned or missing", path="start_ids"
+            )
+        edge_ids = [edge.edge_id for edge in self.edges]
+        if edge_ids != sorted(set(edge_ids)):
+            raise OperationInputError(
+                "edge ids must be unique and ordered", path="edges"
+            )
+        known = set(node_ids)
+        for edge in self.edges:
+            if edge.source_id not in known or edge.target_id not in known:
+                raise OperationInputError(
+                    "every edge endpoint must be a returned node", path="edges"
+                )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "start_ids": list(self.start_ids),
+            "max_depth": self.max_depth,
+            "direction": self.direction,
+            "edge_kinds": list(self.edge_kinds),
+            "nodes": [node.to_json() for node in self.nodes],
+            "edges": [edge.to_json() for edge in self.edges],
+            "missing": list(self.missing),
+            "truncated": self.truncated,
+            "pages": self.pages,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> GraphReadResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        if set(value) != _READ_RESULT_FIELDS:
+            raise OperationInputError(
+                f"result must have exactly {sorted(_READ_RESULT_FIELDS)}",
+                path="result",
+            )
+        nodes = value["nodes"]
+        edges = value["edges"]
+        for name, rows in (("nodes", nodes), ("edges", edges)):
+            if isinstance(rows, str) or not isinstance(rows, Sequence):
+                raise OperationInputError(f"{name} must be a sequence", path=name)
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            start_ids=value["start_ids"],  # type: ignore[arg-type]
+            max_depth=value["max_depth"],  # type: ignore[arg-type]
+            direction=value["direction"],  # type: ignore[arg-type]
+            edge_kinds=value["edge_kinds"],  # type: ignore[arg-type]
+            nodes=tuple(GraphReadNode.from_json(item) for item in nodes),
+            edges=tuple(GraphReadEdge.from_json(item) for item in edges),
+            missing=value["missing"],  # type: ignore[arg-type]
+            truncated=value["truncated"],  # type: ignore[arg-type]
+            pages=value["pages"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StateOperationInputs:
     """Inputs for persist, restore, or merge.  ``body`` is the frozen JSON object."""
 
@@ -2371,6 +2746,7 @@ class OperationEnvelope:
         | SimilarTextInputs
         | SimilarTextV2Inputs
         | SimilarVectorsInputs
+        | GraphReadInputs
         | StateOperationInputs
         | PersistStateInputs
         | RestoreStateInputs
@@ -2442,6 +2818,11 @@ class OperationEnvelope:
             if isinstance(inputs, SimilarVectorsInputs):
                 return inputs.to_json()
             return SimilarVectorsInputs.from_json(inputs).to_json()
+        if self.name == READ_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, GraphReadInputs):
+                return inputs.to_json()
+            return GraphReadInputs.from_json(inputs).to_json()
         if self.name == PERSIST_STATE_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, PersistStateInputs):
@@ -2473,6 +2854,7 @@ class OperationEnvelope:
         | SimilarTextInputs
         | SimilarTextV2Inputs
         | SimilarVectorsInputs
+        | GraphReadInputs
         | StateOperationInputs
         | PersistStateInputs
         | RestoreStateInputs
@@ -2498,6 +2880,11 @@ class OperationEnvelope:
             if isinstance(inputs, SimilarVectorsInputs):
                 return inputs
             return SimilarVectorsInputs.from_json(thaw_json(inputs))
+        if self.name == READ_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, GraphReadInputs):
+                return inputs
+            return GraphReadInputs.from_json(thaw_json(inputs))
         if self.name == PERSIST_STATE_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, PersistStateInputs):
@@ -2607,6 +2994,26 @@ class OperationEnvelope:
             inputs=inputs,
             name=SIMILAR_VECTORS_OPERATION_NAME,
             version=SIMILAR_VECTORS_OPERATION_VERSION,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def graph_read(
+        cls,
+        inputs: GraphReadInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            name=READ_OPERATION_NAME,
+            version=READ_OPERATION_VERSION,
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
@@ -3038,6 +3445,7 @@ class OperationResult:
         | SimilarTextResult
         | SimilarTextV2Result
         | SimilarVectorsResult
+        | GraphReadResult
         | StateOperationValue
         | PersistStateResult
         | RestoreStateResult
@@ -3144,7 +3552,10 @@ class GraphOperationRunner:
             raise OperationAuthorizationError(
                 "no active invocation", path="invocation_id"
             )
-        if envelope.name in _CAPABILITY_STATE_OPERATION_NAMES:
+        if (
+            envelope.name in _CAPABILITY_STATE_OPERATION_NAMES
+            or envelope.name == READ_OPERATION_NAME
+        ):
             if (
                 self._active_run_id is not None
                 and envelope.run_id != self._active_run_id
@@ -3686,6 +4097,7 @@ class GraphOperationRunner:
         | SimilarTextResult
         | SimilarTextV2Result
         | SimilarVectorsResult
+        | GraphReadResult
         | StateOperationValue
         | PersistStateResult
         | RestoreStateResult
@@ -3708,6 +4120,10 @@ class GraphOperationRunner:
             if not isinstance(parsed, SimilarVectorsInputs):
                 raise OperationInputError("format", path="inputs")
             return await self._similar_vectors(parsed)
+        if envelope.name == READ_OPERATION_NAME:
+            if not isinstance(parsed, GraphReadInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._graph_read(parsed)
         if envelope.name == PERSIST_STATE_OPERATION_NAME:
             if not isinstance(parsed, PersistStateInputs):
                 raise OperationInputError("format", path="inputs")
@@ -3811,6 +4227,13 @@ class GraphOperationRunner:
             value, (SimilarTextResult, SimilarTextV2Result, SimilarVectorsResult)
         ):
             return {"returned_nodes": value.considered, "pages": value.pages}
+        if isinstance(value, GraphReadResult):
+            return {
+                "returned_nodes": len(value.nodes),
+                "returned_edges": len(value.edges),
+                "truncated": value.truncated,
+                "pages": value.pages,
+            }
         return {"nodes": value.node_count, "edges": value.edge_count}
 
     async def _collect_nodes(self) -> tuple[NodeRecord, ...]:
@@ -4141,6 +4564,156 @@ class GraphOperationRunner:
             label_field=inputs.label_field,
         )
 
+    async def _graph_read(self, inputs: GraphReadInputs) -> GraphReadResult:
+        """Bounded breadth-first read from explicit start ids.
+
+        Expansion uses only ``GraphBoundary.query_edges`` with endpoint-bound
+        ``EdgePattern`` values, so ``in`` and ``both`` work on any adapter with
+        the ``query`` capability.  Node records come from
+        :meth:`_nodes_by_id`.  Frontier nodes and their edges are visited in
+        sorted order, so the same graph and inputs always give the same
+        result, including where ``limit``/``edge_limit`` truncate it.
+        """
+
+        pages = 0
+        found, used = await self._nodes_by_id(inputs.start_ids)
+        pages += used
+        missing = tuple(node_id for node_id in inputs.start_ids if node_id not in found)
+        truncated = len(found) > inputs.limit
+        depths: dict[str, int] = {
+            node_id: 0 for node_id in sorted(found)[: inputs.limit]
+        }
+        records: dict[str, NodeRecord] = {
+            node_id: found[node_id] for node_id in depths
+        }
+        traversed: dict[str, EdgeRecord] = {}
+        frontier = sorted(depths)
+        for level in range(1, inputs.max_depth + 1):
+            if not frontier:
+                break
+            reached: list[str] = []
+            for node_id in frontier:
+                edges, used = await self._incident_edges(node_id, inputs)
+                pages += used
+                for edge in edges:
+                    other = (
+                        edge.target_id if edge.source_id == node_id else edge.source_id
+                    )
+                    if other not in depths:
+                        if len(depths) >= inputs.limit:
+                            truncated = True
+                            continue
+                        depths[other] = level
+                        reached.append(other)
+                    traversed[edge.edge_id] = edge
+            frontier = sorted(set(reached))
+
+        unresolved = tuple(sorted(set(depths) - set(records)))
+        if unresolved:
+            fetched, used = await self._nodes_by_id(unresolved)
+            pages += used
+            absent = [node_id for node_id in unresolved if node_id not in fetched]
+            if absent:
+                raise OperationAdapterError(
+                    f"adapter returned edges to unknown nodes: {absent[:5]}",
+                    cause="adapter_result",
+                )
+            records.update(fetched)
+
+        edges = sorted(traversed.values(), key=lambda edge: edge.edge_id)
+        if len(edges) > inputs.edge_limit:
+            truncated = True
+            edges = edges[: inputs.edge_limit]
+        nodes = sorted(
+            (
+                GraphReadNode.from_record(records[node_id], depth)
+                for node_id, depth in depths.items()
+            ),
+            key=lambda node: (node.depth, node.node_id),
+        )
+        return GraphReadResult(
+            graph_id=inputs.graph_id,
+            start_ids=inputs.start_ids,
+            max_depth=inputs.max_depth,
+            direction=inputs.direction,
+            edge_kinds=inputs.edge_kinds,
+            nodes=tuple(nodes),
+            edges=tuple(GraphReadEdge.from_record(edge) for edge in edges),
+            missing=missing,
+            truncated=truncated,
+            pages=pages,
+        )
+
+    async def _nodes_by_id(
+        self, node_ids: Sequence[str]
+    ) -> tuple[dict[str, NodeRecord], int]:
+        """Point lookup of node records through ``GraphBoundary.subgraph``.
+
+        Subgraph seeds are explicit anchors and are always discovered.  The
+        edge pattern is bound to a self-loop on the first id, which can never
+        reach a node that is not already a seed, so the call returns the
+        existing seeds and nothing else.  Unknown ids are simply absent.
+        """
+
+        ids = sorted(set(node_ids))
+        if not ids:
+            return {}, 0
+        wanted = set(ids)
+        no_expansion = EdgePattern(source_id=ids[0], target_id=ids[0])
+        result = await self._boundary.subgraph(
+            ids, no_expansion, NodePattern(), max_depth=1, limit=MAX_LIMIT
+        )
+        nodes = list(result.nodes)
+        pages = 1
+        while result.next_cursor is not None:
+            if pages >= self._max_pages:
+                raise OperationLimitError(
+                    f"graph read exceeded {self._max_pages} node pages"
+                )
+            result = await self._boundary.subgraph(
+                ids,
+                no_expansion,
+                NodePattern(),
+                max_depth=1,
+                limit=MAX_LIMIT,
+                cursor=result.next_cursor,
+            )
+            nodes.extend(result.nodes)
+            pages += 1
+        return {node.node_id: node for node in nodes if node.node_id in wanted}, pages
+
+    async def _incident_edges(
+        self, node_id: str, inputs: GraphReadInputs
+    ) -> tuple[list[EdgeRecord], int]:
+        """Edges at ``node_id`` in ``inputs.direction``, ordered by edge id."""
+
+        kinds = frozenset(inputs.edge_kinds)
+        patterns: list[EdgePattern] = []
+        if inputs.direction in ("out", "both"):
+            patterns.append(EdgePattern(kinds=kinds, source_id=node_id))
+        if inputs.direction in ("in", "both"):
+            patterns.append(EdgePattern(kinds=kinds, target_id=node_id))
+        edges: dict[str, EdgeRecord] = {}
+        pages = 0
+        for pattern in patterns:
+            page = await self._boundary.query_edges(pattern, limit=MAX_LIMIT)
+            used = 1
+            for edge in page.items:
+                edges[edge.edge_id] = edge
+            while page.next_cursor is not None:
+                if used >= self._max_pages:
+                    raise OperationLimitError(
+                        f"graph read exceeded {self._max_pages} edge pages"
+                    )
+                page = await self._boundary.query_edges(
+                    pattern, limit=MAX_LIMIT, cursor=page.next_cursor
+                )
+                for edge in page.items:
+                    edges[edge.edge_id] = edge
+                used += 1
+            pages += used
+        return sorted(edges.values(), key=lambda edge: edge.edge_id), pages
+
     def _replay(
         self,
         envelope: OperationEnvelope,
@@ -4174,6 +4747,7 @@ class GraphOperationRunner:
                     | SimilarTextResult
                     | SimilarTextV2Result
                     | SimilarVectorsResult
+                    | GraphReadResult
                     | StateOperationValue
                     | PersistStateResult
                     | RestoreStateResult
@@ -4185,6 +4759,8 @@ class GraphOperationRunner:
                 value = SimilarTextV2Result.from_json(recorded_value)
             elif envelope.name == SIMILAR_VECTORS_OPERATION_NAME:
                 value = SimilarVectorsResult.from_json(recorded_value)
+            elif envelope.name == READ_OPERATION_NAME:
+                value = GraphReadResult.from_json(recorded_value)
             elif envelope.name == PERSIST_STATE_OPERATION_NAME:
                 value = PersistStateResult.from_json(recorded_value)
             elif envelope.name == RESTORE_STATE_OPERATION_NAME:
@@ -4268,6 +4844,8 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         PERSIST_STATE_OPERATION_NAME,
     ):
         return ("query", "pagination")
+    if name == READ_OPERATION_NAME:
+        return ("query", "subgraph", "pagination")
     if name == PERSIST_OPERATION_NAME:
         return ("snapshot",)
     if name == RESTORE_OPERATION_NAME:
@@ -4309,11 +4887,17 @@ __all__ = [
     "OPERATION_ID",
     "OPERATION_NAME",
     "OPERATION_VERSION",
+    "MAX_READ_DEPTH",
+    "MAX_READ_STARTS",
     "PERSIST_OPERATION_ID",
     "PERSIST_OPERATION_NAME",
     "PERSIST_STATE_OPERATION_ID",
     "PERSIST_STATE_OPERATION_NAME",
     "PERSIST_STATE_OPERATION_VERSION",
+    "READ_DIRECTIONS",
+    "READ_OPERATION_ID",
+    "READ_OPERATION_NAME",
+    "READ_OPERATION_VERSION",
     "RESTORE_OPERATION_ID",
     "RESTORE_OPERATION_NAME",
     "RESTORE_STATE_OPERATION_ID",
@@ -4333,6 +4917,10 @@ __all__ = [
     "SIMILAR_VECTORS_OPERATION_VERSION",
     "CandidateMatch",
     "GraphOperationError",
+    "GraphReadEdge",
+    "GraphReadInputs",
+    "GraphReadNode",
+    "GraphReadResult",
     "GraphOperationRunner",
     "MapCandidatesInputs",
     "MapCandidatesResult",

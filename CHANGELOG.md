@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- Add `graph.read.v1`, the generic authorized graph read: explicit start ids,
+  optional bounded breadth-first expansion (`out`/`in`/`both`, depth `0..5`,
+  edge-kind filter, node and edge limits with an explicit `truncated` flag),
+  and the exact node/edge records read. It runs through the existing
+  `GraphOperationRunner` envelope (scope authorization before replay, optional
+  active-run binding, capability preflight for `query`/`subgraph`/`pagination`,
+  budget, append-before-effect journal, exact replay) and never mutates. Spec:
+  `docs/swe-standalone/19-graph-read.md`. Unblocks kajmund/research#234.
 - Correct the exact-cache reference L1 description from FIFO to LRU
   (`(last_access_ms, inserted_at_ms, key)`, already pinned by
   `test_hits_refresh_lru_eviction_order`) and state that the 10,000-hit warm
