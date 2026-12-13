@@ -270,16 +270,24 @@ class NodePattern:
     do not match.  ``traverse`` returns paths whose terminal node matches,
     ``paths`` requires matching *internal* nodes only, and ``subgraph``
     includes matching discovered nodes.
+
+    ``ids`` restricts matches to those node ids (empty means any id).  It is a
+    point-lookup filter for ``query_nodes`` and filters results elsewhere the
+    same way as ``kinds``; an adapter that queries a backend must apply it.
     """
 
     kinds: frozenset[str] = frozenset()
     properties: tuple[PropertyFilter, ...] = ()
+    ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "kinds", frozenset(_normalize_names(self.kinds, "kinds")))
         object.__setattr__(self, "properties", tuple(self.properties))
+        object.__setattr__(self, "ids", frozenset(_normalize_names(self.ids, "ids")))
 
     def matches(self, node: NodeRecord) -> bool:
+        if self.ids and node.node_id not in self.ids:
+            return False
         if self.kinds and not self.kinds.intersection(node.kinds):
             return False
         return all(item.matches(node.properties) for item in self.properties)
@@ -871,7 +879,11 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, PropertyFilter):
         return {"key": value.key, "op": value.op, "value": _jsonable(value.value)}
     if isinstance(value, NodePattern):
-        return {"kinds": sorted(value.kinds), "properties": [_jsonable(item) for item in value.properties]}
+        key = {"kinds": sorted(value.kinds), "properties": [_jsonable(item) for item in value.properties]}
+        if value.ids:
+            # Only present when used, so cursor signatures of id-free patterns are unchanged.
+            key["ids"] = sorted(value.ids)
+        return key
     if isinstance(value, EdgePattern):
         return {
             "kinds": sorted(value.kinds),

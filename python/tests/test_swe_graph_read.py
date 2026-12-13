@@ -202,7 +202,7 @@ async def test_point_read_returns_nodes_and_reports_missing_ids() -> None:
     assert value.edges == ()
     assert value.missing == ("ghost",)
     assert value.truncated is False
-    assert adapter.calls == ["subgraph"]
+    assert adapter.calls == ["query_nodes"]
 
 
 async def test_out_expansion_is_breadth_first_and_depth_bounded() -> None:
@@ -301,7 +301,7 @@ async def test_success_journals_ordered_events_and_never_mutates() -> None:
     assert result.budget_spent_milli == 7
     assert [call for call, _ in ledger.calls] == ["reserve", "settle"]
     assert "mutate" not in adapter.calls
-    assert "query_nodes" not in adapter.calls
+    assert "subgraph" not in adapter.calls
 
 
 async def test_replay_returns_the_recorded_result_without_adapter_calls() -> None:
@@ -369,7 +369,7 @@ async def test_graph_mismatch_is_refused_before_any_adapter_call() -> None:
     assert adapter.calls == []
 
 
-@pytest.mark.parametrize("capability", ["query", "subgraph", "pagination"])
+@pytest.mark.parametrize("capability", ["query", "pagination"])
 async def test_missing_capability_fails_closed_before_started(capability: str) -> None:
     boundary, adapter = await _graph(
         capabilities=replace(GraphCapabilities.full(), **{capability: False})
@@ -384,6 +384,41 @@ async def test_missing_capability_fails_closed_before_started(capability: str) -
     kinds = [event["kind"] for event in await journal.read(envelope.idempotency_key)]
     assert kinds == [EVENT_CAPABILITY_MISMATCH]
     assert adapter.calls == []
+
+
+async def test_runs_on_an_adapter_without_traverse_paths_or_subgraph() -> None:
+    """The Traverse host adapter advertises only query/mutate/pagination/snapshot."""
+
+    boundary, adapter = await _graph(
+        capabilities=GraphCapabilities(
+            query=True, mutate=True, snapshot=True, pagination=True
+        )
+    )
+    runner, _ = _runner(boundary)
+
+    value = _value(await runner.run(_read(("b",), max_depth=1, direction="both")))
+
+    assert [node.node_id for node in value.nodes] == ["b", "a", "c", "e"]
+    assert set(adapter.calls) == {"query_nodes", "query_edges"}
+
+
+async def test_an_adapter_that_ignores_the_id_filter_cannot_widen_the_result() -> None:
+    class IgnoresIds(CountingAdapter):
+        async def query_nodes(self, pattern: Any, **kwargs: Any) -> Any:
+            return await super().query_nodes(replace(pattern, ids=frozenset()), **kwargs)
+
+    adapter = IgnoresIds()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("research")
+    await boundary.mutate(
+        GraphMutation.upsert_node(NodeRecord(node_id="a")),
+        GraphMutation.upsert_node(NodeRecord(node_id="b")),
+    )
+    runner, _ = _runner(boundary)
+
+    value = _value(await runner.run(_read(("a",))))
+
+    assert [node.node_id for node in value.nodes] == ["a"]
 
 
 async def test_budget_is_required_on_both_sides_and_refusal_precedes_adapter() -> None:

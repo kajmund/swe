@@ -13,6 +13,7 @@ import shlex
 import socket
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -351,6 +352,33 @@ async def test_property_filters_map_to_cypher(server: TraverseServer) -> None:
     assert await ids(
         NodePattern(properties=(PropertyFilter("missing", "exists", False),))
     ) == ["doc", "place", "unit1", "unit2"]
+
+    assert await ids(NodePattern(ids=frozenset({"unit2", "doc", "ghost"}))) == [
+        "doc",
+        "unit2",
+    ]
+
+
+async def test_node_pattern_ids_compile_to_an_id_predicate() -> None:
+    """Server-free check that ``NodePattern.ids`` reaches the Cypher query."""
+
+    class RecordingClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def rows(self, cypher: str, parameters: Any = None, **_: Any) -> list[dict[str, Any]]:
+            self.calls.append((cypher, dict(parameters or {})))
+            return [{"id": "doc", "kinds": [], "properties": {}}]
+
+    client = RecordingClient()
+    adapter = TraverseGraphAdapter(client)  # type: ignore[arg-type]
+    await adapter.open("g")
+    page = await adapter.query_nodes(NodePattern(ids=frozenset({"doc", "b"})))
+
+    cypher, parameters = client.calls[-1]
+    assert "n.__swe_id IN $ids" in cypher.replace("`", "")
+    assert parameters["ids"] == ["b", "doc"]
+    assert [node.node_id for node in page.items] == ["doc"]
 
 
 async def test_capabilities_fail_closed_and_graphs_are_isolated(

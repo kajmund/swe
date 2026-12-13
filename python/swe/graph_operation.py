@@ -55,10 +55,11 @@ never enters SWE.
 ``graph.read.v1`` is the generic authorized read: explicit start ids, an
 optional bounded breadth-first expansion (``out``/``in``/``both``, depth
 ``0..5``, node and edge limits with an explicit ``truncated`` flag), and the
-exact node/edge records it saw.  It uses only ``GraphBoundary.subgraph`` for
-node lookup and ``GraphBoundary.query_edges`` for expansion, and carries the
-same authorization, budget, journal and replay envelope as every other
-operation here.  It never mutates.
+exact node/edge records it saw.  It uses only ``GraphBoundary.query_nodes``
+(with ``NodePattern.ids``) for node lookup and ``GraphBoundary.query_edges`` for
+expansion, so it runs on any adapter with ``query`` and ``pagination``.  It
+carries the same authorization, budget, journal and replay envelope as every
+other operation here and never mutates.
 
 The graph backend is always the merged :class:`swe.graph_boundary.GraphBoundary`.
 OverGraph and Traverse stay adapters supplied by the host; this module imports
@@ -4568,9 +4569,9 @@ class GraphOperationRunner:
         """Bounded breadth-first read from explicit start ids.
 
         Expansion uses only ``GraphBoundary.query_edges`` with endpoint-bound
-        ``EdgePattern`` values, so ``in`` and ``both`` work on any adapter with
-        the ``query`` capability.  Node records come from
-        :meth:`_nodes_by_id`.  Frontier nodes and their edges are visited in
+        ``EdgePattern`` values and node records come from ``query_nodes`` with
+        an id filter (:meth:`_nodes_by_id`), so every direction works on any
+        adapter with ``query`` and ``pagination``.  Frontier nodes and their edges are visited in
         sorted order, so the same graph and inputs always give the same
         result, including where ``limit``/``edge_limit`` truncate it.
         """
@@ -4647,38 +4648,33 @@ class GraphOperationRunner:
     async def _nodes_by_id(
         self, node_ids: Sequence[str]
     ) -> tuple[dict[str, NodeRecord], int]:
-        """Point lookup of node records through ``GraphBoundary.subgraph``.
+        """Point lookup of node records through ``GraphBoundary.query_nodes``.
 
-        Subgraph seeds are explicit anchors and are always discovered.  The
-        edge pattern is bound to a self-loop on the first id, which can never
-        reach a node that is not already a seed, so the call returns the
-        existing seeds and nothing else.  Unknown ids are simply absent.
+        ``NodePattern.ids`` restricts the query to the requested ids, so only
+        the ``query`` and ``pagination`` capabilities are needed.  The result
+        is filtered to the requested ids again as defence in depth: an adapter
+        that ignored the filter would page through extra nodes and hit
+        ``max_pages`` instead of returning a wrong answer.  Unknown ids are
+        simply absent.
         """
 
         ids = sorted(set(node_ids))
         if not ids:
             return {}, 0
         wanted = set(ids)
-        no_expansion = EdgePattern(source_id=ids[0], target_id=ids[0])
-        result = await self._boundary.subgraph(
-            ids, no_expansion, NodePattern(), max_depth=1, limit=MAX_LIMIT
-        )
-        nodes = list(result.nodes)
+        pattern = NodePattern(ids=frozenset(ids))
+        page = await self._boundary.query_nodes(pattern, limit=MAX_LIMIT)
+        nodes = list(page.items)
         pages = 1
-        while result.next_cursor is not None:
+        while page.next_cursor is not None:
             if pages >= self._max_pages:
                 raise OperationLimitError(
                     f"graph read exceeded {self._max_pages} node pages"
                 )
-            result = await self._boundary.subgraph(
-                ids,
-                no_expansion,
-                NodePattern(),
-                max_depth=1,
-                limit=MAX_LIMIT,
-                cursor=result.next_cursor,
+            page = await self._boundary.query_nodes(
+                pattern, limit=MAX_LIMIT, cursor=page.next_cursor
             )
-            nodes.extend(result.nodes)
+            nodes.extend(page.items)
             pages += 1
         return {node.node_id: node for node in nodes if node.node_id in wanted}, pages
 
@@ -4845,7 +4841,7 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
     ):
         return ("query", "pagination")
     if name == READ_OPERATION_NAME:
-        return ("query", "subgraph", "pagination")
+        return ("query", "pagination")
     if name == PERSIST_OPERATION_NAME:
         return ("snapshot",)
     if name == RESTORE_OPERATION_NAME:
