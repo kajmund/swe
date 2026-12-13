@@ -499,3 +499,38 @@ def test_core_does_not_import_a_graph_backend() -> None:
         if isinstance(node, ast.ImportFrom) and node.module
     )
     assert not roots.intersection({"overgraph", "traverse"})
+
+
+async def test_node_pattern_ids_is_a_point_lookup_filter() -> None:
+    adapter = InMemoryGraphAdapter()
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("g")
+    await boundary.mutate(
+        *[GraphMutation.upsert_node(_node(f"d{index}", "Document")) for index in range(4)]
+    )
+
+    page = await boundary.query_nodes(
+        NodePattern(ids=frozenset({"d3", "d1", "ghost"})), limit=1
+    )
+    assert [node.node_id for node in page.items] == ["d1"]
+    assert page.next_cursor is not None
+    rest = await boundary.query_nodes(
+        NodePattern(ids=frozenset({"d3", "d1", "ghost"})), limit=1, cursor=page.next_cursor
+    )
+    assert [node.node_id for node in rest.items] == ["d3"]
+    assert rest.next_cursor is None
+
+    # A cursor is bound to its id set.
+    with pytest.raises(GraphCursorError):
+        await boundary.query_nodes(
+            NodePattern(ids=frozenset({"d1", "d2"})), limit=1, cursor=page.next_cursor
+        )
+    # ``ids`` combines with the other filters; empty means any id.
+    assert NodePattern(ids=frozenset({"d1"}), kinds=frozenset({"Place"})).matches(
+        _node("d1", "Document")
+    ) is False
+    assert NodePattern().matches(_node("anything")) is True
+    with pytest.raises(GraphBoundaryError):
+        NodePattern(ids="d1")  # type: ignore[arg-type]
+    with pytest.raises(GraphBoundaryError):
+        NodePattern(ids=frozenset({""}))

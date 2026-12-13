@@ -39,10 +39,11 @@ requires `graph_id` and `start_ids`.
 
 ## 3. Semantics
 
-1. **Start lookup.** Start ids are resolved through `GraphBoundary.subgraph`
-   with the ids as seeds and an edge pattern bound to a self-loop on the first
-   id, so the call can only return existing seeds. A start id that does not
-   exist is listed in `missing`; that is a fact about the graph, not an error.
+1. **Start lookup.** Start ids are resolved through `GraphBoundary.query_nodes`
+   with `NodePattern(ids=...)`. The result is filtered to the requested ids
+   again, so an adapter that ignored the id filter pages into `max_pages`
+   instead of returning extra nodes. A start id that does not exist is listed
+   in `missing`; that is a fact about the graph, not an error.
 2. **Expansion.** For each level `1..max_depth`, every frontier node (in
    sorted order) is expanded with `GraphBoundary.query_edges` using an
    endpoint-bound `EdgePattern` (`source_id` for `out`, `target_id` for `in`,
@@ -56,8 +57,7 @@ requires `graph_id` and `start_ids`.
    deterministic.
 4. **Edges returned** are the edges traversed during expansion. Edges between
    two nodes that were both reached at the last level are not looked up.
-5. **Node records** for reached nodes are fetched with the same subgraph
-   lookup. An edge that points at a node the adapter cannot return fails
+5. **Node records** for reached nodes are fetched with the same id lookup. An edge that points at a node the adapter cannot return fails
    closed with `OperationAdapterError(cause="adapter_result")`; no partial
    result is recorded.
 
@@ -85,8 +85,12 @@ exact field sets.
 
 ## 5. Capability
 
-The operation requires `("query", "subgraph", "pagination")`, preflighted
-before `started`. A missing capability raises `OperationCapabilityError` and
+The operation requires `("query", "pagination")`, preflighted before
+`started`. It does not need `traverse`, `paths` or `subgraph`, so it runs on
+the Traverse host adapter, which advertises only query, mutate, pagination and
+snapshot. (v1 as first merged in swe#38 required `subgraph`; that refused every
+Traverse-backed graph and is corrected here without a version change, because
+no caller depended on it.) A missing capability raises `OperationCapabilityError` and
 the adapter is never called. There is no fallback to a full node scan.
 Each paginated call is bounded by the runner's `max_pages`
 (`OperationLimitError`).
@@ -109,7 +113,15 @@ with `OperationAuthorizationError` before any journal read or adapter call.
   `truncated`, `pages`), `result`, optional `budget_settled`, `completed`;
 - the budget needs both an envelope budget and a runner budget, or neither.
 
-## 7. Dependency boundary
+## 7. `NodePattern.ids`
+
+`NodePattern` has an `ids: frozenset[str]` inclusion filter (empty means any
+id). `InMemoryGraphAdapter` applies it through `NodePattern.matches`;
+`TraverseGraphAdapter.query_nodes` compiles it to `n.__swe_id IN $ids`. It is
+included in cursor signatures only when non-empty, so cursors of id-free
+patterns are unchanged. A third-party adapter must apply it in `query_nodes`.
+
+## 8. Dependency boundary
 
 `python/swe/graph_operation.py` imports no OverGraph, Traverse or Research
 module. Tests enforce this with an AST import scan.

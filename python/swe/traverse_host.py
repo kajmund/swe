@@ -275,13 +275,16 @@ def _canonical(value: Any) -> Any:
 
 
 def _node_pattern_key(pattern: NodePattern) -> dict[str, Any]:
-    return {
+    key: dict[str, Any] = {
         "kinds": sorted(pattern.kinds),
         "properties": [
             {"key": item.key, "op": item.op, "value": _canonical(item.value)}
             for item in pattern.properties
         ],
     }
+    if pattern.ids:
+        key["ids"] = sorted(pattern.ids)
+    return key
 
 
 def _edge_pattern_key(pattern: EdgePattern) -> dict[str, Any]:
@@ -810,6 +813,9 @@ class TraverseGraphAdapter:
         labels = _label_predicate("n", pattern.kinds)
         if labels is not None:
             where.append(labels)
+        if pattern.ids:
+            parameters["ids"] = sorted(pattern.ids)
+            where.append(f"{_property('n', _ID_KEY)} IN $ids")
         for index, item in enumerate(pattern.properties):
             where.append(_filter_clause("n", item, parameters, f"f{index}"))
         if cursor is not None:

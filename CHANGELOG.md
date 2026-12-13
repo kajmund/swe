@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- `graph.read.v1` no longer requires the `subgraph` capability: node records
+  are looked up with `query_nodes` and a new `NodePattern.ids` inclusion
+  filter, so the operation runs on the Traverse host adapter (query, mutate,
+  pagination, snapshot). `InMemoryGraphAdapter` applies `ids` via
+  `NodePattern.matches`; `TraverseGraphAdapter` compiles it to
+  `n.__swe_id IN $ids`. `ids` enters cursor signatures only when non-empty.
 - Add `graph.read.v1`, the generic authorized graph read: explicit start ids,
   optional bounded breadth-first expansion (`out`/`in`/`both`, depth `0..5`,
   edge-kind filter, node and edge limits with an explicit `truncated` flag),
