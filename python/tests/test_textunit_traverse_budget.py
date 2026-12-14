@@ -16,10 +16,22 @@ from typing import Any
 
 import pytest
 
-from swe.budget import BudgetExceeded, BudgetOutcome, BudgetRequest, RuntimeBudget
-from swe.graph_boundary import GraphBoundary
+from swe.budget import (
+    BudgetExceeded,
+    BudgetOutcome,
+    BudgetRequest,
+    BudgetStateError,
+    RuntimeBudget,
+)
+from swe.graph_boundary import GraphBoundary, InMemoryGraphAdapter
+from swe.graph_operation import RunStoreOperationJournal
 from swe.run_store import MemoryRunStore
-from swe.textunit import TextUnitRecord, TextUnitStore
+from swe.textunit import (
+    TextUnitNotFoundError,
+    TextUnitOperationTrace,
+    TextUnitRecord,
+    TextUnitStore,
+)
 from swe.traverse_host import TraverseGraphAdapter, TraverseServer, find_traverse_server
 
 RAW = "Hello world."
@@ -48,8 +60,11 @@ def _record(*, quote: str | None = None) -> TextUnitRecord:
 
 
 class _RecordingLedger:
-    def __init__(self, *, deny: bool = False) -> None:
+    def __init__(
+        self, *, deny: bool = False, settle_error: Exception | None = None
+    ) -> None:
         self.deny = deny
+        self.settle_error = settle_error
         self.next_id = 0
         self.reserved: list[dict[str, Any]] = []
         self.settled: list[dict[str, Any]] = []
@@ -63,6 +78,7 @@ class _RecordingLedger:
         self.next_id += 1
         self.reserved.append(
             {
+                "kind": "reserve",
                 "id": self.next_id,
                 "run_id": run_id,
                 "account": account,
@@ -73,8 +89,11 @@ class _RecordingLedger:
         return self.next_id
 
     def settle(self, *, reservation_id: int, spent_milli: int, key: str) -> None:
+        if self.settle_error is not None:
+            raise self.settle_error
         self.settled.append(
             {
+                "kind": "spend",
                 "id": reservation_id,
                 "spent_milli": spent_milli,
                 "key": key,
@@ -82,7 +101,7 @@ class _RecordingLedger:
         )
 
     def release(self, *, reservation_id: int, key: str) -> None:
-        self.released.append({"id": reservation_id, "key": key})
+        self.released.append({"kind": "release", "id": reservation_id, "key": key})
 
     def lookup(self, *, key: str) -> dict[str, Any] | None:
         return None
@@ -95,8 +114,11 @@ class _RecordingLedger:
 
 
 class _Policy:
-    def __init__(self, *, amount: int = 10) -> None:
+    def __init__(
+        self, *, amount: int = 10, settle_error: Exception | None = None
+    ) -> None:
         self.amount = amount
+        self.settle_error = settle_error
         self.reserved: list[BudgetRequest] = []
         self.settled: list[tuple[BudgetRequest, bool]] = []
 
@@ -106,16 +128,42 @@ class _Policy:
 
     def settle(self, request: BudgetRequest, outcome: BudgetOutcome) -> int:
         self.settled.append((request, bool(outcome.ok)))
+        if self.settle_error is not None:
+            raise self.settle_error
         return self.amount if outcome.ok else 0
 
 
 def _host_budget(
-    *, deny: bool = False, amount: int = 10
+    *,
+    deny: bool = False,
+    amount: int = 10,
+    ledger_settle_error: Exception | None = None,
+    policy_settle_error: Exception | None = None,
 ) -> tuple[RuntimeBudget, _RecordingLedger, _Policy]:
-    ledger = _RecordingLedger(deny=deny)
-    policy = _Policy(amount=amount)
+    ledger = _RecordingLedger(deny=deny, settle_error=ledger_settle_error)
+    policy = _Policy(amount=amount, settle_error=policy_settle_error)
     budget = RuntimeBudget(ledger, policy, account="host-textunit")
     return budget, ledger, policy
+
+
+class _CountingBoundary(GraphBoundary):
+    def __init__(self, adapter: Any) -> None:
+        super().__init__(adapter)
+        self.query_calls = 0
+        self.traverse_calls = 0
+
+    async def query_nodes(self, *args: Any, **kwargs: Any) -> Any:
+        self.query_calls += 1
+        return await super().query_nodes(*args, **kwargs)
+
+    async def traverse(self, *args: Any, **kwargs: Any) -> Any:
+        self.traverse_calls += 1
+        return await super().traverse(*args, **kwargs)
+
+
+class _FailingJournalRunStore(MemoryRunStore):
+    async def save_journal(self, run_id: str, events: Any) -> None:
+        raise RuntimeError("journal append failed")
 
 
 @pytest.fixture(scope="module")
@@ -199,11 +247,27 @@ def test_textunit_store_uses_host_runtime_budget_and_journal_on_real_traverse(
         assert len(ledger.settled) == 3
         assert all(row["spent_milli"] == 10 for row in ledger.settled)
         assert any("graph_operation" in key for key in host_store.journals)
+        assert [request.invocation_id for request in policy.reserved] == [
+            TextUnitStore.budget_invocation_id(
+                "textunit.materialize.v1", "host-run", "materialize-1"
+            ),
+            TextUnitStore.budget_invocation_id("textunit.query.v1", "host-run", "query-1"),
+            TextUnitStore.budget_invocation_id("textunit.assess.v1", "host-run", "assess-1"),
+        ]
         mapped = await store.map_units(
             ["tu_probe"], run_id="host-run", invocation_id="map-1"
         )
         assert mapped.value.mapping["tu_probe"] == ("tu_probe",)
         assert policy.reserved[-1].name == "graph.map_candidates.v1"
+        assert policy.reserved[-1].invocation_id == TextUnitStore.budget_invocation_id(
+            "graph.map_candidates.v1", "host-run", "map-1"
+        )
+        mapped_again = await store.map_units(
+            ["tu_probe"], run_id="host-run", invocation_id="map-1"
+        )
+        assert mapped_again.replayed is True
+        assert len(ledger.reserved) == 4
+        assert len(ledger.settled) == 4
 
     asyncio.run(run())
 
@@ -324,5 +388,366 @@ def test_host_budget_replay_does_not_reserve_settle_or_mutate_again(
         assert len(ledger.settled) == settled_before
         assert (await boundary.snapshot()).version == version
         assert list(host_store.journals["textunit:graph_operation"]) == journal_before
+
+    asyncio.run(run())
+
+
+def _legacy_properties(record: TextUnitRecord) -> dict[str, Any]:
+    return {
+        "unit_id": record.unit_id,
+        "source_uri": record.source_uri,
+        "document_version": record.document_version,
+        "content_sha256": record.content_sha256,
+        "raw_locator": record.raw_locator,
+        "raw_text_sha256": record.raw_text_sha256,
+        "quote": record.quote,
+        "normalization_version": record.normalization_version,
+        "normalized_locator": record.normalized_locator,
+        "coverage_sha256": record.coverage_sha256,
+        "parser_version": record.parser_version,
+        "structure": dict(record.structure),
+        "relations": [dict(item) for item in record.relations],
+    }
+
+
+def test_legacy_quote_none_journal_replays_without_digest_drift() -> None:
+    async def run() -> None:
+        record = _record(quote=None)
+        legacy_result = {
+            "document_version": record.document_version,
+            "document_length": len(RAW),
+            "decoded_length": len(RAW),
+            "units": [_legacy_properties(record)],
+        }
+        trace = TextUnitOperationTrace(
+            op="textunit.materialize.v1",
+            run_id="legacy-run",
+            invocation_id="materialize-1",
+            result=legacy_result,
+            units_materialized=True,
+            ledgers=("textunit:graph_operation",),
+        )
+        host_store = MemoryRunStore()
+        journal = RunStoreOperationJournal(host_store, "textunit")
+        await journal.append(
+            "legacy-run:materialize-1",
+            {
+                "op": "textunit.materialize.v1",
+                "run_id": "legacy-run",
+                "invocation_id": "materialize-1",
+                # Literal digest produced by the old properties() form with quote: null.
+                "input_digest": "d9d0874ceacabc288b97905c1c2c70a2a49581c59c2716ac0d18d7fae94db16e",
+                "result": legacy_result,
+                "trace": trace.to_dict(),
+            },
+        )
+        boundary = GraphBoundary(InMemoryGraphAdapter())
+        await boundary.open_graph("legacy")
+        store = TextUnitStore(
+            boundary=boundary,
+            graph_id="legacy",
+            run_store=host_store,
+        )
+        replayed = await store.materialize(
+            [record],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="legacy-run",
+            invocation_id="materialize-1",
+        )
+        assert replayed.replayed is True
+        assert [unit.unit_id for unit in replayed.units] == ["tu_probe"]
+        assert replayed.units[0].quote is None
+        assert (await boundary.snapshot()).version == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["policy", "ledger"])
+def test_failed_settlement_keeps_pending_and_replay_does_not_release(
+    traverse_server: TraverseServer, failure: str
+) -> None:
+    async def run() -> None:
+        graph_id = _graph_id()
+        boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await boundary.open_graph(graph_id)
+        host_store = MemoryRunStore()
+        if failure == "policy":
+            host_budget, ledger, policy = _host_budget(
+                amount=10, policy_settle_error=RuntimeError("settle failed")
+            )
+        else:
+            host_budget, ledger, policy = _host_budget(
+                amount=10, ledger_settle_error=RuntimeError("ledger settle boom")
+            )
+        store = TextUnitStore(
+            boundary=boundary,
+            graph_id=graph_id,
+            run_store=host_store,
+            runtime_budget=host_budget,
+        )
+        with pytest.raises(BudgetStateError):
+            await store.materialize(
+                [_record(quote=RAW)],
+                document_length=len(RAW),
+                source_bytes=RAW.encode(),
+                run_id="failed-settle-run",
+                invocation_id="materialize-1",
+            )
+        assert len(ledger.reserved) == 1
+        assert ledger.settled == []
+        assert ledger.released == []
+        assert [event["kind"] for event in ledger.events()] == ["reserve"]
+        assert len(host_budget.pending()) == 1
+        assert len(host_budget.unresolved()) == 1
+        assert policy.settled and policy.settled[-1][1] is True
+        snapshot = await boundary.snapshot()
+        assert [node.node_id for node in snapshot.nodes] == ["tu_probe"]
+        events = list(host_store.journals["textunit:graph_operation"])
+        assert len(events) == 1
+
+        # Replay returns the persisted result but never releases or re-settles
+        # the still-pending hold.
+        replayed = await store.materialize(
+            [_record(quote=RAW)],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="failed-settle-run",
+            invocation_id="materialize-1",
+        )
+        assert replayed.replayed is True
+        assert len(ledger.reserved) == 1
+        assert ledger.settled == []
+        assert ledger.released == []
+        assert len(host_budget.pending()) == 1
+        assert len(host_budget.unresolved()) == 1
+        assert list(host_store.journals["textunit:graph_operation"]) == events
+        assert (await boundary.snapshot()).version == snapshot.version
+        invocation_id = TextUnitStore.budget_invocation_id(
+            "textunit.materialize.v1", "failed-settle-run", "materialize-1"
+        )
+        assert host_budget.reservation_for(invocation_id) in host_budget.pending()
+        host_budget.reconcile_invocation(invocation_id, release=True)
+        assert host_budget.pending() == ()
+        assert len(ledger.released) == 1
+        assert len(ledger.settled) == 0
+
+    asyncio.run(run())
+
+
+def test_post_mutation_journal_failure_never_releases_reservation(
+    traverse_server: TraverseServer,
+) -> None:
+    async def run() -> None:
+        graph_id = _graph_id()
+        boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await boundary.open_graph(graph_id)
+        host_store = _FailingJournalRunStore()
+        host_budget, ledger, policy = _host_budget(amount=10)
+        store = TextUnitStore(
+            boundary=boundary,
+            graph_id=graph_id,
+            run_store=host_store,
+            runtime_budget=host_budget,
+        )
+        with pytest.raises(RuntimeError, match="journal append failed"):
+            await store.materialize(
+                [_record(quote=RAW)],
+                document_length=len(RAW),
+                source_bytes=RAW.encode(),
+                run_id="post-mutation-run",
+                invocation_id="materialize-1",
+            )
+        assert [node.node_id for node in (await boundary.snapshot()).nodes] == ["tu_probe"]
+        assert ledger.released == []
+        assert len(ledger.settled) == 1
+        assert ledger.settled[0]["spent_milli"] == 0
+        assert policy.settled and policy.settled[-1][1] is False
+        assert host_budget.pending() == ()
+
+    asyncio.run(run())
+
+
+def test_budget_denial_precedes_graph_io_for_query_assess_and_map(
+    traverse_server: TraverseServer,
+) -> None:
+    async def run() -> None:
+        graph_id = _graph_id()
+        boundary = _CountingBoundary(TraverseGraphAdapter(traverse_server.client))
+        await boundary.open_graph(graph_id)
+        # Seed one unit into the graph, then use a fresh store with an empty
+        # local cache so query/assess would otherwise reach the boundary.
+        seed = TextUnitStore(boundary=boundary, graph_id=graph_id)
+        await seed.materialize(
+            [_record(quote=RAW)],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="seed-run",
+            invocation_id="seed-materialize",
+        )
+        for operation in ("query", "assess"):
+            host_store = MemoryRunStore()
+            host_budget, ledger, policy = _host_budget(deny=True)
+            store = TextUnitStore(
+                boundary=boundary,
+                graph_id=graph_id,
+                run_store=host_store,
+                runtime_budget=host_budget,
+            )
+            before = boundary.query_calls
+            with pytest.raises(BudgetExceeded):
+                if operation == "query":
+                    await store.query(
+                        ["tu_probe"], run_id="deny-run", invocation_id="op-1"
+                    )
+                else:
+                    await store.assess(
+                        ["tu_probe"], run_id="deny-run", invocation_id="op-1"
+                    )
+            assert boundary.query_calls == before
+            assert policy.reserved
+            assert ledger.events() == []
+            assert dict(host_store.journals) == {}
+            assert store.journal == ()
+            assert host_budget.pending() == ()
+
+        host_store = MemoryRunStore()
+        host_budget, ledger, policy = _host_budget(deny=True)
+        store = TextUnitStore(
+            boundary=boundary,
+            graph_id=graph_id,
+            run_store=host_store,
+            runtime_budget=host_budget,
+        )
+        before = boundary.query_calls
+        with pytest.raises(BudgetExceeded):
+            await store.map_units(
+                ["tu_probe"], run_id="deny-run", invocation_id="map-1"
+            )
+        assert boundary.query_calls == before
+        assert ledger.events() == []
+        assert host_budget.pending() == ()
+
+    asyncio.run(run())
+
+
+def test_budget_denial_precedes_traverse_io() -> None:
+    async def run() -> None:
+        graph_id = _graph_id()
+        boundary = _CountingBoundary(InMemoryGraphAdapter())
+        await boundary.open_graph(graph_id)
+        seed = TextUnitStore(boundary=boundary, graph_id=graph_id)
+        await seed.materialize(
+            [_record(quote=RAW)],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="seed-run",
+            invocation_id="seed-materialize",
+        )
+        host_store = MemoryRunStore()
+        host_budget, ledger, policy = _host_budget(deny=True)
+        store = TextUnitStore(
+            boundary=boundary,
+            graph_id=graph_id,
+            run_store=host_store,
+            runtime_budget=host_budget,
+        )
+        before = boundary.traverse_calls
+        with pytest.raises(BudgetExceeded):
+            await store.traverse(
+                ["tu_probe"], run_id="deny-run", invocation_id="traverse-1"
+            )
+        assert boundary.traverse_calls == before
+        assert policy.reserved
+        assert ledger.events() == []
+        assert host_budget.pending() == ()
+
+    asyncio.run(run())
+
+
+def test_assess_missing_unit_releases_without_journal(
+    traverse_server: TraverseServer,
+) -> None:
+    async def run() -> None:
+        graph_id = _graph_id()
+        boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await boundary.open_graph(graph_id)
+        host_store = MemoryRunStore()
+        host_budget, ledger, policy = _host_budget(amount=10)
+        store = TextUnitStore(
+            boundary=boundary,
+            graph_id=graph_id,
+            run_store=host_store,
+            runtime_budget=host_budget,
+        )
+        with pytest.raises(TextUnitNotFoundError):
+            await store.assess(
+                ["missing"], run_id="missing-run", invocation_id="assess-1"
+            )
+        assert policy.reserved
+        assert len(ledger.reserved) == 1
+        assert len(ledger.released) == 1
+        assert ledger.settled == []
+        assert host_budget.pending() == ()
+        assert store.journal == ()
+        assert dict(host_store.journals) == {}
+
+    asyncio.run(run())
+
+
+def test_runtime_budget_restore_reconciles_pending_textunit_hold_after_crash(
+    traverse_server: TraverseServer,
+) -> None:
+    pytest.importorskip("swe_budget")
+    from swe.budget import NativeBudgetLedger
+
+    async def run() -> None:
+        graph_id = _graph_id()
+        boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await boundary.open_graph(graph_id)
+        run_id = "crash-run"
+        ledger = NativeBudgetLedger()
+        ledger.allocate(
+            run_id=run_id,
+            account="host-textunit",
+            amount_milli=1_000,
+            key="crash-run:alloc",
+        )
+        budget = RuntimeBudget(
+            ledger,
+            _Policy(amount=10, settle_error=RuntimeError("settle failed")),
+            account="host-textunit",
+        )
+        store = TextUnitStore(
+            boundary=boundary,
+            graph_id=graph_id,
+            run_store=MemoryRunStore(),
+            runtime_budget=budget,
+        )
+        with pytest.raises(BudgetStateError):
+            await store.materialize(
+                [_record(quote=RAW)],
+                document_length=len(RAW),
+                source_bytes=RAW.encode(),
+                run_id=run_id,
+                invocation_id="materialize-1",
+            )
+        invocation_id = TextUnitStore.budget_invocation_id(
+            "textunit.materialize.v1", run_id, "materialize-1"
+        )
+        assert [item.request.invocation_id for item in budget.pending()] == [invocation_id]
+
+        # Simulate a fresh process restoring the host ledger event log.
+        replayed_ledger = NativeBudgetLedger.replay(ledger.events())
+        restored_budget = RuntimeBudget(
+            replayed_ledger, _Policy(amount=10), account="host-textunit"
+        )
+        assert restored_budget.restore(run_id=run_id) == 1
+        assert [item.request.invocation_id for item in restored_budget.pending()] == [
+            invocation_id
+        ]
+        restored_budget.reconcile_invocation(invocation_id, release=True)
+        assert restored_budget.pending() == ()
+        assert restored_budget.unresolved() == ()
 
     asyncio.run(run())
