@@ -244,6 +244,7 @@ class TextUnitStore:
         boundary: GraphBoundary | None = None,
         graph_id: str = "textunits",
         run_store: Any | None = None,
+        runtime_budget: RuntimeBudget | None = None,
     ) -> None:
         self.boundary = boundary or GraphBoundary(InMemoryGraphAdapter())
         self.graph_id = graph_id
@@ -252,8 +253,12 @@ class TextUnitStore:
         self._last_trace: TextUnitOperationTrace | None = None
         self._journal: list[dict[str, Any]] = []
         self._run_store = run_store if run_store is not None else MemoryRunStore()
-        self._ledger = _MemoryLedger()
-        self._runtime_budget = RuntimeBudget(self._ledger, _FixedPolicy(), account="textunit")
+        self._runtime_budget = (
+            runtime_budget
+            if runtime_budget is not None
+            else RuntimeBudget(_MemoryLedger(), _FixedPolicy(), account="textunit")
+        )
+        self._ledger = self._runtime_budget.ledger
 
     async def open(self) -> None:
         await self.boundary.open_graph(self.graph_id)
@@ -487,7 +492,7 @@ class TextUnitStore:
             auth_scope="textunit",
             run_id=run_id,
             invocation_id=invocation_id,
-            budget=OperationBudget(account="textunit"),
+            budget=OperationBudget(account=self._runtime_budget.account),
         )
         return await runner.run(envelope)
 
