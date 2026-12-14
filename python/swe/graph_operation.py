@@ -78,6 +78,8 @@ changes the operation's journal or budget state.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import math
 import re
 from collections.abc import Collection, Mapping, Sequence
@@ -93,7 +95,7 @@ from swe.budget import (
     BudgetReservation,
     RuntimeBudget,
 )
-from swe.canonicalize import canonicalize, sha256_hex
+from swe.canonicalize import canonical_json_bytes, canonicalize, sha256_hex
 from swe.graph_boundary import (
     MAX_LIMIT,
     EdgePattern,
@@ -110,6 +112,7 @@ from swe.graph_state import (
     BACKEND_A1,
     BACKEND_A2,
     ArtifactDraft,
+    ArtifactStore,
     ContentAddressedStateStore,
     GraphStateRejected,
     PreparedRestore,
@@ -153,6 +156,12 @@ PERSIST_STATE_OPERATION_ID = "graph.persist_state.v1"
 RESTORE_STATE_OPERATION_NAME = "graph.restore_state"
 RESTORE_STATE_OPERATION_VERSION = 1
 RESTORE_STATE_OPERATION_ID = "graph.restore_state.v1"
+PERSIST_STATE_V2_OPERATION_NAME = "graph.persist_state.v2"
+PERSIST_STATE_V2_OPERATION_VERSION = 2
+PERSIST_STATE_V2_OPERATION_ID = "graph.persist_state.v2"
+RESTORE_STATE_V2_OPERATION_NAME = "graph.restore_state.v2"
+RESTORE_STATE_V2_OPERATION_VERSION = 2
+RESTORE_STATE_V2_OPERATION_ID = "graph.restore_state.v2"
 MERGE_COLLECTIONS_OPERATION_NAME = "graph.merge_collections"
 MERGE_COLLECTIONS_OPERATION_VERSION = 1
 MERGE_COLLECTIONS_OPERATION_ID = "graph.merge_collections.v1"
@@ -175,6 +184,8 @@ _IMPLEMENTED_VERSIONS = {
     MERGE_OPERATION_NAME: 1,
     PERSIST_STATE_OPERATION_NAME: PERSIST_STATE_OPERATION_VERSION,
     RESTORE_STATE_OPERATION_NAME: RESTORE_STATE_OPERATION_VERSION,
+    PERSIST_STATE_V2_OPERATION_NAME: PERSIST_STATE_V2_OPERATION_VERSION,
+    RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_VERSION,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
     READ_OPERATION_NAME: READ_OPERATION_VERSION,
 }
@@ -191,6 +202,8 @@ _OPERATION_IDS = {
     MERGE_OPERATION_NAME: MERGE_OPERATION_ID,
     PERSIST_STATE_OPERATION_NAME: PERSIST_STATE_OPERATION_ID,
     RESTORE_STATE_OPERATION_NAME: RESTORE_STATE_OPERATION_ID,
+    PERSIST_STATE_V2_OPERATION_NAME: PERSIST_STATE_V2_OPERATION_ID,
+    RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_NAME: READ_OPERATION_ID,
 }
@@ -202,6 +215,8 @@ _CAPABILITY_STATE_OPERATION_NAMES = frozenset(
     {
         PERSIST_STATE_OPERATION_NAME,
         RESTORE_STATE_OPERATION_NAME,
+        PERSIST_STATE_V2_OPERATION_NAME,
+        RESTORE_STATE_V2_OPERATION_NAME,
         MERGE_COLLECTIONS_OPERATION_NAME,
     }
 )
@@ -209,8 +224,13 @@ _CAPABILITY_STATE_OPERATION_IDS = frozenset(
     {
         PERSIST_STATE_OPERATION_ID,
         RESTORE_STATE_OPERATION_ID,
+        PERSIST_STATE_V2_OPERATION_ID,
+        RESTORE_STATE_V2_OPERATION_ID,
         MERGE_COLLECTIONS_OPERATION_ID,
     }
+)
+_STATE_REFERENCE_OPERATION_IDS = frozenset(
+    {PERSIST_STATE_V2_OPERATION_ID, RESTORE_STATE_V2_OPERATION_ID}
 )
 
 #: Every operation id this module implements, in stable order.  The first is
@@ -225,6 +245,8 @@ SUPPORTED_OPERATION_IDS = (
     MERGE_OPERATION_ID,
     PERSIST_STATE_OPERATION_ID,
     RESTORE_STATE_OPERATION_ID,
+    PERSIST_STATE_V2_OPERATION_ID,
+    RESTORE_STATE_V2_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_ID,
 )
@@ -241,6 +263,10 @@ _STATE_NODE_FIELDS = frozenset({"id", "kinds", "properties"})
 _STATE_EDGE_FIELDS = frozenset({"id", "source", "target", "kind", "properties"})
 _PERSIST_INPUT_FIELDS = frozenset({"graph_id"})
 _RESTORE_INPUT_FIELDS = frozenset({"graph_id", "digest", "artifact", "backend"})
+_RESTORE_V2_INPUT_FIELDS = frozenset({"graph_id", "reference", "backend"})
+_REFERENCE_FIELDS = frozenset(
+    {"format", "version", "graph_id", "digest", "artifact_sha256", "size_bytes"}
+)
 _MERGE_INPUT_FIELDS = frozenset(
     {"graph_id", "question_id", "need_id", "policy", "bases"}
 )
@@ -267,6 +293,7 @@ EVENT_BUDGET_FAILED = "budget_failed"
 EVENT_STARTED = "started"
 EVENT_ADAPTER_COMPLETED = "adapter_completed"
 EVENT_ADAPTER_FAILED = "adapter_failed"
+EVENT_ARTIFACT_STORE_FAILED = "artifact_store_failed"
 EVENT_CAPABILITY_MISMATCH = "capability_mismatch"
 EVENT_INPUT_REJECTED = "input_rejected"
 EVENT_CANCELLED = "cancelled"
@@ -526,6 +553,20 @@ class OperationAdapterError(GraphOperationError):
         cause: str = "adapter_result",
     ) -> None:
         super().__init__(message, kind="adapter", path=path)
+        self.cause = cause
+
+
+class OperationArtifactError(GraphOperationError):
+    """A host artifact store or stored artifact reference failed closed."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "artifact_store",
+        cause: str = "artifact_store_error",
+    ) -> None:
+        super().__init__(message, kind="artifact", path=path)
         self.cause = cause
 
 
@@ -1095,6 +1136,144 @@ class RestoreStateInputs:
 
 
 @dataclass(frozen=True, slots=True)
+class GraphStateArtifactReference:
+    """Versioned reference to one canonical ``swe.graph.state`` artifact.
+
+    ``graph_id`` names the source artifact graph id. A restore input carries
+    the destination graph id separately and preserves v1 graph_id semantics.
+    ``digest`` is the canonical content digest; ``artifact_sha256`` is the
+    digest of the canonical artifact bytes and is the host store key.
+    """
+
+    format: str
+    version: int
+    graph_id: str
+    digest: str
+    artifact_sha256: str
+    size_bytes: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "format", _require_text(self.format, "reference.format")
+        )
+        if self.format != STATE_FORMAT:
+            raise OperationInputError(
+                f"reference format must be {STATE_FORMAT!r}",
+                path="reference.format",
+            )
+        if isinstance(self.version, bool) or self.version != STATE_VERSION:
+            raise OperationInputError(
+                f"reference version must be {STATE_VERSION}",
+                path="reference.version",
+            )
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "reference.graph_id")
+        )
+        object.__setattr__(
+            self, "digest", _require_digest(self.digest, "reference.digest")
+        )
+        object.__setattr__(
+            self,
+            "artifact_sha256",
+            _require_digest(self.artifact_sha256, "reference.artifact_sha256"),
+        )
+        _require_int(self.size_bytes, "reference.size_bytes", minimum=0)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "format": self.format,
+            "version": self.version,
+            "graph_id": self.graph_id,
+            "digest": self.digest,
+            "artifact_sha256": self.artifact_sha256,
+            "size_bytes": self.size_bytes,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> GraphStateArtifactReference:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("reference must be a mapping", path="reference")
+        unknown = set(value) - _REFERENCE_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"reference has unknown fields: {sorted(unknown)}",
+                path="reference",
+            )
+        missing = _REFERENCE_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"reference is missing fields: {sorted(missing)}",
+                path="reference",
+            )
+        return cls(
+            format=value["format"],  # type: ignore[arg-type]
+            version=value["version"],  # type: ignore[arg-type]
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            digest=value["digest"],  # type: ignore[arg-type]
+            artifact_sha256=value["artifact_sha256"],  # type: ignore[arg-type]
+            size_bytes=value["size_bytes"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreStateV2Inputs:
+    """Inputs for ``graph.restore_state.v2``: destination graph + reference.
+
+    No inline artifact or path is accepted. The host-injected artifact store
+    resolves the reference and the canonical artifact is verified before any
+    boundary mutation.
+    """
+
+    graph_id: str
+    reference: GraphStateArtifactReference
+    backend: str = "A2"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        reference = self.reference
+        if isinstance(reference, Mapping):
+            reference = GraphStateArtifactReference.from_json(reference)
+        if not isinstance(reference, GraphStateArtifactReference):
+            raise OperationInputError(
+                "reference must be a GraphStateArtifactReference or mapping",
+                path="reference",
+            )
+        object.__setattr__(self, "reference", reference)
+        object.__setattr__(
+            self, "backend", _require_text(self.backend, "backend")
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "reference": self.reference.to_json(),
+            "backend": self.backend,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> RestoreStateV2Inputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _RESTORE_V2_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "reference"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            reference=GraphStateArtifactReference.from_json(value["reference"]),
+            backend=value.get("backend", "A2"),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MergeBasis:
     """One persisted state envelope offered to a merge, with its digest."""
 
@@ -1368,6 +1547,161 @@ class RestoreStateResult:
 
 
 @dataclass(frozen=True, slots=True)
+class PersistStateV2Result:
+    """Reference to one persisted canonical artifact; never the artifact payload."""
+
+    graph_id: str
+    reference: GraphStateArtifactReference
+    node_count: int
+    edge_count: int
+    state_version: int = STATE_VERSION
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        reference = self.reference
+        if isinstance(reference, Mapping):
+            reference = GraphStateArtifactReference.from_json(reference)
+        if not isinstance(reference, GraphStateArtifactReference):
+            raise OperationInputError(
+                "reference must be a GraphStateArtifactReference or mapping",
+                path="reference",
+            )
+        if reference.graph_id != self.graph_id:
+            raise OperationInputError(
+                "reference graph does not match the persisted graph",
+                path="reference.graph_id",
+            )
+        object.__setattr__(self, "reference", reference)
+        _require_int(self.node_count, "node_count", minimum=0)
+        _require_int(self.edge_count, "edge_count", minimum=0)
+        if self.state_version != STATE_VERSION:
+            raise OperationInputError(
+                f"state_version must be {STATE_VERSION}", path="state_version"
+            )
+
+    @property
+    def digest(self) -> str:
+        return self.reference.digest
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "reference": self.reference.to_json(),
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "state_version": self.state_version,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> PersistStateV2Result:
+        fields = {
+            "graph_id",
+            "reference",
+            "node_count",
+            "edge_count",
+            "state_version",
+        }
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - fields
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = fields - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            reference=GraphStateArtifactReference.from_json(value["reference"]),
+            node_count=value["node_count"],  # type: ignore[arg-type]
+            edge_count=value["edge_count"],  # type: ignore[arg-type]
+            state_version=value["state_version"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreStateV2Result:
+    """Destination graph, source reference and applied restore counts."""
+
+    graph_id: str
+    reference: GraphStateArtifactReference
+    applied: int
+    node_count: int
+    edge_count: int
+    backend: str = "A2"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        reference = self.reference
+        if isinstance(reference, Mapping):
+            reference = GraphStateArtifactReference.from_json(reference)
+        if not isinstance(reference, GraphStateArtifactReference):
+            raise OperationInputError(
+                "reference must be a GraphStateArtifactReference or mapping",
+                path="reference",
+            )
+        object.__setattr__(self, "reference", reference)
+        _require_int(self.applied, "applied", minimum=0)
+        _require_int(self.node_count, "node_count", minimum=0)
+        _require_int(self.edge_count, "edge_count", minimum=0)
+        object.__setattr__(
+            self, "backend", _require_text(self.backend, "backend")
+        )
+
+    @property
+    def digest(self) -> str:
+        return self.reference.digest
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "reference": self.reference.to_json(),
+            "applied": self.applied,
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "backend": self.backend,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> RestoreStateV2Result:
+        fields = {
+            "graph_id",
+            "reference",
+            "applied",
+            "node_count",
+            "edge_count",
+            "backend",
+        }
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - fields
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = fields - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            reference=GraphStateArtifactReference.from_json(value["reference"]),
+            applied=value["applied"],  # type: ignore[arg-type]
+            node_count=value["node_count"],  # type: ignore[arg-type]
+            edge_count=value["edge_count"],  # type: ignore[arg-type]
+            backend=value["backend"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MergeCollectionsResult:
     """Deterministic merged content digest and counts."""
 
@@ -1483,6 +1817,102 @@ def _state_artifact(
         "digest": sha256_hex(content),
         "nodes": content["nodes"],
         "edges": content["edges"],
+    }
+
+
+def _raw_json_value(value: object, field_name: str) -> Any:
+    """Copy a JSON value without NFC/CR/LF string normalization.
+
+    v2 artifact bytes preserve graph, node and edge identities, kinds and
+    property values exactly. The v1 content digest formula is unchanged.
+    """
+
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise OperationInputError(
+                f"{field_name} must contain only finite numbers", path=field_name
+            )
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        copied: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise OperationInputError(
+                    f"{field_name} keys must be strings", path=field_name
+                )
+            copied[key] = _raw_json_value(item, field_name)
+        return copied
+    if isinstance(value, (list, tuple)):
+        return [_raw_json_value(item, field_name) for item in value]
+    raise OperationInputError(
+        f"{field_name} has unsupported type {type(value).__name__}",
+        path=field_name,
+    )
+
+
+def _lossless_json_bytes(value: object) -> bytes:
+    """Deterministic lossless JSON bytes for v2 artifacts.
+
+    Key order and separators are deterministic, but strings are never NFC or
+    CR/LF normalized. This intentionally differs from canonical_json_bytes for
+    stored artifact bytes while artifact["digest"] keeps the unchanged v1
+    content digest formula.
+    """
+
+    try:
+        copied = _raw_json_value(value, "artifact")
+        text = json.dumps(
+            copied,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return text.encode("utf-8")
+    except OperationInputError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - serialization fails closed
+        raise OperationInputError(
+            f"artifact is not deterministic lossless JSON: {exc}", path="artifact"
+        ) from exc
+
+
+def _raw_state_node_dict(node: NodeRecord) -> dict[str, Any]:
+    return {
+        "id": node.node_id,
+        "kinds": list(node.kinds),
+        "properties": _raw_json_value(dict(node.properties), "artifact.nodes.properties"),
+    }
+
+
+def _raw_state_edge_dict(edge: EdgeRecord) -> dict[str, Any]:
+    return {
+        "id": edge.edge_id,
+        "source": edge.source_id,
+        "target": edge.target_id,
+        "kind": edge.kind,
+        "properties": _raw_json_value(dict(edge.properties), "artifact.edges.properties"),
+    }
+
+
+def _state_artifact_lossless(
+    graph_id: str, nodes: Sequence[NodeRecord], edges: Sequence[EdgeRecord]
+) -> dict[str, Any]:
+    node_rows = sorted((_raw_state_node_dict(node) for node in nodes), key=lambda d: d["id"])
+    edge_rows = sorted((_raw_state_edge_dict(edge) for edge in edges), key=lambda d: d["id"])
+    return {
+        "format": STATE_FORMAT,
+        "version": STATE_VERSION,
+        "graph_id": graph_id,
+        "digest": _state_digest(nodes, edges),
+        "nodes": node_rows,
+        "edges": edge_rows,
     }
 
 
@@ -1680,6 +2110,12 @@ _OPERATION_SPECS: dict[str, _OperationSpec] = {
     ),
     RESTORE_STATE_OPERATION_ID: _OperationSpec(
         RestoreStateInputs, RestoreStateResult, ("mutate",)
+    ),
+    PERSIST_STATE_V2_OPERATION_ID: _OperationSpec(
+        PersistStateInputs, PersistStateV2Result, ("query", "pagination")
+    ),
+    RESTORE_STATE_V2_OPERATION_ID: _OperationSpec(
+        RestoreStateV2Inputs, RestoreStateV2Result, ("mutate",)
     ),
     MERGE_COLLECTIONS_OPERATION_ID: _OperationSpec(
         MergeCollectionsInputs, MergeCollectionsResult, ("mutate",)
@@ -2755,6 +3191,7 @@ class OperationEnvelope:
         | StateOperationInputs
         | PersistStateInputs
         | RestoreStateInputs
+        | RestoreStateV2Inputs
         | MergeCollectionsInputs
     )
     auth_scope: str
@@ -2840,7 +3277,10 @@ class OperationEnvelope:
             if isinstance(inputs, GraphReadInputs):
                 return inputs.to_json()
             return GraphReadInputs.from_json(inputs).to_json()
-        if self.name == PERSIST_STATE_OPERATION_NAME:
+        if self.name in {
+            PERSIST_STATE_OPERATION_NAME,
+            PERSIST_STATE_V2_OPERATION_NAME,
+        }:
             inputs = self.inputs
             if isinstance(inputs, PersistStateInputs):
                 return inputs.to_json()
@@ -2850,6 +3290,11 @@ class OperationEnvelope:
             if isinstance(inputs, RestoreStateInputs):
                 return inputs.to_json()
             return RestoreStateInputs.from_json(inputs).to_json()
+        if self.name == RESTORE_STATE_V2_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, RestoreStateV2Inputs):
+                return inputs.to_json()
+            return RestoreStateV2Inputs.from_json(inputs).to_json()
         if self.name == MERGE_COLLECTIONS_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, MergeCollectionsInputs):
@@ -2875,6 +3320,7 @@ class OperationEnvelope:
         | StateOperationInputs
         | PersistStateInputs
         | RestoreStateInputs
+        | RestoreStateV2Inputs
         | MergeCollectionsInputs
     ):
         if self.name == OPERATION_NAME:
@@ -2902,7 +3348,10 @@ class OperationEnvelope:
             if isinstance(inputs, GraphReadInputs):
                 return inputs
             return GraphReadInputs.from_json(thaw_json(inputs))
-        if self.name == PERSIST_STATE_OPERATION_NAME:
+        if self.name in {
+            PERSIST_STATE_OPERATION_NAME,
+            PERSIST_STATE_V2_OPERATION_NAME,
+        }:
             inputs = self.inputs
             if isinstance(inputs, PersistStateInputs):
                 return inputs
@@ -2912,6 +3361,11 @@ class OperationEnvelope:
             if isinstance(inputs, RestoreStateInputs):
                 return inputs
             return RestoreStateInputs.from_json(thaw_json(inputs))
+        if self.name == RESTORE_STATE_V2_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, RestoreStateV2Inputs):
+                return inputs
+            return RestoreStateV2Inputs.from_json(thaw_json(inputs))
         if self.name == MERGE_COLLECTIONS_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, MergeCollectionsInputs):
@@ -3231,6 +3685,50 @@ class OperationEnvelope:
         )
 
     @classmethod
+    def graph_persist_state_v2(
+        cls,
+        inputs: PersistStateInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=PERSIST_STATE_V2_OPERATION_NAME,
+            version=PERSIST_STATE_V2_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
+    @classmethod
+    def graph_restore_state_v2(
+        cls,
+        inputs: RestoreStateV2Inputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=RESTORE_STATE_V2_OPERATION_NAME,
+            version=RESTORE_STATE_V2_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
+    @classmethod
     def graph_merge_collections(
         cls,
         inputs: MergeCollectionsInputs | Mapping[str, Any],
@@ -3471,6 +3969,8 @@ class OperationResult:
         | StateOperationValue
         | PersistStateResult
         | RestoreStateResult
+        | PersistStateV2Result
+        | RestoreStateV2Result
         | MergeCollectionsResult
     )
     events: tuple[OperationEvent, ...]
@@ -3511,6 +4011,7 @@ class GraphOperationRunner:
         events: OperationEventSink | None = None,
         max_pages: int = 100,
         active_run_id: str | None = None,
+        artifact_store: ArtifactStore | None = None,
     ) -> None:
         if not isinstance(boundary, GraphBoundary):
             raise TypeError("boundary must be a GraphBoundary")
@@ -3539,6 +4040,9 @@ class GraphOperationRunner:
             None if active_run_id is None else _require_text(active_run_id, "run_id")
         )
         self.state_store = ContentAddressedStateStore()
+        # Optional host-injected durable artifact store for v2 state
+        # operations. There is no implicit in-memory fallback for v2.
+        self.artifact_store = artifact_store
         # Sink failures are observability loss, not operation failures.
         self._sink_errors: list[tuple[OperationEvent, BaseException]] = []
 
@@ -3712,6 +4216,25 @@ class GraphOperationRunner:
                     ),
                 )
                 raise adapter_error
+
+        if envelope.operation in _STATE_REFERENCE_OPERATION_IDS:
+            store_error = self._invalid_artifact_store(envelope.operation)
+            if store_error is not None:
+                await self._append(
+                    key,
+                    self._event(
+                        len(recorded_events),
+                        EVENT_ARTIFACT_STORE_FAILED,
+                        envelope,
+                        ok=False,
+                        error=str(store_error),
+                        metadata={
+                            "cause": store_error.cause,
+                            "input_digest": envelope.input_digest,
+                        },
+                    ),
+                )
+                raise store_error
 
         # Capabilities are required before ``started`` so a refusal cannot burn a key.
         for capability in _required_capabilities(envelope.name):
@@ -3898,6 +4421,16 @@ class GraphOperationRunner:
                 raise OperationCapabilityError(
                     exc.capability, adapter=exc.adapter
                 ) from exc
+            except OperationArtifactError as exc:
+                await record(
+                    EVENT_ARTIFACT_STORE_FAILED,
+                    ok=False,
+                    error=_describe(exc),
+                    metadata={"cause": exc.cause},
+                )
+                await self._settle_failure(reservation, exc)
+                settled = True
+                raise
             except Exception as exc:
                 await record(
                     EVENT_ADAPTER_FAILED, ok=False, error=_describe(exc)
@@ -4112,6 +4645,27 @@ class GraphOperationRunner:
                     )
         return None
 
+    def _invalid_artifact_store(self, operation: str) -> OperationArtifactError | None:
+        """Return a named-cause error when the v2 host artifact store is unusable."""
+
+        store = self.artifact_store
+        if store is None:
+            return OperationArtifactError(
+                f"artifact_store_absent: no host artifact store is injected for {operation}",
+                path="artifact_store",
+                cause="artifact_store_absent",
+            )
+        if not callable(getattr(store, "put_if_absent", None)) or not callable(
+            getattr(store, "get", None)
+        ):
+            return OperationArtifactError(
+                "artifact_store_invalid: artifact store must expose async "
+                "put_if_absent(digest, payload) and get(digest)",
+                path="artifact_store",
+                cause="artifact_store_invalid",
+            )
+        return None
+
     async def _dispatch(
         self,
         envelope: OperationEnvelope,
@@ -4125,6 +4679,8 @@ class GraphOperationRunner:
         | StateOperationValue
         | PersistStateResult
         | RestoreStateResult
+        | PersistStateV2Result
+        | RestoreStateV2Result
         | MergeCollectionsResult
     ):
         parsed = envelope.parsed_inputs
@@ -4156,6 +4712,14 @@ class GraphOperationRunner:
             if not isinstance(parsed, RestoreStateInputs):
                 raise OperationInputError("format", path="inputs")
             return await self._restore_state(parsed)
+        if envelope.name == PERSIST_STATE_V2_OPERATION_NAME:
+            if not isinstance(parsed, PersistStateInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._persist_state_v2(parsed)
+        if envelope.name == RESTORE_STATE_V2_OPERATION_NAME:
+            if not isinstance(parsed, RestoreStateV2Inputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._restore_state_v2(parsed)
         if envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
             if not isinstance(parsed, MergeCollectionsInputs):
                 raise OperationInputError("format", path="inputs")
@@ -4331,6 +4895,174 @@ class GraphOperationRunner:
         return RestoreStateResult(
             graph_id=inputs.graph_id,
             digest=digest,
+            applied=applied,
+            node_count=len(nodes),
+            edge_count=len(edges),
+            backend=inputs.backend,
+        )
+
+    async def _persist_state_v2(
+        self, inputs: PersistStateInputs
+    ) -> PersistStateV2Result:
+        store = self.artifact_store
+        if store is None:
+            raise OperationArtifactError(
+                "artifact_store_absent: no host artifact store is injected",
+                path="artifact_store",
+                cause="artifact_store_absent",
+            )
+        nodes = await self._collect_nodes()
+        edges = await self._collect_edges()
+        try:
+            artifact = _state_artifact_lossless(inputs.graph_id, nodes, edges)
+            raw = _lossless_json_bytes(artifact)
+        except OperationInputError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - serialization fails closed
+            raise OperationInputError(
+                f"artifact is not deterministic lossless JSON: {exc}",
+                path="artifact",
+            ) from exc
+        artifact_sha256 = hashlib.sha256(raw).hexdigest()
+        reference = GraphStateArtifactReference(
+            format=STATE_FORMAT,
+            version=STATE_VERSION,
+            graph_id=inputs.graph_id,
+            digest=str(artifact["digest"]),
+            artifact_sha256=artifact_sha256,
+            size_bytes=len(raw),
+        )
+        try:
+            await store.put_if_absent(artifact_sha256, raw)
+        except Exception as exc:  # noqa: BLE001 - store errors fail closed
+            raise OperationArtifactError(
+                f"artifact_store failed to persist {artifact_sha256}: {exc}",
+                path="artifact_store",
+                cause="artifact_store_error",
+            ) from exc
+        return PersistStateV2Result(
+            graph_id=inputs.graph_id,
+            reference=reference,
+            node_count=len(nodes),
+            edge_count=len(edges),
+        )
+
+    async def _restore_state_v2(
+        self, inputs: RestoreStateV2Inputs
+    ) -> RestoreStateV2Result:
+        store = self.artifact_store
+        if store is None:
+            raise OperationArtifactError(
+                "artifact_store_absent: no host artifact store is injected",
+                path="artifact_store",
+                cause="artifact_store_absent",
+            )
+        reference = inputs.reference
+        try:
+            raw = await store.get(reference.artifact_sha256)
+        except Exception as exc:  # noqa: BLE001 - store errors fail closed
+            raise OperationArtifactError(
+                f"artifact_store failed to read {reference.artifact_sha256}: {exc}",
+                path="artifact_store",
+                cause="artifact_store_error",
+            ) from exc
+        if raw is None:
+            raise OperationArtifactError(
+                f"artifact_missing: {reference.artifact_sha256} is not in the store",
+                path="reference",
+                cause="artifact_missing",
+            )
+        if not isinstance(raw, (bytes, bytearray)):
+            raise OperationArtifactError(
+                "artifact store returned a non-bytes payload",
+                path="reference",
+                cause="artifact_malformed",
+            )
+        data = bytes(raw)
+        if (
+            len(data) != reference.size_bytes
+            or hashlib.sha256(data).hexdigest() != reference.artifact_sha256
+        ):
+            raise OperationArtifactError(
+                "stored artifact bytes do not match the reference",
+                path="reference",
+                cause="artifact_tampered",
+            )
+        try:
+            decoded = data.decode("utf-8")
+            artifact = json.loads(decoded)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise OperationArtifactError(
+                "stored artifact is not valid JSON",
+                path="reference",
+                cause="artifact_malformed",
+            ) from exc
+        if not isinstance(artifact, Mapping):
+            raise OperationArtifactError(
+                "stored artifact is not a JSON object",
+                path="reference",
+                cause="artifact_malformed",
+            )
+        try:
+            canonical = _lossless_json_bytes(dict(artifact))
+        except OperationInputError as exc:
+            raise OperationArtifactError(
+                f"stored artifact is not deterministic lossless JSON: {exc}",
+                path="reference",
+                cause="artifact_malformed",
+            ) from exc
+        if canonical != data:
+            raise OperationArtifactError(
+                "stored artifact bytes are not deterministic lossless JSON",
+                path="reference",
+                cause="artifact_malformed",
+            )
+        if (
+            artifact.get("format") != reference.format
+            or artifact.get("version") != reference.version
+            or artifact.get("graph_id") != reference.graph_id
+            or artifact.get("digest") != reference.digest
+        ):
+            raise OperationArtifactError(
+                "stored artifact does not match the reference identity",
+                path="reference",
+                cause="reference_mismatch",
+            )
+        try:
+            graph_id, digest, nodes, edges = _read_state_artifact(
+                dict(artifact), reference.digest
+            )
+            node_ids = {node.node_id for node in nodes}
+            for edge in edges:
+                if edge.source_id not in node_ids or edge.target_id not in node_ids:
+                    raise OperationInputError(
+                        f"artifact edge {edge.edge_id!r} references a missing node",
+                        path="artifact.edges",
+                    )
+        except OperationArtifactError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - stored artifact validation fails closed
+            raise OperationArtifactError(
+                f"stored artifact failed validation: {exc}",
+                path="reference",
+                cause="artifact_malformed",
+            ) from exc
+        if graph_id != inputs.graph_id:
+            raise OperationInputError(
+                f"artifact graph {graph_id!r} is not the target graph "
+                f"{inputs.graph_id!r}",
+                path="artifact.graph_id",
+            )
+        mutations: list[GraphMutation] = [
+            GraphMutation.upsert_node(node) for node in nodes
+        ] + [GraphMutation.upsert_edge(edge) for edge in edges]
+        applied = 0
+        if mutations:
+            result = await self._boundary.mutate(*mutations)
+            applied = result.applied
+        return RestoreStateV2Result(
+            graph_id=inputs.graph_id,
+            reference=reference,
             applied=applied,
             node_count=len(nodes),
             edge_count=len(edges),
@@ -4770,6 +5502,8 @@ class GraphOperationRunner:
                     | StateOperationValue
                     | PersistStateResult
                     | RestoreStateResult
+                    | PersistStateV2Result
+                    | RestoreStateV2Result
                     | MergeCollectionsResult
                 ) = MapCandidatesResult.from_json(recorded_value)
             elif envelope.name == SIMILAR_OPERATION_NAME:
@@ -4784,6 +5518,10 @@ class GraphOperationRunner:
                 value = PersistStateResult.from_json(recorded_value)
             elif envelope.name == RESTORE_STATE_OPERATION_NAME:
                 value = RestoreStateResult.from_json(recorded_value)
+            elif envelope.name == PERSIST_STATE_V2_OPERATION_NAME:
+                value = PersistStateV2Result.from_json(recorded_value)
+            elif envelope.name == RESTORE_STATE_V2_OPERATION_NAME:
+                value = RestoreStateV2Result.from_json(recorded_value)
             elif envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
                 value = MergeCollectionsResult.from_json(recorded_value)
             else:
@@ -4835,6 +5573,7 @@ async def execute_operation(
     cancel: asyncio.Event | None = None,
     max_pages: int = 100,
     active_run_id: str | None = None,
+    artifact_store: ArtifactStore | None = None,
 ) -> OperationResult:
     """One-shot convenience wrapper around :class:`GraphOperationRunner`."""
 
@@ -4846,6 +5585,7 @@ async def execute_operation(
         events=events,
         max_pages=max_pages,
         active_run_id=active_run_id,
+        artifact_store=artifact_store,
     )
     return await runner.run(envelope, cancel=cancel)
 
@@ -4861,6 +5601,7 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         SIMILAR_V2_OPERATION_NAME,
         SIMILAR_VECTORS_OPERATION_NAME,
         PERSIST_STATE_OPERATION_NAME,
+        PERSIST_STATE_V2_OPERATION_NAME,
     ):
         return ("query", "pagination")
     if name == READ_OPERATION_NAME:
@@ -4871,6 +5612,7 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         return ("restore",)
     if name in (
         RESTORE_STATE_OPERATION_NAME,
+        RESTORE_STATE_V2_OPERATION_NAME,
         MERGE_COLLECTIONS_OPERATION_NAME,
     ):
         return ("mutate",)
@@ -4913,6 +5655,9 @@ __all__ = [
     "PERSIST_STATE_OPERATION_ID",
     "PERSIST_STATE_OPERATION_NAME",
     "PERSIST_STATE_OPERATION_VERSION",
+    "PERSIST_STATE_V2_OPERATION_ID",
+    "PERSIST_STATE_V2_OPERATION_NAME",
+    "PERSIST_STATE_V2_OPERATION_VERSION",
     "READ_DIRECTIONS",
     "READ_OPERATION_ID",
     "READ_OPERATION_NAME",
@@ -4922,6 +5667,9 @@ __all__ = [
     "RESTORE_STATE_OPERATION_ID",
     "RESTORE_STATE_OPERATION_NAME",
     "RESTORE_STATE_OPERATION_VERSION",
+    "RESTORE_STATE_V2_OPERATION_ID",
+    "RESTORE_STATE_V2_OPERATION_NAME",
+    "RESTORE_STATE_V2_OPERATION_VERSION",
     "STATE_FORMAT",
     "STATE_VERSION",
     "SUPPORTED_OPERATION_IDS",
@@ -4941,6 +5689,7 @@ __all__ = [
     "GraphReadNode",
     "GraphReadResult",
     "GraphOperationRunner",
+    "GraphStateArtifactReference",
     "MapCandidatesInputs",
     "MapCandidatesResult",
     "MergeBasis",
@@ -4949,6 +5698,7 @@ __all__ = [
     "MemoryOperationEventSink",
     "MemoryOperationJournal",
     "OperationAdapterError",
+    "OperationArtifactError",
     "OperationAuthorizationError",
     "OperationBudget",
     "OperationBudgetRefused",
@@ -4968,8 +5718,11 @@ __all__ = [
     "OperationUnsupportedError",
     "PersistStateInputs",
     "PersistStateResult",
+    "PersistStateV2Result",
     "RestoreStateInputs",
     "RestoreStateResult",
+    "RestoreStateV2Inputs",
+    "RestoreStateV2Result",
     "RunStoreOperationJournal",
     "SimilarMatch",
     "SimilarTextInputs",
