@@ -13,7 +13,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from swe.graph_boundary import (
     EdgeRecord,
@@ -173,6 +173,20 @@ class PreparedRestore:
     graph_id: str
     backend: str
     draft: ArtifactDraft
+
+
+class ArtifactStore(Protocol):
+    """Host-supplied durable immutable artifact store for graph state v2.
+
+    ``put_if_absent`` must be atomic and immutable: the same digest and bytes
+    are idempotent, while different bytes under an existing digest fail closed.
+    ``get`` returns ``None`` only when the digest is absent. The store is
+    injected by the host; SWE keeps no implicit in-memory fallback for v2.
+    """
+
+    async def put_if_absent(self, digest: str, payload: bytes) -> None: ...
+
+    async def get(self, digest: str) -> bytes | None: ...
 
 
 class ContentAddressedStateStore:
