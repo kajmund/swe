@@ -1,6 +1,7 @@
 """Minimal executable in-memory materialize/query/traverse/assess slice."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
@@ -79,6 +80,20 @@ def _jsonable(value: Any) -> Any:
 def _digest(payload: Mapping[str, Any]) -> str:
     encoded = json.dumps(_jsonable(payload), sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _digest_properties(unit: TextUnitRecord) -> dict[str, Any]:
+    """Record form for the materialize input digest.
+
+    The stored graph properties omit an absent optional quote, but the
+    materialize digest predates that omission and always included
+    ``"quote": null``. Keep the digest form separate so existing journals
+    remain replayable.
+    """
+
+    properties = unit.properties()
+    properties.setdefault("quote", None)
+    return properties
 
 
 def _decode_source(source_bytes: bytes) -> str:
@@ -244,6 +259,7 @@ class TextUnitStore:
         boundary: GraphBoundary | None = None,
         graph_id: str = "textunits",
         run_store: Any | None = None,
+        runtime_budget: RuntimeBudget | None = None,
     ) -> None:
         self.boundary = boundary or GraphBoundary(InMemoryGraphAdapter())
         self.graph_id = graph_id
@@ -252,8 +268,12 @@ class TextUnitStore:
         self._last_trace: TextUnitOperationTrace | None = None
         self._journal: list[dict[str, Any]] = []
         self._run_store = run_store if run_store is not None else MemoryRunStore()
-        self._ledger = _MemoryLedger()
-        self._runtime_budget = RuntimeBudget(self._ledger, _FixedPolicy(), account="textunit")
+        self._runtime_budget = (
+            runtime_budget
+            if runtime_budget is not None
+            else RuntimeBudget(_MemoryLedger(), _FixedPolicy(), account="textunit")
+        )
+        self._ledger = self._runtime_budget.ledger
 
     async def open(self) -> None:
         await self.boundary.open_graph(self.graph_id)
@@ -286,7 +306,7 @@ class TextUnitStore:
         digest = _digest({
             "document_length": document_length,
             "source_sha256": hashlib.sha256(source_bytes).hexdigest() if source_bytes is not None else None,
-            "units": [unit.properties() for unit in units],
+            "units": [_digest_properties(unit) for unit in units],
         })
         saved = await self._saved(run_id, invocation_id, op, digest)
         if saved is not None:
@@ -294,8 +314,12 @@ class TextUnitStore:
         if units and self.boundary.graph_id is not None and self.boundary.graph_id != self.graph_id:
             raise TextUnitGraphError(f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}")
         reservation = self._reserve(run_id, invocation_id, op)
+        effect_started = False
+        settlement_started = False
+        settled = False
         try:
             if units:
+                effect_started = True
                 if self.boundary.graph_id is None:
                     await self.open()
                 mutations = [GraphMutation.upsert_node(NodeRecord(unit.unit_id, ("TextUnit",), unit.properties())) for unit in units]
@@ -318,18 +342,28 @@ class TextUnitStore:
                 "units": [_jsonable(unit.properties()) for unit in units],
             }
             trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
+            effect_started = True
             await self._finish(
-                reservation, run_id, invocation_id, op, digest, result, trace,
+                run_id, invocation_id, op, digest, result, trace,
                 {"op": op, "count": len(units), "units": [unit.unit_id for unit in units]},
             )
+            settlement_started = True
+            self._settle(reservation)
+            settled = True
             return Materialization(
                 document_version=units[0].document_version if units else "",
                 units=tuple(units),
                 replayed=False,
                 trace=trace,
             )
-        except Exception:
-            self._release(reservation)
+        except BaseException as exc:
+            if not settled:
+                self._abort_reservation(
+                    reservation,
+                    effect_started=effect_started,
+                    settlement_started=settlement_started,
+                    error=exc,
+                )
             raise
 
     def _validate_coverage(
@@ -425,14 +459,28 @@ class TextUnitStore:
         if saved is not None:
             return self._query_from(saved)
         reservation = self._reserve(run_id, invocation_id, op)
+        effect_started = False
+        settlement_started = False
+        settled = False
         try:
+            effect_started = True
             found = await self._find_units(unit_ids)
             result = {"units": [_jsonable(unit.properties()) for unit in found]}
             trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
-            await self._finish(reservation, run_id, invocation_id, op, digest, result, trace)
+            effect_started = True
+            await self._finish(run_id, invocation_id, op, digest, result, trace)
+            settlement_started = True
+            self._settle(reservation)
+            settled = True
             return TextUnitQueryResult(found, replayed=False, trace=trace)
-        except Exception:
-            self._release(reservation)
+        except BaseException as exc:
+            if not settled:
+                self._abort_reservation(
+                    reservation,
+                    effect_started=effect_started,
+                    settlement_started=settlement_started,
+                    error=exc,
+                )
             raise
 
     async def traverse(
@@ -453,7 +501,11 @@ class TextUnitStore:
         if not self.boundary.capabilities.traverse:
             raise UnsupportedCapabilityError("traverse", adapter="textunit-store")
         reservation = self._reserve(run_id, invocation_id, op)
+        effect_started = False
+        settlement_started = False
+        settled = False
         try:
+            effect_started = True
             page = await self.boundary.traverse(start_ids, max_depth=max_depth)
             result = {
                 "items": [_jsonable(_path_to_json(item)) for item in page.items],
@@ -461,11 +513,33 @@ class TextUnitStore:
                 "boundary_traverse": True,
             }
             trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
-            await self._finish(reservation, run_id, invocation_id, op, digest, result, trace)
+            effect_started = True
+            await self._finish(run_id, invocation_id, op, digest, result, trace)
+            settlement_started = True
+            self._settle(reservation)
+            settled = True
             return TextUnitPage(items=page.items, next_cursor=page.next_cursor, replayed=False, trace=trace)
-        except Exception:
-            self._release(reservation)
+        except BaseException as exc:
+            if not settled:
+                self._abort_reservation(
+                    reservation,
+                    effect_started=effect_started,
+                    settlement_started=settlement_started,
+                    error=exc,
+                )
             raise
+
+    @staticmethod
+    def budget_invocation_id(op: str, run_id: str, invocation_id: str) -> str:
+        """Stable host-reconciliation id for every TextUnit budget request.
+
+        The id is unique per ``(op, run_id, invocation_id)`` within the
+        RuntimeBudget account and stable across retries/resume. It is passed
+        as ``OperationEnvelope.budget_invocation_id``, so it never changes the
+        envelope idempotency key or the graph-operation journal/replay key.
+        """
+
+        return f"{op}:{run_id}:{invocation_id}"
 
     async def map_units(self, unit_ids: Sequence[str], *, run_id: str, invocation_id: str):
         """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
@@ -487,7 +561,10 @@ class TextUnitStore:
             auth_scope="textunit",
             run_id=run_id,
             invocation_id=invocation_id,
-            budget=OperationBudget(account="textunit"),
+            budget=OperationBudget(account=self._runtime_budget.account),
+            budget_invocation_id=self.budget_invocation_id(
+                "graph.map_candidates.v1", run_id, invocation_id
+            ),
         )
         return await runner.run(envelope)
 
@@ -505,13 +582,31 @@ class TextUnitStore:
         saved = await self._saved(run_id, invocation_id, op, digest)
         if saved is not None:
             return self._assess_from(saved)
-        found = await self._find_units(unit_ids)
-        found_ids = {unit.unit_id for unit in found}
-        missing = [unit_id for unit_id in unit_ids if unit_id not in found_ids]
-        if missing:
-            raise TextUnitNotFoundError(f"not materialized: {', '.join(missing)}")
         reservation = self._reserve(run_id, invocation_id, op)
+        effect_started = False
+        graph_io = [False]
+        settlement_started = False
+        settled = False
         try:
+            found = await self._find_units(unit_ids, graph_io=graph_io)
+            effect_started = graph_io[0]
+            found_ids = {unit.unit_id for unit in found}
+            missing = [unit_id for unit_id in unit_ids if unit_id not in found_ids]
+            if missing:
+                error = TextUnitNotFoundError(
+                    f"not materialized: {', '.join(missing)}"
+                )
+                if graph_io[0]:
+                    self._abort_reservation(
+                        reservation,
+                        effect_started=True,
+                        settlement_started=False,
+                        error=error,
+                    )
+                else:
+                    self._release(reservation)
+                reservation = None
+                raise error
             tasks = tuple(
                 AssessmentTask(
                     unit_id=unit.unit_id, source_uri=unit.source_uri, document_version=unit.document_version,
@@ -530,16 +625,31 @@ class TextUnitStore:
                 assessed_units=tuple(task.unit_id for task in tasks),
                 ledger_before_provider=True,
             )
+            effect_started = True
             await self._finish(
-                reservation, run_id, invocation_id, op, digest, result, trace,
+                run_id, invocation_id, op, digest, result, trace,
                 {"op": op, "units": [unit.unit_id for unit in found]},
             )
+            settlement_started = True
+            self._settle(reservation)
+            settled = True
             return TextUnitAssessResult(tasks, replayed=False, trace=trace)
-        except Exception:
-            self._release(reservation)
+        except BaseException as exc:
+            if not settled and reservation is not None:
+                self._abort_reservation(
+                    reservation,
+                    effect_started=effect_started or graph_io[0],
+                    settlement_started=settlement_started,
+                    error=exc,
+                )
             raise
 
-    async def _find_units(self, unit_ids: Sequence[str]) -> list[TextUnitRecord]:
+    async def _find_units(
+        self,
+        unit_ids: Sequence[str],
+        *,
+        graph_io: list[bool] | None = None,
+    ) -> list[TextUnitRecord]:
         found: list[TextUnitRecord] = []
         for unit_id in unit_ids:
             if unit_id in self._units:
@@ -547,6 +657,8 @@ class TextUnitStore:
                 continue
             if self.boundary.graph_id is None:
                 continue
+            if graph_io is not None:
+                graph_io[0] = True
             page = await self.boundary.query_nodes(NodePattern(
                 kinds=frozenset({"TextUnit"}),
                 properties=(PropertyFilter("unit_id", "eq", unit_id),),
@@ -573,7 +685,6 @@ class TextUnitStore:
 
     async def _finish(
         self,
-        reservation: Any,
         run_id: str,
         invocation_id: str,
         op: str,
@@ -592,7 +703,6 @@ class TextUnitStore:
         })
         if memory_event is not None:
             self._journal.append(dict(memory_event))
-        self._settle(reservation)
 
     def _emit(
         self,
@@ -628,7 +738,7 @@ class TextUnitStore:
     def _reserve(self, run_id: str, invocation_id: str, op: str):
         return self._runtime_budget.reserve(BudgetRequest(
             run_id=run_id,
-            invocation_id=f"{op}:{run_id}:{invocation_id}",
+            invocation_id=self.budget_invocation_id(op, run_id, invocation_id),
             node_id=op,
             kind="textunit",
             name=op,
@@ -644,6 +754,48 @@ class TextUnitStore:
         if reservation is None:
             return
         self._runtime_budget.release(reservation)
+
+    def _abort_reservation(
+        self,
+        reservation: Any,
+        *,
+        effect_started: bool,
+        settlement_started: bool,
+        error: BaseException,
+    ) -> None:
+        """Close a reservation on failure without releasing a possible charge.
+
+        Pre-effect failures release the unused hold. Once graph I/O, journal
+        persistence, or settlement has begun, the SWE RuntimeBudget contract
+        keeps the hold pending or records a failure settlement; it is never
+        released here.
+        """
+
+        if reservation is None:
+            return
+        if settlement_started:
+            self._runtime_budget.mark_pending(reservation)
+            return
+        if not effect_started:
+            try:
+                self._release(reservation)
+            except Exception as release_error:  # noqa: BLE001 - keep original error
+                error.add_note(f"budget release failed: {release_error}")
+            return
+        if isinstance(error, asyncio.CancelledError):
+            self._runtime_budget.mark_pending(reservation)
+            return
+        payload = {
+            "kind": getattr(error, "kind", "handler"),
+            "message": str(error),
+            "path": getattr(error, "path", ""),
+        }
+        try:
+            self._runtime_budget.settle(
+                reservation, BudgetOutcome(ok=False, error=payload)
+            )
+        except Exception as settle_error:  # noqa: BLE001 - keep original error
+            error.add_note(f"budget settlement failed: {settle_error}")
 
     def _materialization_from(self, event: Mapping[str, Any]) -> Materialization:
         result = event["result"]
