@@ -2739,6 +2739,10 @@ class OperationEnvelope:
     (``operation/version/run/invocation/auth_scope``).  Inputs are recorded
     separately on the result marker and must match exactly on replay; a
     different input under the same key fails closed instead of running twice.
+    ``budget_invocation_id`` is optional and affects only the host
+    ``RuntimeBudget`` reservation identity, never the envelope idempotency or
+    journal key; it must be unique per logical invocation within the run and
+    stable across retries/resume.
     """
 
     inputs: (
@@ -2759,6 +2763,12 @@ class OperationEnvelope:
     name: str = OPERATION_NAME
     version: int = OPERATION_VERSION
     budget: OperationBudget | Mapping[str, Any] | None = None
+    # Optional host budget identity. When set, BudgetRequest.invocation_id
+    # uses this value while the envelope's idempotency key, journal identity
+    # and replay key stay bound to the raw invocation_id. Callers MUST keep
+    # it unique per logical invocation within the run/account (and stable
+    # across retries/resume); see docs/specs/swe-budget-runtime.md.
+    budget_invocation_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _require_text(self.name, "name"))
@@ -2796,6 +2806,12 @@ class OperationEnvelope:
         ):
             raise OperationInputError(
                 "budget must be an OperationBudget or mapping", path="budget"
+            )
+        if self.budget_invocation_id is not None:
+            object.__setattr__(
+                self,
+                "budget_invocation_id",
+                _require_text(self.budget_invocation_id, "budget_invocation_id"),
             )
 
     def _frozen_inputs(self) -> dict[str, Any]:
@@ -2932,6 +2948,7 @@ class OperationEnvelope:
         run_id: str,
         invocation_id: str,
         budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
     ) -> OperationEnvelope:
         return cls(
             inputs=inputs,
@@ -2939,6 +2956,7 @@ class OperationEnvelope:
             run_id=run_id,
             invocation_id=invocation_id,
             budget=budget,
+            budget_invocation_id=budget_invocation_id,
         )
 
     @classmethod
@@ -3238,7 +3256,7 @@ class OperationEnvelope:
             if isinstance(self.budget, OperationBudget)
             else None
         )
-        return {
+        document = {
             "name": self.name,
             "version": self.version,
             "operation": self.operation,
@@ -3250,6 +3268,9 @@ class OperationEnvelope:
             "input_digest": self.input_digest,
             "budget": budget,
         }
+        if self.budget_invocation_id is not None:
+            document["budget_invocation_id"] = self.budget_invocation_id
+        return document
 
 
 @dataclass(frozen=True, slots=True)
@@ -3778,7 +3799,9 @@ class GraphOperationRunner:
                 budget_account = envelope.budget.account
                 request = BudgetRequest(
                     run_id=envelope.run_id,
-                    invocation_id=envelope.invocation_id,
+                    invocation_id=(
+                        envelope.budget_invocation_id or envelope.invocation_id
+                    ),
                     node_id=envelope.operation,
                     kind="graph_operation",
                     name=envelope.operation,

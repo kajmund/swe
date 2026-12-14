@@ -95,6 +95,34 @@ reject a stale object with `BudgetStateError`. A host that kept a recovery-queue
 snapshot must use `reservation_for(invocation_id)` / `reconcile_invocation(...)`
 or take a fresh snapshot.
 
+### Graph operation budget identity
+
+`swe.graph_operation.OperationEnvelope` has two identities:
+
+- `invocation_id` (together with operation/version, `run_id` and `auth_scope`)
+  forms the envelope `idempotency_key` and the graph-operation journal/replay
+  key. It is the logical delivery identity and must not change across
+  retries or replay.
+- Optional `budget_invocation_id`. When set, only the `BudgetRequest
+  .invocation_id` passed to the host `RuntimeBudget` uses this value, which
+  determines the ledger reserve/settle/release keys and the handles returned
+  by `pending()`, `reservation_for()` and `reconcile_invocation()`. When
+  omitted, the budget uses `invocation_id`. It never changes the envelope
+  idempotency key, input digest, journal keys, events, `auth_scope` or budget
+  account, and it is omitted from `OperationEnvelope.to_json()` when unset.
+
+**Uniqueness and stability contract.** A caller supplies
+`budget_invocation_id` and MUST keep it unique per logical invocation within
+the run id and `RuntimeBudget` account (for example
+`op:run_id:invocation_id` as used by `TextUnitStore`), and stable across
+retries and resume of that same logical delivery. Reusing one value for two
+different logical deliveries lets the second reservation adopt the first's
+`PENDING` hold and replace its reservation object; changing it between a
+dispatch and its reconciliation breaks the ledger keys and the host's
+`reservation_for`/`pending` view. The runner enforces the existing account
+and authorization checks before reserve; `idempotency_key` replay remains
+keyed only by the raw `invocation_id`.
+
 ## Invariants
 
 1. **Reserve before dispatch.** The reservation happens immediately before the

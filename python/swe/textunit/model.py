@@ -67,14 +67,13 @@ class TextUnitRecord:
             raise TextUnitError("normalized_locator must be chars:START-END")
 
     def properties(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "unit_id": self.unit_id,
             "source_uri": self.source_uri,
             "document_version": self.document_version,
             "content_sha256": self.content_sha256,
             "raw_locator": self.raw_locator,
             "raw_text_sha256": self.raw_text_sha256,
-            "quote": self.quote,
             "normalization_version": self.normalization_version,
             "normalized_locator": self.normalized_locator,
             "coverage_sha256": self.coverage_sha256,
@@ -82,6 +81,9 @@ class TextUnitRecord:
             "structure": dict(self.structure),
             "relations": [dict(r) for r in self.relations],
         }
+        if self.quote is not None:
+            payload["quote"] = self.quote
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
