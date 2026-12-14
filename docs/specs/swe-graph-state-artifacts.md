@@ -1,0 +1,175 @@
+# Durable graph state artifacts (v2 reference contract)
+
+**Status:** implemented host API. The v1 inline contracts
+(`graph.persist_state.v1`, `graph.restore_state.v1`) are unchanged; the older
+`graph.state.*` family is also unchanged.
+
+## Operations
+
+- `graph.persist_state.v2` (`PERSIST_STATE_V2_OPERATION_ID`) snapshots the open
+  `GraphBoundary` graph through the existing `query`/`pagination` capabilities,
+  builds the `swe.graph.state` version 1 artifact, writes its deterministic
+  lossless JSON bytes to the host-injected durable artifact store, and returns
+  `PersistStateV2Result`.
+- `graph.restore_state.v2` (`RESTORE_STATE_V2_OPERATION_ID`) reads deterministic
+  lossless artifact bytes from the host-injected store using the reference,
+  verifies the bytes and the artifact format/version/content digest, and
+  restores through the existing `mutate` capability as `RestoreStateV2Result`.
+
+The envelope constructors are `OperationEnvelope.graph_persist_state_v2(...)`
+and `OperationEnvelope.graph_restore_state_v2(...)`. Both reuse the existing
+runner journal, authorization scope, idempotency/replay mechanism and
+`RuntimeBudget` lifecycle. Their input digest and idempotency key use the
+lossless v2 identity described below; v1 identity is unchanged.
+
+## Host artifact store
+
+`GraphOperationRunner(..., artifact_store=...)` accepts an optional
+`ArtifactStore` (defined in `swe.graph_state`):
+
+```python
+class ArtifactStore(Protocol):
+    async def put_if_absent(self, digest: str, payload: bytes) -> None: ...
+    async def get(self, digest: str) -> bytes | None: ...
+```
+
+- The store is host-owned and durable; SWE imports no backend and opens no
+  path, URL or credential. SWE's contract requires atomic immutable publish;
+  a host that needs power-loss durability must make publication durable in its
+  own store (for example directory-entry fsync or a transaction). The test
+  file store proves process-restart persistence and concurrent atomic publish,
+  not power-loss durability (it fsyncs file bytes but not the directory entry).
+- `put_if_absent` must be atomic and immutable. Writing the same digest with
+  the same bytes is idempotent; writing different bytes under an existing
+  digest must fail closed (for example a conflict error). Concurrent writers
+  of the same artifact must leave one immutable copy.
+- `get` returns the exact stored bytes or `None` when absent. Store errors are
+  wrapped as `OperationArtifactError(cause="artifact_store_error")`; they never
+  fall through to an adapter mutation.
+- There is no implicit in-memory fallback for v2. A v2 envelope with no
+  injected store fails closed before `started` with
+  `OperationArtifactError(cause="artifact_store_absent", path="artifact_store")`;
+  an object without callable `put_if_absent`/`get` fails with
+  `cause="artifact_store_invalid"`. A preflight failure records
+  `artifact_store_failed` without consuming the key or reserving budget.
+- A reference contains no path or URL. `GraphStateArtifactReference.from_json`
+  rejects unknown fields.
+
+## Reference identity
+
+`GraphStateArtifactReference` fields:
+
+| Field | Meaning |
+| --- | --- |
+| `format` | must be `swe.graph.state` (`STATE_FORMAT`) |
+| `version` | must be `1` (`STATE_VERSION`) |
+| `graph_id` | exact source artifact graph id (no NFC/CRLF normalization) |
+| `digest` | unchanged v1 content digest over sorted nodes/edges (excludes `graph_id`) |
+| `artifact_sha256` | SHA-256 of the deterministic lossless artifact bytes; this is the store key |
+| `size_bytes` | exact deterministic lossless artifact byte length |
+
+The stored artifact bytes use a deterministic lossless JSON encoding
+(`sort_keys=True`, compact separators, UTF-8, no NFC or CR/LF string
+normalization). Graph ids, node/edge ids, kinds and property values are
+preserved exactly; `canonical_json_bytes` is instead used only by the unchanged
+v1 content-digest formula. `artifact["digest"]` keeps that v1 content digest
+formula so v1 and v2 agree, while `artifact_sha256` covers the exact lossless
+bytes including the exact `graph_id` and is the store key. This avoids collapse
+of distinct NFD/NFC and CRLF/LF identities and keeps a persisted reference
+restorable to the exact original identities. Restore verifies both
+`artifact_sha256`/`size_bytes` and the existing `_read_state_artifact`
+format/version/content-digest checks.
+
+### v2 identity and replay
+
+- `OperationEnvelope.input_digest` for the two v2 operations is SHA-256 over
+  the deterministic lossless JSON bytes of the frozen envelope inputs. NFD/NFC
+  and CRLF/LF differences in `graph_id`, destination `graph_id`,
+  `reference.graph_id`, `backend` or any other v2 input produce distinct
+  digests. A changed input presented under the same run/invocation/journal key
+  fails closed with `OperationReplayError` before the graph-mismatch check, any
+  artifact-store read or any adapter mutation; it never returns the earlier
+  result. v1 keeps its existing canonical input digest unchanged.
+- `OperationEnvelope.idempotency_key` for v2 is SHA-256 over the deterministic
+  lossless JSON bytes of `operation`, `run_id`, `invocation_id` and
+  `auth_scope`. NFD/NFC or CRLF/LF variants of those raw identifiers are
+  distinct v2 journal/replay keys. v1 keeps its existing canonical key
+  unchanged. Journal event fields, metadata, the recorded result value and the
+  replay `input_digest`/`auth_scope` checks preserve and compare raw strings.
+- The existing `RuntimeBudget` and ledger keys continue to use raw `run_id` and
+  `budget_invocation_id`/`invocation_id` strings without NFC/CRLF
+  normalization. The lossless v2 journal key therefore cannot collapse two
+  raw budget identities either.
+- Source `reference.graph_id` and destination restore `graph_id` are compared
+  as exact raw strings; the restore target rule is unchanged.
+
+`PersistStateV2Result` contains `graph_id`, `reference`, `node_count`,
+`edge_count` and `state_version`. Its journal `result` event contains the
+reference, never the artifact payload, nodes, edges or bytes.
+
+`RestoreStateV2Inputs` contains the destination `graph_id`, `reference` and
+informational `backend` (default `A2`). Unknown fields, including an inline
+`artifact`, are rejected. `RestoreStateV2Result` contains the destination
+`graph_id`, the source `reference`, `applied`, `node_count`, `edge_count` and
+`backend`.
+
+## Graph identity and restore semantics
+
+The reference's `graph_id` is the source artifact graph id; the restore input's
+`graph_id` is the destination graph id. v1 graph-id semantics are preserved:
+after verification, a source artifact graph id different from the destination
+graph id fails closed with `OperationInputError` (`artifact graph ... is not
+the target graph ...`) before any mutation. The two identities stay separate
+in the reference and restore input so a future contract can opt into a
+different destination rule without changing the reference schema.
+
+## Verification and fail-closed causes
+
+Restore reads only the injected store by `reference.artifact_sha256`, then
+checks in order:
+
+1. store read error -> `OperationArtifactError(cause="artifact_store_error")`;
+2. missing digest -> `cause="artifact_missing"`;
+3. non-bytes payload, length/digest mismatch, invalid JSON, bytes that do not
+   match the deterministic lossless encoding, or stored artifact validation
+   failure -> `cause="artifact_tampered"` or `cause="artifact_malformed"`;
+4. artifact format/version/source graph id/content digest not matching the
+   reference -> `cause="reference_mismatch"`;
+5. v1 graph-id target rule -> `OperationInputError`;
+6. only then `boundary.mutate`.
+
+Stored-artifact validation includes all node/edge id and kind text fields,
+properties shape/JSON values, duplicate ids, and edge endpoint references
+before mutation. Empty/invalid ids or kinds, non-object properties, dangling
+edges and any `GraphBoundaryError`/`SwdParseError`/validation exception from
+the stored artifact are classified as `OperationArtifactError` with
+`cause="artifact_malformed"`; no boundary mutation occurs on any artifact
+failure. Persist store failures fail closed with `cause="artifact_store_error"`
+and no result marker is recorded. Adapter mutation atomicity remains
+adapter-owned (the v2 restore does not add a hidden rollback contract); an
+adapter that partially mutates and then raises leaves the existing adapter
+behavior visible and the operation fails closed without retry.
+
+## Journal, replay, budget and crash boundaries
+
+- The operation journal keeps its existing event order and idempotency
+  mechanism; v2 uses the lossless identity above while v1 keeps its unchanged
+  key. Journal event fields and metadata preserve raw strings. v2 result events
+  carry the reference; the artifact payload is not journaled by SWE.
+- Replay is a historical receipt: a recorded result is returned without
+  re-reading the store or adapter, even if the artifact is later deleted. The
+  replay check compares the recorded lossless v2 `input_digest` and
+  `auth_scope` exactly, so changed inputs never replay. A new restore
+  invocation always reads and verifies the store; a new persist invocation
+  always writes through `put_if_absent`.
+- Budget reserves before dispatch and settlement follows the existing
+  `RuntimeBudget` contract, using raw identifier strings. An artifact store or
+  stored-artifact failure after `started` records `artifact_store_failed`; an
+  adapter failure after `started`, including a mutation that partially applies
+  and then raises, records `adapter_failed`. Both settle the failure cost (or
+  leave the hold pending if settlement fails) and never publish a result
+  marker; a partial adapter mutation remains visible as described above. If
+  the store write succeeds but the journal result append fails, no false
+  receipt is published: retry of the same started key fails closed with
+  `OperationReplayError` and the budget hold stays pending/reconcilable; no
+  second store write or charge is issued by SWE.
