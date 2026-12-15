@@ -28,14 +28,22 @@
   the deterministic lossless full-destination projection digest computed from
   SWE's already verified readback. No extra source read, destination or
   mutation is added.
+- `graph.apply_records.v1` (`APPLY_RECORDS_OPERATION_ID`) applies one direct
+  caller-supplied batch of generic nodes/edges append-only on a managed
+  private backend without an artifact store (see
+  [generic apply records](swe-graph-apply-records.md)). It reuses the same
+  exact-lossless conflict/readback and owner-write contract, but is not a state
+  artifact or reference operation.
 
 The envelope constructors are `OperationEnvelope.graph_persist_state_v2(...)`,
 `OperationEnvelope.graph_restore_state_v2(...)`,
 `OperationEnvelope.graph_import_state(...)` (v1) and
-`OperationEnvelope.graph_import_state_v2(...)` (v2). All reuse the existing
-runner journal, authorization scope, idempotency/replay mechanism and
-`RuntimeBudget` lifecycle. Their input digest and idempotency key use the
-lossless v2 identity described below; v1 identity is unchanged.
+`OperationEnvelope.graph_import_state_v2(...)` (v2). `graph.apply_records.v1`
+has its own constructor `OperationEnvelope.graph_apply_records(...)` and
+lossless identity. All reuse the existing runner journal, authorization scope,
+idempotency/replay mechanism and `RuntimeBudget` lifecycle. Their input digest
+and idempotency key use the lossless v2 identity described below; v1 identity
+is unchanged.
 
 ## Host artifact store
 

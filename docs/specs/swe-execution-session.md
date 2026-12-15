@@ -102,12 +102,14 @@ that same session id for the whole operation (including lazy graph open):
   settlement; same-session pending retry idempotence remains RuntimeBudget's
   existing behavior.
 
-`graph.import_state.v1` and `graph.import_state.v2` are covered by the same
-session binding: their journal and budget identities are session-scoped, a change during import yields a
-pending hold and no result marker, and its owner write ownership is released
-on failure before the session-change check fails closed. Import requires a
+`graph.import_state.v1`, `graph.import_state.v2` and
+`graph.apply_records.v1` are covered by the same session binding: their journal
+and budget identities are session-scoped, a change during dispatch yields a
+pending hold and no result marker, and owner write ownership is released on
+failure before the session-change check fails closed. They require a
 grant-bound managed private run backend; see
-[managed private run backends](swe-managed-private-backend.md).
+[managed private run backends](swe-managed-private-backend.md) and
+[generic apply records](swe-graph-apply-records.md).
 
 ## Generic stateful-node / rehydration contract
 
