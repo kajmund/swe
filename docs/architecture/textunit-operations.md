@@ -256,7 +256,12 @@ Trace checks (run artifact):
   reserve/settle, unit ids / document version + content hash, provider identity
   for assess, result hash, cancellation.
 - Replay returns the recorded result and ordered events; no adapter or provider
-  call.
+  call. For stateful backends with `state_session_required`, `TextUnitStore`
+  resolves the backend session marker before journal/budget/effect, scopes its
+  journal and budget identities to the verified session, detects session
+  changes during an effect as pending/unknown, and refuses new-session work
+  while an old-session unresolved hold exists (see
+  [execution sessions](../specs/swe-execution-session.md)).
 
 ## 7. Non-goals
 
