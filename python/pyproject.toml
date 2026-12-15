@@ -32,6 +32,7 @@ swe-offer-cache-benchmark = "swe.offers:benchmark_main"
 # specifiers; this package's own lock resolves newer (pytest 9.2.0,
 # pytest-asyncio 1.4.1). It does not share the backend's venv.
 dev = [
+    "overgraph==0.18.0",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
 ]

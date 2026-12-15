@@ -110,8 +110,8 @@ def main() -> int:
 
     uv_packages = load_toml("python/uv.lock")["package"]
     python_external = [package for package in uv_packages if package["name"] != "swe-engine"]
-    if len(python_external) != 14:
-        failures.append(f"expected 14 Python dependencies, found {len(python_external)}")
+    if len(python_external) != 15:
+        failures.append(f"expected 15 Python dependencies, found {len(python_external)}")
     for package in python_external:
         marker = f"| {package['name']} | {package['version']} |".lower()
         if marker not in notice_lower:
@@ -134,7 +134,7 @@ def main() -> int:
         return 1
     print(
         "license gate OK: project metadata, 41 Rust dependencies, "
-        "14 Python dependencies, and notices agree"
+        "15 Python dependencies, and notices agree"
     )
     return 0
 

@@ -27,6 +27,12 @@ input. v1's ``ImportStateResult`` schema is frozen; v2 returns
 projection version/digest computed from SWE's already verified readback (see
 ``swe.graph_state.graph_state_projection_digest``).
 
+``graph.publish_records.v1`` is the generic atomic compare-and-insert
+publication operation (see ``docs/specs/swe-graph-publish-records.md``).  It
+validates generic label/key/property records, requires an adapter with the
+``publish_records`` capability, and returns a bounded receipt with exact
+content/readback digest and counts.  It never falls back to mutate/snapshot.
+
 Constructor names are kept unambiguous by owner decision F2.  The landed
 family's names from ``5b959d12``/``46ec527`` -- ``OperationEnvelope.persist_state``,
 ``restore_state`` and ``merge_collections`` -- remain aliases of the landed
@@ -108,13 +114,21 @@ from swe.graph_boundary import (
     EdgePattern,
     EdgeRecord,
     GraphBoundary,
+    GraphBoundaryError,
     GraphCapabilities,
     GraphMutation,
     GraphMutationConflictError,
+    GraphPublishConflictError,
+    GraphPublishPartialError,
     NodePattern,
     NodeRecord,
     PropertyFilter,
+    PublishEdgeRecord,
+    PublishNodeRecord,
+    PublishRecordsReceipt,
+    PublishRecordsRequest,
     UnsupportedCapabilityError,
+    publish_records_digest,
 )
 from swe.state_session import (
     StateSessionError,
@@ -186,6 +200,9 @@ IMPORT_STATE_V2_OPERATION_ID = "graph.import_state.v2"
 _IMPORT_OPERATION_NAMES = frozenset(
     {IMPORT_STATE_OPERATION_NAME, IMPORT_STATE_V2_OPERATION_NAME}
 )
+PUBLISH_RECORDS_OPERATION_NAME = "graph.publish_records"
+PUBLISH_RECORDS_OPERATION_VERSION = 1
+PUBLISH_RECORDS_OPERATION_ID = "graph.publish_records.v1"
 MERGE_COLLECTIONS_OPERATION_NAME = "graph.merge_collections"
 MERGE_COLLECTIONS_OPERATION_VERSION = 1
 MERGE_COLLECTIONS_OPERATION_ID = "graph.merge_collections.v1"
@@ -212,6 +229,7 @@ _IMPLEMENTED_VERSIONS = {
     RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_VERSION,
     IMPORT_STATE_OPERATION_NAME: IMPORT_STATE_OPERATION_VERSION,
     IMPORT_STATE_V2_OPERATION_NAME: IMPORT_STATE_V2_OPERATION_VERSION,
+    PUBLISH_RECORDS_OPERATION_NAME: PUBLISH_RECORDS_OPERATION_VERSION,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
     READ_OPERATION_NAME: READ_OPERATION_VERSION,
 }
@@ -232,6 +250,7 @@ _OPERATION_IDS = {
     RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_ID,
     IMPORT_STATE_OPERATION_NAME: IMPORT_STATE_OPERATION_ID,
     IMPORT_STATE_V2_OPERATION_NAME: IMPORT_STATE_V2_OPERATION_ID,
+    PUBLISH_RECORDS_OPERATION_NAME: PUBLISH_RECORDS_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_NAME: READ_OPERATION_ID,
 }
@@ -247,6 +266,7 @@ _CAPABILITY_STATE_OPERATION_NAMES = frozenset(
         RESTORE_STATE_V2_OPERATION_NAME,
         IMPORT_STATE_OPERATION_NAME,
         IMPORT_STATE_V2_OPERATION_NAME,
+        PUBLISH_RECORDS_OPERATION_NAME,
         MERGE_COLLECTIONS_OPERATION_NAME,
     }
 )
@@ -258,6 +278,7 @@ _CAPABILITY_STATE_OPERATION_IDS = frozenset(
         RESTORE_STATE_V2_OPERATION_ID,
         IMPORT_STATE_OPERATION_ID,
         IMPORT_STATE_V2_OPERATION_ID,
+        PUBLISH_RECORDS_OPERATION_ID,
         MERGE_COLLECTIONS_OPERATION_ID,
     }
 )
@@ -277,6 +298,7 @@ _V2_LOSSLESS_IDENTITY_OPERATIONS = frozenset(
         RESTORE_STATE_V2_OPERATION_NAME,
         IMPORT_STATE_OPERATION_NAME,
         IMPORT_STATE_V2_OPERATION_NAME,
+        PUBLISH_RECORDS_OPERATION_NAME,
     }
 )
 
@@ -296,6 +318,7 @@ SUPPORTED_OPERATION_IDS = (
     RESTORE_STATE_V2_OPERATION_ID,
     IMPORT_STATE_OPERATION_ID,
     IMPORT_STATE_V2_OPERATION_ID,
+    PUBLISH_RECORDS_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_ID,
 )
@@ -626,6 +649,30 @@ class OperationImportMutationError(OperationAdapterError):
         *,
         path: str = "adapter",
         cause: str = "import_mutation_failed",
+    ) -> None:
+        super().__init__(message, path=path, cause=cause)
+
+
+class OperationPublishConflictError(OperationInputError):
+    """An existing record differs from the exact publication record set."""
+
+    def __init__(self, message: str, *, path: str = "publication") -> None:
+        super().__init__(message, path=path)
+
+
+class OperationPublishMutationError(OperationAdapterError):
+    """Publication failed/readback mismatched after a possible or committed write.
+
+    No rollback is claimed; the runner records no result marker and leaves the
+    budget hold pending for host reconciliation.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "adapter",
+        cause: str = "publish_mutation_failed",
     ) -> None:
         super().__init__(message, path=path, cause=cause)
 
@@ -1692,6 +1739,222 @@ class ImportStateV2Result:
         )
 
 
+_PUBLISH_INPUT_FIELDS = frozenset({"graph_id", "nodes", "edges"})
+_PUBLISH_NODE_FIELDS = frozenset({"label", "key", "properties"})
+_PUBLISH_EDGE_FIELDS = frozenset(
+    {"from_label", "from_key", "to_label", "to_key", "label", "properties"}
+)
+
+
+def _publish_node_from_json(value: object) -> PublishNodeRecord:
+    if isinstance(value, PublishNodeRecord):
+        return value
+    if not isinstance(value, Mapping) or set(value) != _PUBLISH_NODE_FIELDS:
+        raise OperationInputError("node has invalid fields", path="nodes")
+    properties = value.get("properties")
+    if not isinstance(properties, Mapping):
+        raise OperationInputError("properties must be a mapping", path="nodes")
+    normalized = _require_json(dict(properties), "nodes.properties")
+    try:
+        return PublishNodeRecord(
+            label=value.get("label"),  # type: ignore[arg-type]
+            key=value.get("key"),  # type: ignore[arg-type]
+            properties=normalized,
+        )
+    except GraphBoundaryError as exc:
+        raise OperationInputError(str(exc), path="nodes") from exc
+
+
+def _publish_edge_from_json(value: object) -> PublishEdgeRecord:
+    if isinstance(value, PublishEdgeRecord):
+        return value
+    if not isinstance(value, Mapping) or set(value) != _PUBLISH_EDGE_FIELDS:
+        raise OperationInputError("edge has invalid fields", path="edges")
+    properties = value.get("properties")
+    if not isinstance(properties, Mapping):
+        raise OperationInputError("properties must be a mapping", path="edges")
+    normalized = _require_json(dict(properties), "edges.properties")
+    try:
+        return PublishEdgeRecord(
+            from_label=value.get("from_label"),  # type: ignore[arg-type]
+            from_key=value.get("from_key"),  # type: ignore[arg-type]
+            to_label=value.get("to_label"),  # type: ignore[arg-type]
+            to_key=value.get("to_key"),  # type: ignore[arg-type]
+            label=value.get("label"),  # type: ignore[arg-type]
+            properties=normalized,
+        )
+    except GraphBoundaryError as exc:
+        raise OperationInputError(str(exc), path="edges") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class PublishRecordsInputs:
+    """Inputs for ``graph.publish_records.v1``: one exact record batch."""
+
+    graph_id: str
+    nodes: tuple[PublishNodeRecord, ...]
+    edges: tuple[PublishEdgeRecord, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        raw_nodes = self.nodes
+        if isinstance(raw_nodes, (str, bytes, Mapping)) or not isinstance(
+            raw_nodes, Sequence
+        ):
+            raise OperationInputError("nodes must be a sequence", path="nodes")
+        raw_edges = self.edges
+        if isinstance(raw_edges, (str, bytes, Mapping)) or not isinstance(
+            raw_edges, Sequence
+        ):
+            raise OperationInputError("edges must be a sequence", path="edges")
+        nodes = tuple(_publish_node_from_json(item) for item in raw_nodes)
+        edges = tuple(_publish_edge_from_json(item) for item in raw_edges)
+        try:
+            digest = publish_records_digest(self.graph_id, nodes, edges)
+            PublishRecordsRequest(self.graph_id, nodes, edges, digest)
+        except GraphBoundaryError as exc:
+            raise OperationInputError(str(exc), path="nodes") from exc
+        object.__setattr__(self, "nodes", nodes)
+        object.__setattr__(self, "edges", edges)
+
+    @property
+    def content_digest(self) -> str:
+        return publish_records_digest(self.graph_id, self.nodes, self.edges)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "nodes": [node.to_json() for node in self.nodes],
+            "edges": [edge.to_json() for edge in self.edges],
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> PublishRecordsInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _PUBLISH_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = _PUBLISH_INPUT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        raw_nodes = value["nodes"]
+        raw_edges = value["edges"]
+        if isinstance(raw_nodes, (str, bytes, Mapping)) or not isinstance(
+            raw_nodes, Sequence
+        ):
+            raise OperationInputError("nodes must be a list", path="nodes")
+        if isinstance(raw_edges, (str, bytes, Mapping)) or not isinstance(
+            raw_edges, Sequence
+        ):
+            raise OperationInputError("edges must be a list", path="edges")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            nodes=tuple(_publish_node_from_json(item) for item in raw_nodes),
+            edges=tuple(_publish_edge_from_json(item) for item in raw_edges),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PublishRecordsResult:
+    """Bounded receipt of one atomic compare-and-insert publication."""
+
+    graph_id: str
+    content_digest: str
+    readback_digest: str
+    node_count: int
+    edge_count: int
+    inserted_node_count: int
+    inserted_edge_count: int
+    reused_node_count: int
+    reused_edge_count: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        _require_digest(self.content_digest, "content_digest")
+        _require_digest(self.readback_digest, "readback_digest")
+        if self.readback_digest != self.content_digest:
+            raise OperationInputError(
+                "readback digest does not match publication content digest",
+                path="readback_digest",
+            )
+        for name in (
+            "node_count",
+            "edge_count",
+            "inserted_node_count",
+            "inserted_edge_count",
+            "reused_node_count",
+            "reused_edge_count",
+        ):
+            _require_int(getattr(self, name), name, minimum=0)
+        if self.inserted_node_count + self.reused_node_count != self.node_count:
+            raise OperationInputError(
+                "node publication counts are inconsistent", path="node_count"
+            )
+        if self.inserted_edge_count + self.reused_edge_count != self.edge_count:
+            raise OperationInputError(
+                "edge publication counts are inconsistent", path="edge_count"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "content_digest": self.content_digest,
+            "readback_digest": self.readback_digest,
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "inserted_node_count": self.inserted_node_count,
+            "inserted_edge_count": self.inserted_edge_count,
+            "reused_node_count": self.reused_node_count,
+            "reused_edge_count": self.reused_edge_count,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> PublishRecordsResult:
+        fields = {
+            "graph_id",
+            "content_digest",
+            "readback_digest",
+            "node_count",
+            "edge_count",
+            "inserted_node_count",
+            "inserted_edge_count",
+            "reused_node_count",
+            "reused_edge_count",
+        }
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - fields
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = fields - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            content_digest=value["content_digest"],  # type: ignore[arg-type]
+            readback_digest=value["readback_digest"],  # type: ignore[arg-type]
+            node_count=value["node_count"],  # type: ignore[arg-type]
+            edge_count=value["edge_count"],  # type: ignore[arg-type]
+            inserted_node_count=value["inserted_node_count"],  # type: ignore[arg-type]
+            inserted_edge_count=value["inserted_edge_count"],  # type: ignore[arg-type]
+            reused_node_count=value["reused_node_count"],  # type: ignore[arg-type]
+            reused_edge_count=value["reused_edge_count"],  # type: ignore[arg-type]
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class MergeBasis:
     """One persisted state envelope offered to a merge, with its digest."""
@@ -2668,6 +2931,11 @@ _OPERATION_SPECS: dict[str, _OperationSpec] = {
         ImportStateV2Result,
         ("snapshot", "mutate", "private_run_backend"),
     ),
+    PUBLISH_RECORDS_OPERATION_ID: _OperationSpec(
+        PublishRecordsInputs,
+        PublishRecordsResult,
+        ("publish_records",),
+    ),
     MERGE_COLLECTIONS_OPERATION_ID: _OperationSpec(
         MergeCollectionsInputs, MergeCollectionsResult, ("mutate",)
     ),
@@ -2682,6 +2950,7 @@ _ADAPTER_METHODS = {
         "acquire_private_write",
         "release_private_write",
     ),
+    "publish_records": ("publish_records",),
 }
 
 
@@ -3750,6 +4019,7 @@ class OperationEnvelope:
         | RestoreStateInputs
         | RestoreStateV2Inputs
         | ImportStateInputs
+        | PublishRecordsInputs
         | MergeCollectionsInputs
     )
     auth_scope: str
@@ -3858,6 +4128,11 @@ class OperationEnvelope:
             if isinstance(inputs, ImportStateInputs):
                 return inputs.to_json()
             return ImportStateInputs.from_json(inputs).to_json()
+        if self.name == PUBLISH_RECORDS_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, PublishRecordsInputs):
+                return inputs.to_json()
+            return PublishRecordsInputs.from_json(inputs).to_json()
         if self.name == MERGE_COLLECTIONS_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, MergeCollectionsInputs):
@@ -3885,6 +4160,7 @@ class OperationEnvelope:
         | RestoreStateInputs
         | RestoreStateV2Inputs
         | ImportStateInputs
+        | PublishRecordsInputs
         | MergeCollectionsInputs
     ):
         if self.name == OPERATION_NAME:
@@ -3935,6 +4211,11 @@ class OperationEnvelope:
             if isinstance(inputs, ImportStateInputs):
                 return inputs
             return ImportStateInputs.from_json(thaw_json(inputs))
+        if self.name == PUBLISH_RECORDS_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, PublishRecordsInputs):
+                return inputs
+            return PublishRecordsInputs.from_json(thaw_json(inputs))
         if self.name == MERGE_COLLECTIONS_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, MergeCollectionsInputs):
@@ -4345,6 +4626,28 @@ class OperationEnvelope:
         )
 
     @classmethod
+    def graph_publish_records(
+        cls,
+        inputs: PublishRecordsInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=PUBLISH_RECORDS_OPERATION_NAME,
+            version=PUBLISH_RECORDS_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
+    @classmethod
     def graph_merge_collections(
         cls,
         inputs: MergeCollectionsInputs | Mapping[str, Any],
@@ -4589,6 +4892,7 @@ class OperationResult:
         | RestoreStateV2Result
         | ImportStateResult
         | ImportStateV2Result
+        | PublishRecordsResult
         | MergeCollectionsResult
     )
     events: tuple[OperationEvent, ...]
@@ -5114,7 +5418,7 @@ class GraphOperationRunner:
                     self._budget.mark_pending(reservation)
                 settled = True
                 raise
-            except OperationImportMutationError as exc:
+            except (OperationImportMutationError, OperationPublishMutationError) as exc:
                 await record(
                     EVENT_ADAPTER_FAILED,
                     ok=False,
@@ -5378,6 +5682,7 @@ class GraphOperationRunner:
         | RestoreStateV2Result
         | ImportStateResult
         | ImportStateV2Result
+        | PublishRecordsResult
         | MergeCollectionsResult
     ):
         parsed = envelope.parsed_inputs
@@ -5423,6 +5728,10 @@ class GraphOperationRunner:
             return await self._import_state(
                 parsed, v2=envelope.name == IMPORT_STATE_V2_OPERATION_NAME
             )
+        if envelope.name == PUBLISH_RECORDS_OPERATION_NAME:
+            if not isinstance(parsed, PublishRecordsInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._publish_records(parsed)
         if envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
             if not isinstance(parsed, MergeCollectionsInputs):
                 raise OperationInputError("format", path="inputs")
@@ -5904,6 +6213,65 @@ class GraphOperationRunner:
             )
         return ImportStateResult(**common_result)
 
+    async def _publish_records(
+        self, inputs: PublishRecordsInputs
+    ) -> PublishRecordsResult:
+        expected = inputs.content_digest
+        request = PublishRecordsRequest(
+            graph_id=inputs.graph_id,
+            nodes=inputs.nodes,
+            edges=inputs.edges,
+            content_digest=expected,
+        )
+        try:
+            receipt = await self._boundary.publish_records(request)
+        except GraphPublishConflictError as exc:
+            raise OperationPublishConflictError(str(exc)) from exc
+        except GraphPublishPartialError as exc:
+            raise OperationPublishMutationError(
+                str(exc), path="adapter", cause=exc.cause
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - publication may be partially applied
+            raise OperationPublishMutationError(
+                str(exc), path="adapter", cause="publish_mutation_failed"
+            ) from exc
+        if not isinstance(receipt, PublishRecordsReceipt):
+            raise OperationPublishMutationError(
+                "publish adapter returned an invalid receipt",
+                path="adapter",
+                cause="publish_readback_mismatch",
+            )
+        if (
+            receipt.graph_id != inputs.graph_id
+            or receipt.content_digest != expected
+            or receipt.readback_digest != expected
+        ):
+            raise OperationPublishMutationError(
+                "publication readback or receipt differs from the requested content",
+                path="destination",
+                cause="publish_readback_mismatch",
+            )
+        if (
+            receipt.inserted_node_count + receipt.reused_node_count != len(inputs.nodes)
+            or receipt.inserted_edge_count + receipt.reused_edge_count != len(inputs.edges)
+        ):
+            raise OperationPublishMutationError(
+                "publication receipt counts do not match the requested record set",
+                path="destination",
+                cause="publish_readback_mismatch",
+            )
+        return PublishRecordsResult(
+            graph_id=receipt.graph_id,
+            content_digest=receipt.content_digest,
+            readback_digest=receipt.readback_digest,
+            node_count=len(inputs.nodes),
+            edge_count=len(inputs.edges),
+            inserted_node_count=receipt.inserted_node_count,
+            inserted_edge_count=receipt.inserted_edge_count,
+            reused_node_count=receipt.reused_node_count,
+            reused_edge_count=receipt.reused_edge_count,
+        )
+
     async def _merge_collections(
         self, inputs: MergeCollectionsInputs
     ) -> MergeCollectionsResult:
@@ -6382,6 +6750,8 @@ class GraphOperationRunner:
                 value = ImportStateResult.from_json(recorded_value)
             elif envelope.name == IMPORT_STATE_V2_OPERATION_NAME:
                 value = ImportStateV2Result.from_json(recorded_value)
+            elif envelope.name == PUBLISH_RECORDS_OPERATION_NAME:
+                value = PublishRecordsResult.from_json(recorded_value)
             elif envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
                 value = MergeCollectionsResult.from_json(recorded_value)
             else:
@@ -6473,6 +6843,8 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         return ("restore",)
     if name in _IMPORT_OPERATION_NAMES:
         return ("snapshot", "mutate", "private_run_backend")
+    if name == PUBLISH_RECORDS_OPERATION_NAME:
+        return ("publish_records",)
     if name in (
         RESTORE_STATE_OPERATION_NAME,
         RESTORE_STATE_V2_OPERATION_NAME,
@@ -6528,6 +6900,9 @@ __all__ = [
     "PERSIST_STATE_V2_OPERATION_ID",
     "PERSIST_STATE_V2_OPERATION_NAME",
     "PERSIST_STATE_V2_OPERATION_VERSION",
+    "PUBLISH_RECORDS_OPERATION_ID",
+    "PUBLISH_RECORDS_OPERATION_NAME",
+    "PUBLISH_RECORDS_OPERATION_VERSION",
     "READ_DIRECTIONS",
     "READ_OPERATION_ID",
     "READ_OPERATION_NAME",
@@ -6577,6 +6952,8 @@ __all__ = [
     "OperationAuthorizationError",
     "OperationImportConflictError",
     "OperationImportMutationError",
+    "OperationPublishConflictError",
+    "OperationPublishMutationError",
     "OperationBudget",
     "OperationBudgetRefused",
     "OperationCancelled",
@@ -6595,6 +6972,8 @@ __all__ = [
     "OperationUnsupportedError",
     "PersistStateInputs",
     "PersistStateResult",
+    "PublishRecordsInputs",
+    "PublishRecordsResult",
     "PersistStateV2Result",
     "RestoreStateInputs",
     "RestoreStateResult",
