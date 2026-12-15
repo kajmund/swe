@@ -20,13 +20,21 @@
   replacing, deleting or silently overwriting destination state. It requires
   the `snapshot`, `mutate` and `private_run_backend` capabilities on a
   host-managed private run backend and a host-injected artifact store, and
-  returns a bounded `ImportStateResult`.
+  returns a bounded `ImportStateResult`. Its result schema is frozen.
+- `graph.import_state.v2` (`IMPORT_STATE_V2_OPERATION_ID`) uses the same
+  exact-reference input, managed-private capabilities, validation, additive
+  union, conflict rules, owner-write guard, journal, replay, budget and
+  session contract as v1 and returns a bounded `ImportStateV2Result` that adds
+  the deterministic lossless full-destination projection digest computed from
+  SWE's already verified readback. No extra source read, destination or
+  mutation is added.
 
 The envelope constructors are `OperationEnvelope.graph_persist_state_v2(...)`,
-`OperationEnvelope.graph_restore_state_v2(...)` and
-`OperationEnvelope.graph_import_state(...)`. All reuse the existing runner
-journal, authorization scope, idempotency/replay mechanism and `RuntimeBudget`
-lifecycle. Their input digest and idempotency key use the
+`OperationEnvelope.graph_restore_state_v2(...)`,
+`OperationEnvelope.graph_import_state(...)` (v1) and
+`OperationEnvelope.graph_import_state_v2(...)` (v2). All reuse the existing
+runner journal, authorization scope, idempotency/replay mechanism and
+`RuntimeBudget` lifecycle. Their input digest and idempotency key use the
 lossless v2 identity described below; v1 identity is unchanged.
 
 ## Host artifact store
@@ -130,7 +138,7 @@ the target graph ...`) before any mutation. The two identities stay separate
 in the reference and restore input so a future contract can opt into a
 different destination rule without changing the reference schema.
 
-## Verified additive import (`graph.import_state.v1`)
+## Verified additive import (`graph.import_state.v1` and `graph.import_state.v2`)
 
 `ImportStateInputs` contains the destination `graph_id` and `sources`: 1..N
 exact `GraphStateArtifactReference` values. Inline artifacts and a
@@ -169,8 +177,8 @@ plus missing imported records); readback mismatch fails closed.
 
 ### Managed private backend and partial-mutation boundary
 
-`graph.import_state.v1` is supported only on a host-managed private run
-backend (`ManagedPrivateTraverseBackend`) issuing a revocable, non-serializable
+`graph.import_state.v1` and `graph.import_state.v2` are supported only on a
+host-managed private run backend (`ManagedPrivateTraverseBackend`) issuing a revocable, non-serializable
 `PrivateBackendGrant` from an actual started isolated server instance. It
 requires the `snapshot`, `mutate` and `private_run_backend` capabilities; an
 adapter without the managed grant (shared or persistent backend) fails with
@@ -188,7 +196,7 @@ backend fencing claim.
 
 Traverse adapter mutation application is sequential and not claimed atomic.
 If a mutation raises, returns an inconsistent applied count, readback fails or
-readback differs, `graph.import_state.v1` raises
+readback differs, either import operation (v1 or v2) raises
 `OperationImportMutationError` (`import_mutation_failed` or
 `import_readback_mismatch`). No result marker is written, no atomic rollback
 is claimed, and any already-applied destination records remain visible. The
@@ -210,10 +218,69 @@ full ID lists:
   `membership_digest` = SHA-256 over lossless JSON
   `{"nodes": sorted node ids, "edges": sorted edge ids}` of that source.
 
-The journal result contains this summary only. Research owns source
-selection/revalidation and OverGraph indexing of final knowledge and relevant
-dump references; SWE owns only generic verified import/merge and leaves
-OverGraph outside this contract.
+`ImportStateV2Result` keeps those bounded fields and adds:
+
+- `projection_version`: the exact projection format string
+  (`GRAPH_STATE_PROJECTION_VERSION == "swe.graph.projection.v1"`);
+- `projection_digest`: the 64-hex SHA-256 deterministic lossless projection
+  digest of the **full destination** state from SWE's already verified
+  `snapshot_after` readback (which equals the expected destination state in the
+  readback check above). Pre-existing destination records preserved by additive
+  import are included in this destination projection even though `node_count`
+  and `edge_count` remain the source-union counts.
+
+The journal result contains this compact summary/projection digest only, never
+node/edge payloads or ID lists. Research owns source selection/revalidation and
+OverGraph indexing of final knowledge and relevant dump references; SWE owns
+only generic verified import/merge and leaves OverGraph outside this contract.
+
+### Public destination projection digest
+
+`swe.graph_state.graph_state_projection(snapshot)` and
+`swe.graph_state.graph_state_projection_digest(snapshot)` are the public
+deterministic, versioned, lossless projection API. The projection object is:
+
+```
+{
+  "projection": "swe.graph.projection.v1",
+  "graph_id": <exact GraphSnapshot.graph_id>,
+  "version": <exact GraphSnapshot.version>,
+  "nodes": [
+    {"id": ..., "kinds": [...], "properties": {...}}, ...  # sorted by node id
+  ],
+  "edges": [
+    {"id": ..., "source": ..., "target": ..., "kind": ..., "properties": {...}},
+    ...  # sorted by (source_id, target_id, kind, edge_id)
+  ]
+}
+```
+
+Every node/edge `id`, kind, property key/value (including any locator stored in
+properties), edge endpoint/kind/property and graph id/version value is
+preserved exactly. Canonical JSON (`sort_keys=True`, compact separators,
+ASCII-escaped JSON) preserves every string code point without NFC/CRLF
+normalization; the digest is SHA-256 over those canonical bytes. The
+`projection` field versions the projection schema independently of
+`graph.import_state` operation versions and the `swe.graph.state` artifact
+version. `version` is the exact destination snapshot revision returned by the
+adapter and is part of the digest; any mutation/version change or record change
+changes the digest.
+
+Callers compare the receipt with a live snapshot through the public graph
+boundary API:
+
+```
+live = await boundary.snapshot()
+assert result.projection_version == GRAPH_STATE_PROJECTION_VERSION
+assert result.projection_digest == graph_state_projection_digest(live)
+```
+
+The digest is bound to the exact references, owner session and journal by the
+existing v2 lossless input digest/idempotency identity, `graph.import_state.v2`
+result event and `ImportStateV2Result.from_json` replay validation. The v1
+operation and `ImportStateResult`/`from_json` schema are unchanged and frozen;
+v1 and v2 share the same import, validation, conflict and readback execution
+code.
 
 ## Verification and fail-closed causes
 

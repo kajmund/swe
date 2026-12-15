@@ -35,6 +35,8 @@ from swe.graph_boundary import (
 from swe.graph_operation import (
     GraphOperationRunner,
     GraphStateArtifactReference,
+    ImportStateResult,
+    ImportStateV2Result,
     MemoryOperationJournal,
     OperationArtifactError,
     OperationBudget,
@@ -47,7 +49,12 @@ from swe.graph_operation import (
     STATE_FORMAT,
     STATE_VERSION,
 )
-from swe.graph_state import persist_snapshot
+from swe.graph_state import (
+    GRAPH_STATE_PROJECTION_VERSION,
+    graph_state_projection,
+    graph_state_projection_digest,
+    persist_snapshot,
+)
 from swe.private_backend import ManagedPrivateBackend, PrivateBackendGrant
 from swe.state_session import StateSessionError
 from swe.traverse_host import (
@@ -212,6 +219,28 @@ def _import_envelope(
     invocation_id: str = "import-1",
 ) -> OperationEnvelope:
     return OperationEnvelope.graph_import_state(
+        {
+            "graph_id": graph_id,
+            "sources": [
+                ref.to_json() if isinstance(ref, GraphStateArtifactReference) else ref
+                for ref in references
+            ],
+        },
+        auth_scope="scope",
+        run_id=run_id,
+        invocation_id=invocation_id,
+        budget=OperationBudget(account="host"),
+    )
+
+
+def _import_envelope_v2(
+    graph_id: str,
+    references: list[GraphStateArtifactReference] | list[dict[str, Any]],
+    *,
+    run_id: str = "dest-run",
+    invocation_id: str = "import-v2-1",
+) -> OperationEnvelope:
+    return OperationEnvelope.graph_import_state_v2(
         {
             "graph_id": graph_id,
             "sources": [
@@ -1277,3 +1306,357 @@ def test_import_envelope_rejects_malformed_and_duplicate_sources() -> None:
             run_id="run",
             invocation_id="import",
         )
+
+
+def test_projection_digest_is_deterministic_versioned_and_detects_every_tamper() -> None:
+    nodes = (
+        NodeRecord("n-b", ("Record",), {"title": "B", "locator": "chars:5-9"}),
+        NodeRecord("n-a", ("TextUnit", "Record"), {"title": "A", "nested": {"x": [1, 2]}}),
+    )
+    edges = (
+        EdgeRecord("e-b", "n-b", "n-a", "NEXT", {"weight": 2}),
+        EdgeRecord("e-a", "n-a", "n-b", "MENTIONS", {"label": "x"}),
+    )
+    base = GraphSnapshot(graph_id="graph-a", version=3, nodes=nodes, edges=edges)
+    projection = graph_state_projection(base)
+    assert projection["projection"] == GRAPH_STATE_PROJECTION_VERSION
+    assert GRAPH_STATE_PROJECTION_VERSION == "swe.graph.projection.v1"
+    assert projection["graph_id"] == "graph-a"
+    assert projection["version"] == 3
+    assert [node["id"] for node in projection["nodes"]] == ["n-a", "n-b"]
+    assert [edge["id"] for edge in projection["edges"]] == ["e-a", "e-b"]
+    digest = graph_state_projection_digest(base)
+    assert len(digest) == 64 and int(digest, 16) >= 0
+    # Node/edge input order does not change the sorted deterministic digest.
+    reordered = GraphSnapshot(
+        graph_id="graph-a",
+        version=3,
+        nodes=tuple(reversed(nodes)),
+        edges=tuple(reversed(edges)),
+    )
+    assert graph_state_projection_digest(reordered) == digest
+    # Every lossless field change changes the digest.
+    tampered = [
+        GraphSnapshot(
+            graph_id="graph-b", version=3, nodes=nodes, edges=edges
+        ),
+        GraphSnapshot(graph_id="graph-a", version=4, nodes=nodes, edges=edges),
+        replace(
+            base,
+            nodes=(
+                replace(nodes[0], kinds=("Other",)),
+                nodes[1],
+            ),
+        ),
+        replace(
+            base,
+            nodes=(
+                replace(nodes[0], properties={"title": "B", "locator": "chars:5-10"}),
+                nodes[1],
+            ),
+        ),
+        replace(
+            base,
+            nodes=(
+                nodes[0],
+                replace(nodes[1], properties={"title": "A", "nested": {"x": [1, 3]}}),
+            ),
+        ),
+        replace(
+            base,
+            edges=(replace(edges[0], kind="OTHER"), edges[1]),
+        ),
+        replace(
+            base,
+            edges=(
+                replace(edges[0], source_id="n-a"),
+                edges[1],
+            ),
+        ),
+        replace(
+            base,
+            edges=(
+                replace(edges[0], target_id="n-b"),
+                edges[1],
+            ),
+        ),
+        replace(
+            base,
+            edges=(
+                replace(edges[0], properties={"weight": 3}),
+                edges[1],
+            ),
+        ),
+        replace(base, nodes=(*nodes, NodeRecord("n-extra", ("Record",), {}))),
+        replace(base, edges=(*edges, EdgeRecord("e-extra", "n-a", "n-a", "SELF", {}))),
+    ]
+    for mutated in tampered:
+        assert graph_state_projection_digest(mutated) != digest
+    nfd = replace(
+        base,
+        nodes=(NodeRecord("n", ("Record",), {"locator": "cafe\u0301"}),),
+        edges=(),
+    )
+    nfc = replace(
+        base,
+        nodes=(NodeRecord("n", ("Record",), {"locator": "caf\u00e9"}),),
+        edges=(),
+    )
+    crlf = replace(
+        base,
+        nodes=(NodeRecord("n", ("Record",), {"locator": "a\r\nb"}),),
+        edges=(),
+    )
+    lf = replace(
+        base,
+        nodes=(NodeRecord("n", ("Record",), {"locator": "a\nb"}),),
+        edges=(),
+    )
+    assert graph_state_projection_digest(nfd) != graph_state_projection_digest(nfc)
+    assert graph_state_projection_digest(crlf) != graph_state_projection_digest(lf)
+
+
+@pytest.mark.asyncio
+async def test_import_state_v2_real_traverse_projection_covers_destination_extras_and_replay(
+    private_factory: Any,
+) -> None:
+    store = _Store()
+    source_a = await _persist(
+        private_factory(),
+        store,
+        "v2-source-a",
+        [NodeRecord("n-a", ("TextUnit",), {"locator": "chars:0-4", "text": "a"})],
+        [EdgeRecord("e-a", "n-a", "n-a", "NEXT", {"kind_prop": "a"})],
+    )
+    source_b = await _persist(
+        private_factory(),
+        store,
+        "v2-source-b",
+        [NodeRecord("n-b", ("TextUnit",), {"locator": "chars:4-8", "text": "b"})],
+        [],
+    )
+    dest = private_factory()
+    boundary = GraphBoundary(dest.adapter())
+    await boundary.open_graph("v2-dest")
+    await boundary.mutate(
+        GraphMutation.upsert_node(
+            NodeRecord("n-extra", ("Record",), {"locator": "chars:9-10"})
+        )
+    )
+    journal = MemoryOperationJournal()
+    budget, _ledger = _budget()
+    runner = _runner(boundary, store, journal=journal, budget=budget)
+    envelope = _import_envelope_v2("v2-dest", [source_a, source_b])
+    result = await runner.execute(envelope)
+    value = result.value
+    assert isinstance(value, ImportStateV2Result)
+    assert value.projection_version == GRAPH_STATE_PROJECTION_VERSION
+    assert value.projection_digest == graph_state_projection_digest(
+        await boundary.snapshot()
+    )
+    assert len(value.projection_digest) == 64
+    assert value.node_count == 2
+    assert value.edge_count == 1
+    assert value.imported_node_count == 2
+    assert value.imported_edge_count == 1
+    assert value.existing_node_count == 0
+    assert value.duplicate_node_count == 0
+    snapshot = await boundary.snapshot()
+    nodes, edges = _snapshot_map(snapshot)
+    assert set(nodes) == {"n-a", "n-b", "n-extra"}
+    assert set(edges) == {"e-a"}
+    assert nodes["n-extra"]["properties"] == {"locator": "chars:9-10"}
+    projection = graph_state_projection(snapshot)
+    assert projection == {
+        "projection": "swe.graph.projection.v1",
+        "graph_id": "v2-dest",
+        "version": snapshot.version,
+        "nodes": projection["nodes"],
+        "edges": projection["edges"],
+    }
+    assert {node["id"] for node in projection["nodes"]} == {
+        "n-a",
+        "n-b",
+        "n-extra",
+    }
+
+    # Same exact envelope replays the verified receipt and digest without mutation.
+    replayed = await runner.execute(envelope)
+    assert replayed.replayed is True
+    assert isinstance(replayed.value, ImportStateV2Result)
+    assert replayed.value.projection_digest == value.projection_digest
+    assert replayed.value.to_json() == value.to_json()
+    assert graph_state_projection_digest(await boundary.snapshot()) == value.projection_digest
+    # Changed exact-reference inputs under the same journal identity fail closed.
+    changed = _import_envelope_v2("v2-dest", [source_b, source_a])
+    with pytest.raises(OperationReplayError):
+        await runner.execute(changed)
+
+    # Tampering the real Traverse snapshot changes the public projection digest
+    # for every node/edge/locator/property/kind mutation; it no longer equals
+    # the verified import receipt.
+    live = await boundary.snapshot()
+    node_a = next(node for node in live.nodes if node.node_id == "n-a")
+    edge_a = live.edges[0]
+    for mutated in (
+        replace(
+            live,
+            nodes=(
+                replace(node_a, kinds=("Other",)),
+                *(node for node in live.nodes if node.node_id != "n-a"),
+            ),
+        ),
+        replace(
+            live,
+            nodes=(
+                replace(node_a, properties={**dict(node_a.properties), "locator": "chars:0-5"}),
+                *(node for node in live.nodes if node.node_id != "n-a"),
+            ),
+        ),
+        replace(
+            live,
+            edges=(replace(edge_a, kind="BOGUS"),),
+        ),
+        replace(
+            live,
+            edges=(*live.edges, EdgeRecord("bogus", "n-a", "n-a", "SELF", {})),
+        ),
+    ):
+        assert graph_state_projection_digest(mutated) != value.projection_digest
+
+
+@pytest.mark.asyncio
+async def test_import_state_v2_session_change_pending_no_result_and_retry_digest(
+    private_factory: Any,
+) -> None:
+    store = _Store()
+    source = await _persist(
+        private_factory(),
+        store,
+        "v2-session-source",
+        [NodeRecord("v2-session-node", ("Record",), {"v": 1})],
+        [],
+    )
+    dest = private_factory()
+    run_id = "v2-stateful-import-run"
+
+    class RotatingSessionAdapter(TraverseGraphAdapter):
+        def __init__(self, client: Any) -> None:
+            super().__init__(client, require_state_session=True)
+            self.rotate = False
+
+        async def mutate(self, mutations: Any, *, provenance: Any = None) -> Any:
+            result = await super().mutate(mutations, provenance=provenance)
+            if self.rotate:
+                self.rotate = False
+                graph_id = self.graph_id
+                assert graph_id is not None
+                key = self._client._state_session_marker_key(graph_id, run_id)
+                self._client._internal_state_session_query(
+                    "MATCH (m:SweStateSession {key: $key}) "
+                    "SET m.session_id = $session_id RETURN m.session_id AS session_id",
+                    {"key": key, "session_id": "sess-v2-rotated"},
+                )
+            return result
+
+    adapter = RotatingSessionAdapter(dest._client)
+    boundary = GraphBoundary(adapter)
+    await boundary.open_graph("v2-stateful-dest")
+    await boundary.bootstrap_state_session(run_id, session_id="sess-v2-original")
+    journal = MemoryOperationJournal()
+    budget, ledger = _budget()
+    runner = _runner(boundary, store, journal=journal, budget=budget)
+    adapter.rotate = True
+    with pytest.raises(StateSessionError) as caught:
+        await runner.execute(
+            _import_envelope_v2(
+                "v2-stateful-dest", [source], run_id=run_id
+            )
+        )
+    assert caught.value.reason == "state_session_changed"
+    assert all(event.get("kind") != "result" for event in await _journal_events(journal))
+    assert dest.write_active is False
+    pending = budget.pending()
+    assert len(pending) == 1
+    budget.reconcile_invocation(pending[0].request.invocation_id, release=True)
+    assert len(ledger.release_calls) == 1
+    retried = await runner.execute(
+        _import_envelope_v2("v2-stateful-dest", [source], run_id=run_id)
+    )
+    assert isinstance(retried.value, ImportStateV2Result)
+    assert retried.state_session == "sess-v2-rotated"
+    assert retried.value.projection_version == GRAPH_STATE_PROJECTION_VERSION
+    assert retried.value.projection_digest == graph_state_projection_digest(
+        await boundary.snapshot()
+    )
+    assert dest.write_active is False
+
+
+@pytest.mark.asyncio
+async def test_import_state_v1_result_schema_remains_frozen_without_projection_fields(
+    private_factory: Any,
+) -> None:
+    store = _Store()
+    source = await _persist(
+        private_factory(),
+        store,
+        "v1-source",
+        [NodeRecord("v1-node", ("Record",), {"v": 1})],
+        [],
+    )
+    dest = private_factory()
+    boundary = GraphBoundary(dest.adapter())
+    await boundary.open_graph("v1-dest")
+    runner = _runner(boundary, store)
+    result = await runner.execute(_import_envelope("v1-dest", [source]))
+    assert type(result.value) is ImportStateResult
+    assert "projection_version" not in result.value.to_json()
+    assert "projection_digest" not in result.value.to_json()
+    parsed = ImportStateResult.from_json(result.value.to_json())
+    assert parsed == result.value
+    v2_result = await runner.execute(
+        _import_envelope_v2("v1-dest", [source], invocation_id="import-v2-1")
+    )
+    assert type(v2_result.value) is ImportStateV2Result
+    assert v2_result.value.projection_version == GRAPH_STATE_PROJECTION_VERSION
+    assert v2_result.value.node_count == result.value.node_count
+    assert v2_result.value.projection_digest == graph_state_projection_digest(
+        await boundary.snapshot()
+    )
+
+
+@pytest.mark.asyncio
+async def test_import_state_v2_replay_rejects_malformed_projection_receipt(
+    private_factory: Any,
+) -> None:
+    store = _Store()
+    source = await _persist(
+        private_factory(),
+        store,
+        "v2-replay-source",
+        [NodeRecord("v2-replay-node", ("Record",), {"v": 1})],
+        [],
+    )
+    dest = private_factory()
+    boundary = GraphBoundary(dest.adapter())
+    await boundary.open_graph("v2-replay-dest")
+    journal = MemoryOperationJournal()
+    runner = _runner(boundary, store, journal=journal, budget=_budget()[0])
+    envelope = _import_envelope_v2("v2-replay-dest", [source])
+    first = await runner.execute(envelope)
+    assert isinstance(first.value, ImportStateV2Result)
+    events = journal._events[envelope.idempotency_key]  # type: ignore[attr-defined]
+    result_event = next(event for event in events if event["kind"] == "result")
+    result_event["metadata"]["value"].pop("projection_digest")
+    with pytest.raises(OperationReplayError):
+        await runner.execute(envelope)
+    assert ImportStateV2Result.from_json(first.value.to_json()) == first.value
+    for bad in ("0" * 63, "Z" * 64):
+        payload = first.value.to_json()
+        payload["projection_digest"] = bad
+        with pytest.raises(OperationInputError):
+            ImportStateV2Result.from_json(payload)
+    payload = first.value.to_json()
+    payload["projection_version"] = "other.v1"
+    with pytest.raises(OperationInputError):
+        ImportStateV2Result.from_json(payload)
