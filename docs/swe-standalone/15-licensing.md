@@ -65,7 +65,7 @@ bekräftad, men faktisk publicering är ett separat steg efter PR 4.
   `(MIT OR Apache-2.0) AND Unicode-3.0` och kräver sin Unicode-text.
   genereras med `cargo-about`; native-wheelen inkluderar notiserna och fulla
   licenstexter.
-- `scripts/check_licenses.py` jämför manifest, 41 Rust- och 14 Python-beroenden,
+- `scripts/check_licenses.py` jämför manifest, 41 Rust- och 15 Python-beroenden,
   rot-/paketlicenser och notices fail-closed i CI.
 - PEP 639 `license-files` och SPDX-uttryck finns i båda `pyproject.toml`.
 - `repository`/`homepage` pekar på `https://github.com/kajmund/swe` i Cargo- och

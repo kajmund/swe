@@ -57,6 +57,18 @@ wheels = [
 ]
 
 [[package]]
+name = "overgraph"
+version = "0.18.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/11/06/4de9e2e8d635ea52f5b330dc9bb37a0771c5acdf06d4ca8abdc607939204/overgraph-0.18.0.tar.gz", hash = "sha256:6787f6ee61286ac98be87915475a3dcc7c28f85e5a8c59a29185dbb9a8012a90", size = 2486972, upload-time = "2026-10-28T03:32:28.354Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a4/8a/a4ff3d4f5f4fdfab98b91afa567d2623e4ea55a8dfbf7073a541cf043914/overgraph-0.18.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:3e209776236075b222f312370f107702096ef10b8e21eaccf41670e5cd7991f7", size = 6758054, upload-time = "2026-10-28T03:32:19.873Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/a3/757735006c67547f4c8517f6f7e485d5bd9d145c6f98c62f1410ac2cd93f/overgraph-0.18.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:9fa26f76dbbb89822af86356ad01f229cd10a4743111788f1c9fbd1471ce66a8", size = 6164803, upload-time = "2026-10-28T03:32:21.843Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/31/963ad853a8317a2afedb4d31885d8a1f3234dc6d497bb47fbd2deec9dcb9/overgraph-0.18.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:724d7ad31a238bcdfadf322389c25fd1a1abbba991eb79b8382ee63bda9353e9", size = 6908904, upload-time = "2026-10-28T03:32:23.913Z" },
+    { url = "https://files.pythonhosted.org/packages/04/21/ae646d5934f8a8cd3e9c1c348c8470db8d7ca007527ca9a2c588831bed1f/overgraph-0.18.0-cp310-abi3-win_amd64.whl", hash = "sha256:ab644e58055c2940a1dc509fdf253c633d354f7bdcbd879884a06104546a059f", size = 7288041, upload-time = "2026-10-28T03:32:26.756Z" },
+]
+
+[[package]]
 name = "packaging"
 version = "26.3"
 source = { registry = "https://pypi.org/simple" }
@@ -291,6 +303,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "overgraph" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
@@ -303,6 +316,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "overgraph", specifier = "==0.18.0" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-asyncio", specifier = ">=1.4.0" },
 ]
