@@ -108,6 +108,11 @@ from swe.graph_boundary import (
     PropertyFilter,
     UnsupportedCapabilityError,
 )
+from swe.state_session import (
+    StateSessionError,
+    ensure_no_pending_state_holds,
+    scoped_identity,
+)
 from swe.graph_state import (
     BACKEND_A1,
     BACKEND_A2,
@@ -3991,6 +3996,7 @@ class OperationResult:
     events: tuple[OperationEvent, ...]
     replayed: bool = False
     budget_spent_milli: int | None = None
+    state_session: str = ""
     ok: bool = True
 
     @property
@@ -4106,7 +4112,33 @@ class GraphOperationRunner:
                     f"{self._active_run_id!r}",
                     path="run_id",
                 )
-        key = envelope.idempotency_key
+        state_session = (
+            await self._boundary.resolve_state_session(envelope.run_id)
+            if self._boundary.state_session_required
+            else None
+        )
+        session_id = state_session.session_id if state_session is not None else ""
+        key = scoped_identity(
+            envelope.idempotency_key,
+            purpose="graph_operation_journal",
+            session_id=session_id,
+        )
+        base_budget_invocation_id = (
+            envelope.budget_invocation_id or envelope.invocation_id
+        )
+        effective_budget_invocation_id = scoped_identity(
+            base_budget_invocation_id,
+            purpose="graph_operation_budget",
+            session_id=session_id,
+        )
+        if state_session is not None and self._budget is not None:
+            ensure_no_pending_state_holds(
+                self._budget,
+                run_id=envelope.run_id,
+                logical_invocation_id=base_budget_invocation_id,
+                state_session=session_id,
+                invocation_id=effective_budget_invocation_id,
+            )
         recorded = await self._read(key)
         recorded_events = tuple(self._parse_event(event) for event in recorded)
 
@@ -4133,7 +4165,13 @@ class GraphOperationRunner:
             None,
         )
         if result_event is not None:
-            return self._replay(envelope, key, recorded_events, result_event)
+            return self._replay(
+                envelope,
+                key,
+                recorded_events,
+                result_event,
+                state_session=session_id,
+            )
         if any(event.kind == EVENT_STARTED for event in recorded_events):
             raise OperationReplayError(
                 f"operation {envelope.operation!r} started but has no recorded "
@@ -4337,13 +4375,13 @@ class GraphOperationRunner:
                 budget_account = envelope.budget.account
                 request = BudgetRequest(
                     run_id=envelope.run_id,
-                    invocation_id=(
-                        envelope.budget_invocation_id or envelope.invocation_id
-                    ),
+                    invocation_id=effective_budget_invocation_id,
                     node_id=envelope.operation,
                     kind="graph_operation",
                     name=envelope.operation,
                     input=thaw_json(envelope.inputs),
+                    logical_invocation_id=base_budget_invocation_id,
+                    state_session=session_id,
                 )
                 try:
                     reservation = self._budget.reserve(request)
@@ -4412,6 +4450,10 @@ class GraphOperationRunner:
         try:
             try:
                 value = await self._dispatch(envelope, prepared)
+                if state_session is not None:
+                    await self._require_unchanged_state_session(
+                        state_session, envelope.run_id
+                    )
             except asyncio.CancelledError as exc:
                 await self._record_cancelled_safely(key, record, exc)
                 if reservation is not None and self._budget is not None:
@@ -4444,6 +4486,17 @@ class GraphOperationRunner:
                     metadata={"cause": exc.cause},
                 )
                 await self._settle_failure(reservation, exc)
+                settled = True
+                raise
+            except StateSessionError as exc:
+                await record(
+                    EVENT_ADAPTER_FAILED,
+                    ok=False,
+                    error=_describe(exc),
+                    metadata={"cause": exc.reason},
+                )
+                if reservation is not None and self._budget is not None:
+                    self._budget.mark_pending(reservation)
                 settled = True
                 raise
             except Exception as exc:
@@ -4509,6 +4562,7 @@ class GraphOperationRunner:
                 events=tuple(events),
                 replayed=False,
                 budget_spent_milli=spent,
+                state_session=session_id,
             )
             if settlement_error is not None:
                 raise settlement_error
@@ -5480,12 +5534,31 @@ class GraphOperationRunner:
             pages += used
         return sorted(edges.values(), key=lambda edge: edge.edge_id), pages
 
+    async def _require_unchanged_state_session(
+        self, expected: object, run_id: str
+    ) -> None:
+        try:
+            current = await self._boundary.resolve_state_session(run_id)
+        except Exception as exc:  # noqa: BLE001 - session loss during effect is unknown
+            raise StateSessionError(
+                f"state session changed during operation: {exc}",
+                reason="state_session_changed",
+            ) from exc
+        expected_id = getattr(expected, "session_id", "")
+        if current.session_id != expected_id:
+            raise StateSessionError(
+                "state session changed during operation",
+                reason="state_session_changed",
+            )
+
     def _replay(
         self,
         envelope: OperationEnvelope,
         key: str,
         recorded_events: tuple[OperationEvent, ...],
         result_event: OperationEvent,
+        *,
+        state_session: str = "",
     ) -> OperationResult:
         if not any(event.kind == EVENT_STARTED for event in recorded_events):
             raise OperationReplayError(
@@ -5574,6 +5647,7 @@ class GraphOperationRunner:
             events=recorded_events,
             replayed=True,
             budget_spent_milli=spent,
+            state_session=state_session,
         )
 
 

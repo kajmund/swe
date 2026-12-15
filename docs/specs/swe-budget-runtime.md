@@ -46,7 +46,8 @@ inside `reserve` or `settle`.
 
 ```python
 BudgetRequest(
-    run_id, invocation_id, node_id, kind, name, input
+    run_id, invocation_id, node_id, kind, name, input,
+    logical_invocation_id="", state_session=""
 )
 
 BudgetOutcome(
@@ -300,3 +301,46 @@ Repeated runs measured 8–10% overhead. The budget run reserved and settled
 remainder-release events (each settlement spent its full one-unit
 reservation). The overhead is diagnostic, not a hard CI gate; the test's
 assertion is intentionally generous (`<= 5x + 1s`).
+
+
+## Stateful execution-session budget metadata
+
+`BudgetRequest` optionally carries `state_session` and `logical_invocation_id`.
+For stateful session operations, budget invocation ids and ledger keys are
+scoped with lossless structured identity. Stateful ledger keys use the
+versioned colon-free namespace `swe-session-v1-` followed by unpadded canonical
+base64url of canonical ASCII JSON list
+`[run_id, effective_invocation_id, logical_invocation_id, state_session, suffix]`.
+Typed identities must be valid Unicode scalar strings; surrogate code points
+are rejected with `BudgetError` before ledger I/O, and lone surrogate escapes
+in stored typed keys fail restore closed. This keeps the v1 encoding injective
+for accepted inputs. Legacy keys keep the exact unchanged format
+`<run_id>:<invocation_id>:<suffix>`. Because legacy keys always contain `:`
+delimiters and stateful keys contain none, the two namespaces cannot collide
+for any run/invocation IDs (including colons, `sfs1.` lookalikes and Unicode).
+`RuntimeBudget.restore()` enforces strict canonical unpadded base64url and
+canonical JSON round-trip, decodes only the typed prefix, validates the encoded
+suffix and run id against the reserve event, and fails closed with
+`BudgetStateError` on malformed, non-canonical or mismatched typed keys. A
+legacy prefix-lookalike is recognized only if it matches the actual legacy
+event shape; legacy keys are never interpreted as typed stateful metadata.
+
+Requests with empty `state_session` keep legacy key format and behavior.
+Holds are distinguished as follows:
+
+- A `BudgetReservation` has `locally_owned=True` only when created or actively
+  admitted by the current live `RuntimeBudget` instance; `restore()` always
+  creates `PENDING` reservations with `locally_owned=False`. A restored hold is
+  never assumed active after resume.
+- Stateful operations fail closed when their run has an unresolved untyped
+  hold that is not a live locally owned `RESERVED` reservation (so legacy,
+  restored, pending or unknown holds block), or a typed unresolved
+  prior-session hold for the same logical delivery.
+- Live locally owned `RESERVED` untyped holds from concurrent normal workflow
+  handlers/providers in the same run are allowed, including a parent handler
+  that invokes a stateful operation.
+
+The host reconciles unresolved holds exactly with
+`reconcile_invocation(invocation_id, ...)`. No legacy key rewrite or migration
+is performed, and no second ledger is introduced. See
+[execution sessions](swe-execution-session.md).
