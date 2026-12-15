@@ -20,6 +20,7 @@ import pytest
 
 from swe.budget import BudgetRequest, RuntimeBudget
 from swe.graph_boundary import (
+    EdgePattern,
     EdgeRecord,
     GraphBoundary,
     GraphCapabilities,
@@ -27,6 +28,7 @@ from swe.graph_boundary import (
     GraphMutationConflictError,
     GraphSnapshot,
     InMemoryGraphAdapter,
+    NodePattern,
     NodeRecord,
     PrivateBackendGrantError,
 )
@@ -586,6 +588,31 @@ async def test_import_reference_validation_shared_and_descriptor_capability_fail
     assert (await shared_boundary.snapshot()).nodes == ()
 
 
+async def _assert_private_adapter_reads_fail_closed(
+    adapter: TraverseGraphAdapter,
+) -> None:
+    with pytest.raises(PrivateBackendGrantError):
+        _ = adapter.client
+    with pytest.raises(PrivateBackendGrantError):
+        await adapter.open("grant-graph")
+    with pytest.raises(PrivateBackendGrantError):
+        await adapter.query_nodes(NodePattern())
+    with pytest.raises(PrivateBackendGrantError):
+        await adapter.query_edges(EdgePattern())
+    with pytest.raises(PrivateBackendGrantError):
+        await adapter.snapshot()
+    with pytest.raises(PrivateBackendGrantError):
+        adapter.counts()
+    with pytest.raises(PrivateBackendGrantError):
+        adapter.node_counts()
+    with pytest.raises(PrivateBackendGrantError):
+        adapter.edge_counts()
+    with pytest.raises(PrivateBackendGrantError):
+        await adapter.resolve_state_session("grant-graph", "state")
+    with pytest.raises(PrivateBackendGrantError):
+        await adapter.bootstrap_state_session("grant-graph", "state")
+
+
 @pytest.mark.asyncio
 async def test_managed_private_grant_is_revocable_non_serializable_and_process_bound(
     private_factory: Any, monkeypatch: pytest.MonkeyPatch
@@ -627,6 +654,7 @@ async def test_managed_private_grant_is_revocable_non_serializable_and_process_b
     monkeypatch.setattr(os, "getpid", lambda: real_pid + 1)
     with pytest.raises(PrivateBackendGrantError, match="owner process"):
         backend.verify_grant(grant)
+    await _assert_private_adapter_reads_fail_closed(adapter)
     monkeypatch.setattr(os, "getpid", lambda: real_pid)
     backend.verify_grant(grant)
 
@@ -637,6 +665,7 @@ async def test_managed_private_grant_is_revocable_non_serializable_and_process_b
         backend.verify_grant(grant)
     with pytest.raises(PrivateBackendGrantError):
         backend.adapter()
+    await _assert_private_adapter_reads_fail_closed(adapter)
     with pytest.raises(PrivateBackendGrantError):
         await boundary.snapshot()
     with pytest.raises(PrivateBackendGrantError):
@@ -671,6 +700,7 @@ async def test_managed_private_restart_fresh_instance_and_stale_credentials_deni
     assert backend.grant is not old_grant
     with pytest.raises(PrivateBackendGrantError):
         backend.verify_grant(old_grant)
+    await _assert_private_adapter_reads_fail_closed(old_adapter)
     with pytest.raises(PrivateBackendGrantError):
         await old_boundary.snapshot()
     with pytest.raises(PrivateBackendGrantError):

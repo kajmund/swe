@@ -1363,15 +1363,18 @@ class TraverseGraphAdapter:
 
     def counts(self) -> dict[str, int]:
         self._require("query")
+        self._require_private_grant_if_claimed()
         graph_id = self._open_graph()
         return self._client.counts(graph_id=graph_id)
 
     def node_counts(self) -> dict[str, int]:
         self._require("query")
+        self._require_private_grant_if_claimed()
         return self._client.node_counts(graph_id=self._open_graph())
 
     def edge_counts(self) -> dict[str, int]:
         self._require("query")
+        self._require_private_grant_if_claimed()
         return self._client.edge_counts(graph_id=self._open_graph())
 
     def _open_graph(self) -> str:
