@@ -33,6 +33,8 @@ settle/release/reconcile reject it. Use ``reservation_for`` or
 
 from __future__ import annotations
 
+import base64
+import json
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -74,7 +76,18 @@ class ReservationState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class BudgetRequest:
-    """One handler or provider invocation presented to the policy."""
+    """One handler or provider invocation presented to the policy.
+
+    ``state_session`` and ``logical_invocation_id`` identify a stateful
+    operation's verified execution-state session and stable logical delivery.
+    Stateful requests use the versioned colon-free ``swe-session-v1-`` ledger
+    key namespace, which losslessly encodes both values together with the run,
+    effective invocation and operation suffix. This namespace is structurally
+    disjoint from legacy colon-delimited keys, so host restore/reconciliation
+    can distinguish same-session concurrent holds from prior-session holds
+    without interpreting legacy strings as metadata. Empty ``state_session``
+    preserves legacy keys and behavior unchanged.
+    """
 
     run_id: str
     invocation_id: str
@@ -82,6 +95,8 @@ class BudgetRequest:
     kind: str
     name: str
     input: Mapping[str, Any] = field(default_factory=dict)
+    logical_invocation_id: str = ""
+    state_session: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +164,58 @@ def _require_amount(value: object, *, path: str) -> int:
     return value
 
 
+_STATEFUL_KEY_PREFIX = "swe-session-v1-"
+
+
+def _encode_stateful_key(request: BudgetRequest, suffix: str) -> str:
+    """Typed, versioned, colon-free stateful ledger key namespace.
+
+    Legacy keys always have the colon-delimited shape
+    ``<run_id>:<invocation_id>:<suffix>``; the stateful namespace therefore
+    uses only ``[A-Za-z0-9_-]`` characters (prefix + unpadded base64url of a
+    lossless JSON tuple containing run, effective invocation, logical delivery,
+    verified session and suffix). It is structurally disjoint from every
+    legacy key for arbitrary run/invocation IDs including colons, ``sfs1.``
+    lookalikes and Unicode.
+    """
+
+    payload = json.dumps(
+        [
+            request.run_id,
+            request.invocation_id,
+            request.logical_invocation_id or request.invocation_id,
+            request.state_session,
+            suffix,
+        ],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    return _STATEFUL_KEY_PREFIX + encoded
+
+
+def _decode_stateful_key(key: str) -> tuple[str, str, str, str, str] | None:
+    if not key.startswith(_STATEFUL_KEY_PREFIX) or ":" in key:
+        return None
+    raw = key[len(_STATEFUL_KEY_PREFIX) :]
+    try:
+        padding = "=" * (-len(raw) % 4)
+        decoded = base64.urlsafe_b64decode((raw + padding).encode("ascii"))
+        parsed = json.loads(decoded.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 - malformed typed key fails closed
+        raise BudgetStateError("malformed stateful budget key", path="budget") from exc
+    if (
+        not isinstance(parsed, list)
+        or len(parsed) != 5
+        or not all(isinstance(item, str) and item for item in parsed)
+    ):
+        raise BudgetStateError("malformed stateful budget key", path="budget")
+    return parsed[0], parsed[1], parsed[2], parsed[3], parsed[4]
+
+
 def _key(request: BudgetRequest, suffix: str) -> str:
+    if request.state_session:
+        return _encode_stateful_key(request, suffix)
     return f"{request.run_id}:{request.invocation_id}:{suffix}"
 
 
@@ -572,16 +638,28 @@ class RuntimeBudget:
                 continue
             if kind == "reserve":
                 key = str(event.get("key", ""))
-                prefix = f"{event_run}:"
                 suffix = ":reserve"
-                if not (key.startswith(prefix) and key.endswith(suffix)):
-                    continue
-                invocation_id = key[len(prefix) : -len(suffix)]
-                if not invocation_id:
-                    continue
+                typed = _decode_stateful_key(key)
+                if typed is not None:
+                    key_run, invocation_id, logical_id, state_session, key_suffix = typed
+                    if key_suffix != "reserve" or key_run != event_run:
+                        raise BudgetStateError(
+                            "stateful budget key does not match reserve event",
+                            path="budget",
+                        )
+                else:
+                    prefix = f"{event_run}:"
+                    if not (key.startswith(prefix) and key.endswith(suffix)):
+                        continue
+                    segment = key[len(prefix) : -len(suffix)]
+                    if not segment:
+                        continue
+                    invocation_id, logical_id, state_session = segment, segment, ""
                 records[reservation_id] = {
                     "run_id": event_run,
                     "invocation_id": invocation_id,
+                    "logical_invocation_id": logical_id,
+                    "state_session": state_session,
                     "amount": int(event.get("amount_milli", 0)),
                     "state": ReservationState.PENDING,
                     "spent": 0,
@@ -607,6 +685,8 @@ class RuntimeBudget:
                 kind="restored",
                 name="ledger",
                 input={},
+                logical_invocation_id=record["logical_invocation_id"],
+                state_session=record["state_session"],
             )
             reservation = BudgetReservation(
                 request=request,

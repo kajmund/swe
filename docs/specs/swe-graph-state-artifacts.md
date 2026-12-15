@@ -162,6 +162,12 @@ behavior visible and the operation fails closed without retry.
   `auth_scope` exactly, so changed inputs never replay. A new restore
   invocation always reads and verifies the store; a new persist invocation
   always writes through `put_if_absent`.
+- When the boundary declares a verifiable backend session
+  (`state_session_required`; see
+  [execution sessions](swe-execution-session.md)), operations resolve the
+  session marker read-only before journal/budget/effect and scope journal and
+  budget identities to it. A missing/changed session fails closed (a change
+  during an effect leaves a pending hold, never a success receipt).
 - Budget reserves before dispatch and settlement follows the existing
   `RuntimeBudget` contract, using raw identifier strings. An artifact store or
   stored-artifact failure after `started` records `artifact_store_failed`; an

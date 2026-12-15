@@ -607,6 +607,48 @@ class GraphBoundary:
     def graph_id(self) -> str | None:
         return self._session.graph_id if self._session else None
 
+    @property
+    def state_session_required(self) -> bool:
+        """True when the adapter opts into the verifiable state-session contract."""
+
+        return bool(getattr(self._adapter, "state_session_required", False))
+
+    async def bootstrap_state_session(
+        self, state_key: str, *, session_id: str | None = None
+    ) -> StateSession:
+        """Controlled host bootstrap for the open graph's backend session marker."""
+
+        bootstrap = getattr(self._adapter, "bootstrap_state_session", None)
+        if not callable(bootstrap):
+            raise StateSessionError(
+                "adapter has no state-session bootstrap capability",
+                reason="state_session_capability_missing",
+            )
+        graph_id = self.graph_id
+        if graph_id is None:
+            raise StateSessionError(
+                "state-session bootstrap requires an open graph",
+                reason="state_session_graph_closed",
+            )
+        return await bootstrap(graph_id, state_key, session_id=session_id)
+
+    async def resolve_state_session(self, state_key: str) -> StateSession:
+        """Resolve the current backend session marker read-only; fail closed."""
+
+        resolve = getattr(self._adapter, "resolve_state_session", None)
+        if not callable(resolve):
+            raise StateSessionError(
+                "adapter has no state-session resolution capability",
+                reason="state_session_capability_missing",
+            )
+        graph_id = self.graph_id
+        if graph_id is None:
+            raise StateSessionError(
+                "state-session resolution requires an open graph",
+                reason="state_session_graph_closed",
+            )
+        return await resolve(graph_id, state_key)
+
     async def open_graph(self, graph_id: str) -> GraphSession:
         try:
             session = await self._adapter.open(graph_id)

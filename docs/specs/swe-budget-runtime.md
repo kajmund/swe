@@ -46,7 +46,8 @@ inside `reserve` or `settle`.
 
 ```python
 BudgetRequest(
-    run_id, invocation_id, node_id, kind, name, input
+    run_id, invocation_id, node_id, kind, name, input,
+    logical_invocation_id="", state_session=""
 )
 
 BudgetOutcome(
@@ -300,3 +301,29 @@ Repeated runs measured 8–10% overhead. The budget run reserved and settled
 remainder-release events (each settlement spent its full one-unit
 reservation). The overhead is diagnostic, not a hard CI gate; the test's
 assertion is intentionally generous (`<= 5x + 1s`).
+
+
+## Stateful execution-session budget metadata
+
+`BudgetRequest` optionally carries `state_session` and `logical_invocation_id`.
+For stateful session operations, budget invocation ids and ledger keys are
+scoped with lossless structured identity. Stateful ledger keys use the
+versioned colon-free namespace `swe-session-v1-` followed by unpadded
+base64url of a lossless ASCII JSON list
+`[run_id, effective_invocation_id, logical_invocation_id, state_session, suffix]`.
+Legacy keys keep the exact unchanged format
+`<run_id>:<invocation_id>:<suffix>`. Because legacy keys always contain `:`
+delimiters and stateful keys contain none, the two namespaces cannot collide
+for any run/invocation IDs (including colons, `sfs1.` lookalikes and Unicode).
+`RuntimeBudget.restore()` decodes only the typed prefix, validates the encoded
+suffix and run id against the reserve event, and fails closed with
+`BudgetStateError` on malformed or mismatched typed keys. Legacy keys are
+never interpreted as typed stateful metadata.
+
+Requests with empty `state_session` keep legacy key format and behavior.
+Stateful operations fail closed when their run has an unresolved legacy/untyped
+hold (empty `state_session`) or a typed unresolved prior-session hold for the
+same logical delivery; the host reconciles it exactly with
+`reconcile_invocation(invocation_id, ...)`. No legacy key rewrite or migration
+is performed, and no second ledger is introduced. See
+[execution sessions](swe-execution-session.md).

@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from swe.budget import RuntimeBudget
 from swe.cache import DecisionCache
+from swe.state_session import StatefulNodePolicy
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,11 @@ class InvocationRecord:
     New failures store the normalized ``{kind, message, path}`` mapping with an
     optional opaque JSON ``payload``. Domain kinds are host data; SWE does not
     interpret them. ``RunStore`` must persist it as a JSON value, not ``str()``.
+
+    ``state_session`` binds a completed stateful-node result to the verified
+    execution-state session marker that produced it. Hosts implementing
+    ``WorkflowResources.stateful_nodes`` must persist and restore this field;
+    legacy/empty values fail closed on stateful resume.
     """
 
     invocation_id: str
@@ -52,6 +58,7 @@ class InvocationRecord:
     ok: bool
     value: Any
     error: str | Mapping[str, Any] | None
+    state_session: str = ""
 
 
 class RunStore(Protocol):
@@ -158,6 +165,15 @@ class WorkflowResources:
     releases only the unused reservation. Cancel after it keeps the charge
     pending and records ``ChargePendingReconciliation``. Undeclared nodes are
     unchanged.
+
+    ``stateful_nodes`` opts into the generic stateful-node/rehydration contract
+    (``swe.execution-session.v1``): completed stateful task results are bound to
+    a verified execution-state session and, on resume under a changed session,
+    rehydrated through the node's explicit pure/ephemeral ``rehydrate``
+    callback instead of replaying a stale historical receipt. Provider
+    decisions and external-delivery nodes cannot be stateful. ``state_session``
+    resolves the current verified session id read-only before replay/dispatch
+    and budget; missing markers fail closed.
     """
 
     providers: Mapping[str, Callable[..., Awaitable[Any]]] = field(
@@ -170,3 +186,5 @@ class WorkflowResources:
     action_timeouts: Mapping[str, int] = field(default_factory=dict)
     budget: RuntimeBudget | None = None
     effect_deliveries: Mapping[str, str] = field(default_factory=dict)
+    state_session: Callable[[str], Any] | None = None
+    stateful_nodes: Mapping[str, StatefulNodePolicy] = field(default_factory=dict)

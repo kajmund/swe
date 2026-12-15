@@ -485,6 +485,50 @@ async def _run_handler(
         reset_current_invocation(token)
 
 
+async def run_rehydrator(
+    effect: Mapping[str, Any],
+    policy: Any,
+    nodes: Mapping[str, Any],
+    semaphore: CapacityLimiter,
+    now_ms: NowMs,
+    handle: InvocationHandle | None,
+) -> HandlerOutcome:
+    """SWE-dispatched pure/ephemeral stateful-node rehydration callback.
+
+    No workflow-node budget is reserved or settled for the rehydration attempt;
+    the original logical node settlement remains authoritative and actual SWE
+    operations called by the callback are budgeted by those operations.
+    """
+
+    invocation_id = str(effect["invocation_id"])
+    node_id = str(effect["node_id"])
+    token = bind_current_invocation(handle)
+    try:
+        async with semaphore:
+            output = await policy.rehydrate(effect["input"])
+        output = require_json_value(output, node_id=node_id)
+        validate_output_schema(nodes[node_id], output, node_id=node_id)
+        return _outcome(invocation_id, node_id, now_ms=now_ms, ok=True, value=output)
+    except asyncio.CancelledError:
+        return _outcome(invocation_id, node_id, now_ms=now_ms, cancelled=True)
+    except SweHandlerError as exc:
+        return _outcome(
+            invocation_id,
+            node_id,
+            now_ms=now_ms,
+            value=invocation_error_from_exception(exc),
+        )
+    except Exception as exc:  # noqa: BLE001 - handler boundary returns typed failures
+        return _outcome(
+            invocation_id,
+            node_id,
+            now_ms=now_ms,
+            value=invocation_error_from_exception(exc),
+        )
+    finally:
+        reset_current_invocation(token)
+
+
 async def _run_provider(
     effect: Mapping[str, Any],
     dispatch: ProviderDispatch,

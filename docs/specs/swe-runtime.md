@@ -149,3 +149,17 @@ prompt catalog. It makes no exactly-once claim for unknown external side effects
 that guarantee requires an idempotent external system or fail-stop recovery.
 Cancel and timeout are at-most-once for the machine and the journal, not for
 unknown provider or OS effects.
+
+
+## Stateful nodes and rehydration
+
+`WorkflowResources.stateful_nodes` declares task nodes whose completed results
+depend on a verifiable execution session (`WorkflowResources.state_session`).
+Non-stateful nodes and providers keep the existing historical replay contract.
+On resume, a completed stateful node whose recorded `InvocationRecord.state_session`
+differs from the current verified session (or a missing legacy binding) fails
+closed or is rehydrated through the node's explicit pure/ephemeral callback;
+SWE owns dispatch, handles, cancellation and deadline, does not re-run the
+original handler, does not settle a duplicate workflow-node charge, and
+requires the stable semantic result to match. See
+[execution sessions](swe-execution-session.md).
