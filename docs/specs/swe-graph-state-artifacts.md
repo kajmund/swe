@@ -15,11 +15,18 @@
   lossless artifact bytes from the host-injected store using the reference,
   verifies the bytes and the artifact format/version/content digest, and
   restores through the existing `mutate` capability as `RestoreStateV2Result`.
+- `graph.import_state.v1` (`IMPORT_STATE_OPERATION_ID`) imports 1..N exact
+  artifact references additively into the open destination graph without
+  replacing, deleting or silently overwriting destination state. It requires
+  the `snapshot`, `mutate` and `private_run_backend` capabilities on a
+  host-managed private run backend and a host-injected artifact store, and
+  returns a bounded `ImportStateResult`.
 
-The envelope constructors are `OperationEnvelope.graph_persist_state_v2(...)`
-and `OperationEnvelope.graph_restore_state_v2(...)`. Both reuse the existing
-runner journal, authorization scope, idempotency/replay mechanism and
-`RuntimeBudget` lifecycle. Their input digest and idempotency key use the
+The envelope constructors are `OperationEnvelope.graph_persist_state_v2(...)`,
+`OperationEnvelope.graph_restore_state_v2(...)` and
+`OperationEnvelope.graph_import_state(...)`. All reuse the existing runner
+journal, authorization scope, idempotency/replay mechanism and `RuntimeBudget`
+lifecycle. Their input digest and idempotency key use the
 lossless v2 identity described below; v1 identity is unchanged.
 
 ## Host artifact store
@@ -122,6 +129,91 @@ graph id fails closed with `OperationInputError` (`artifact graph ... is not
 the target graph ...`) before any mutation. The two identities stay separate
 in the reference and restore input so a future contract can opt into a
 different destination rule without changing the reference schema.
+
+## Verified additive import (`graph.import_state.v1`)
+
+`ImportStateInputs` contains the destination `graph_id` and `sources`: 1..N
+exact `GraphStateArtifactReference` values. Inline artifacts and a
+conflict-winner policy are rejected; identical duplicate references in the
+same input are rejected with `OperationInputError` (`sources`). Source graph
+ids are preserved exactly in each reference and may differ from the
+destination graph id.
+
+Before any destination snapshot or mutation, every reference is read from the
+injected `ArtifactStore` and verified exactly as restore v2 verifies bytes,
+size, `artifact_sha256`, deterministic lossless JSON, format/version,
+source graph id, content digest and record/edge validity. Validation failure
+uses the same `OperationArtifactError` causes (`artifact_store_absent`,
+`artifact_store_invalid`, `artifact_store_error`, `artifact_missing`,
+`artifact_tampered`, `artifact_malformed`, `reference_mismatch`).
+
+### Exact additive union and fail-closed overlap
+
+Records are keyed by node id for nodes and edge id for edges. Equality is
+exact lossless comparison of the raw record (node kinds/properties; edge
+source/target/kind/properties), with no NFC or CR/LF normalization:
+
+- identical records repeated across sources are deduplicated once;
+- the same record already present identically in the destination is skipped;
+- a source/source or source/destination record with the same id but different
+  exact content fails closed with `OperationImportConflictError` **before any
+  mutation**;
+- all source edges must resolve endpoints inside the imported node union;
+- destination records not mentioned by the sources are preserved untouched.
+
+Only missing nodes and edges are written, in sorted node-then-edge order via
+the existing `GraphBoundary.mutate` capability. There is no clear, delete or
+whole-destination replacement. A pre-mutation snapshot and post-mutation
+readback must both match the exact expected destination state (before state
+plus missing imported records); readback mismatch fails closed.
+
+### Managed private backend and partial-mutation boundary
+
+`graph.import_state.v1` is supported only on a host-managed private run
+backend (`ManagedPrivateTraverseBackend`) issuing a revocable, non-serializable
+`PrivateBackendGrant` from an actual started isolated server instance. It
+requires the `snapshot`, `mutate` and `private_run_backend` capabilities; an
+adapter without the managed grant (shared or persistent backend) fails with
+`OperationCapabilityError` before `started`, budget reservation or artifact
+reads. Snapshot/readback is correctness verification, not concurrency
+protection: all SWE write paths on the grant-bound backend (mutate, restore,
+legacy alias commit and additional adapters) are serialized by the lifecycle
+owner write ownership, which import holds across its entire preflight,
+mutation and readback. Grant validity is verified before dispatch and during
+the effect; revoked/stale grants and concurrent owner writes fail closed.
+See [managed private run backends](swe-managed-private-backend.md) for the
+explicit host-isolation prerequisite, lifecycle/credential restart rules and
+owner-write serialization contract. There is no general distributed lease or
+backend fencing claim.
+
+Traverse adapter mutation application is sequential and not claimed atomic.
+If a mutation raises, returns an inconsistent applied count, readback fails or
+readback differs, `graph.import_state.v1` raises
+`OperationImportMutationError` (`import_mutation_failed` or
+`import_readback_mismatch`). No result marker is written, no atomic rollback
+is claimed, and any already-applied destination records remain visible. The
+runner records `adapter_failed`, leaves the `RuntimeBudget` hold **pending**
+for host reconciliation and refuses a retry of the same started journal key
+with `OperationReplayError`. A session change during dispatch follows the
+existing `swe.execution-session.v1` rule: no result marker and pending hold
+until host reconcile.
+
+### Bounded result and provenance
+
+`ImportStateResult` returns only compact metadata, never node/edge payloads or
+full ID lists:
+
+- `graph_id`, union `node_count`/`edge_count`, `imported_*` counts,
+  `existing_*` counts, `duplicate_*` counts and `applied`;
+- `sources`: one `ImportSourceSummary` per input reference preserving the
+  exact `GraphStateArtifactReference`, its node/edge counts and
+  `membership_digest` = SHA-256 over lossless JSON
+  `{"nodes": sorted node ids, "edges": sorted edge ids}` of that source.
+
+The journal result contains this summary only. Research owns source
+selection/revalidation and OverGraph indexing of final knowledge and relevant
+dump references; SWE owns only generic verified import/merge and leaves
+OverGraph outside this contract.
 
 ## Verification and fail-closed causes
 

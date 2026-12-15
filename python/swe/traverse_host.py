@@ -16,6 +16,7 @@ an ephemeral server can hold more than one working graph without a directory.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -35,6 +36,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from swe.private_backend import (
+    ManagedPrivateBackend,
+    PrivateBackendGrant,
+    PrivateBackendGrantError,
+)
 from swe.state_session import StateSession, StateSessionError
 from swe.graph_boundary import (
     MAX_LIMIT,
@@ -912,6 +918,17 @@ class TraverseGraphAdapter:
         require_state_session: bool = False,
     ) -> None:
         self._client = client
+        private_backend = getattr(client, "_managed_private_backend", None)
+        private_grant = getattr(client, "_managed_private_grant", None)
+        if private_backend is not None and (
+            not isinstance(private_backend, ManagedPrivateBackend)
+            or not isinstance(private_grant, PrivateBackendGrant)
+        ):
+            raise PrivateBackendGrantError(
+                "managed private backend client has no valid issued grant"
+            )
+        self._private_backend: ManagedPrivateBackend | None = private_backend
+        self._private_grant: PrivateBackendGrant | None = private_grant
         advertised = capabilities or GraphCapabilities(
             query=True,
             mutate=True,
@@ -919,12 +936,17 @@ class TraverseGraphAdapter:
             pagination=True,
         )
         # The descriptor is always truthful: this thin adapter has no generic
-        # traversal planner and stores no provenance.
+        # traversal planner and stores no provenance. A managed private client
+        # forces the private capability on regardless of a caller descriptor,
+        # so a descriptor cannot bypass grant/write-owner enforcement.
         self._capabilities = GraphCapabilities(
             query=advertised.query,
             mutate=advertised.mutate,
             snapshot=advertised.snapshot,
             pagination=advertised.pagination,
+            private_run_backend=(
+                advertised.private_run_backend or self._private_backend is not None
+            ),
         )
         self._name = name
         self._graph_id: str | None = None
@@ -941,6 +963,10 @@ class TraverseGraphAdapter:
 
     @property
     def client(self) -> TraverseClient:
+        if self._private_backend is not None:
+            raise PrivateBackendGrantError(
+                "managed private backend client is not exposed"
+            )
         return self._client
 
     @property
@@ -951,7 +977,39 @@ class TraverseGraphAdapter:
     def state_session_required(self) -> bool:
         return self._require_state_session
 
+    def _require_private_grant(self) -> None:
+        if self._private_backend is None or self._private_grant is None:
+            raise PrivateBackendGrantError(
+                "adapter is not bound to a managed private run backend"
+            )
+        self._private_backend.verify_grant(self._private_grant)
+
+    def _require_private_grant_if_claimed(self) -> None:
+        if self._private_backend is not None:
+            self._require_private_grant()
+        elif self.capabilities.private_run_backend:
+            raise PrivateBackendGrantError(
+                "private_run_backend capability requires an issued managed grant"
+            )
+
+    async def verify_private_backend(self) -> None:
+        self._require_private_grant()
+
+    async def acquire_private_write(self) -> str:
+        self._require_private_grant()
+        assert self._private_backend is not None
+        assert self._private_grant is not None
+        return await self._private_backend.acquire_private_write(self._private_grant)
+
+    async def release_private_write(self, token: str) -> None:
+        if self._private_backend is None or self._private_grant is None:
+            raise PrivateBackendGrantError(
+                "adapter is not bound to a managed private run backend"
+            )
+        await self._private_backend.release_private_write(self._private_grant, token)
+
     async def resolve_state_session(self, graph_id: str, state_key: str) -> StateSession:
+        self._require_private_grant_if_claimed()
         return self._client.resolve_state_session(graph_id, state_key)
 
     async def bootstrap_state_session(
@@ -961,6 +1019,7 @@ class TraverseGraphAdapter:
         *,
         session_id: str | None = None,
     ) -> StateSession:
+        self._require_private_grant_if_claimed()
         return self._client.bootstrap_state_session(
             graph_id, state_key, session_id=session_id
         )
@@ -972,6 +1031,7 @@ class TraverseGraphAdapter:
         return self._versions.get(self._graph_id, 0)
 
     async def open(self, graph_id: str) -> GraphSession:
+        self._require_private_grant_if_claimed()
         self._graph_id = _require_text(graph_id, "graph_id")
         version = self._versions.setdefault(self._graph_id, 0)
         return GraphSession(
@@ -988,6 +1048,7 @@ class TraverseGraphAdapter:
         cursor: str | None = None,
     ) -> Page[NodeRecord]:
         self._require("query")
+        self._require_private_grant_if_claimed()
         graph_id = self._open_graph()
         _check_limit(limit)
         signature = _signature(
@@ -1043,6 +1104,7 @@ class TraverseGraphAdapter:
         cursor: str | None = None,
     ) -> Page[EdgeRecord]:
         self._require("query")
+        self._require_private_grant_if_claimed()
         graph_id = self._open_graph()
         _check_limit(limit)
         signature = _signature(
@@ -1174,6 +1236,29 @@ class TraverseGraphAdapter:
         self._require("mutate")
         if provenance is not None:
             raise UnsupportedCapabilityError("provenance", adapter=self.name)
+        self._require_private_grant_if_claimed()
+        if self._private_backend is not None:
+            token = await self._private_backend.acquire_private_write(
+                self._private_grant
+            )
+            try:
+                return await self._mutate_locked(
+                    mutations, provenance=provenance
+                )
+            finally:
+                await self._private_backend.release_private_write(
+                    self._private_grant, token
+                )
+        return await self._mutate_locked(mutations, provenance=provenance)
+
+    async def _mutate_locked(
+        self,
+        mutations: Sequence[GraphMutation],
+        *,
+        provenance: ProvenanceEnvelope | None = None,
+    ) -> MutationResult:
+        del provenance
+        self._require_private_grant_if_claimed()
         graph_id = self._open_graph()
         pending = tuple(mutations)
         if not pending:
@@ -1227,6 +1312,7 @@ class TraverseGraphAdapter:
             else:
                 edges.pop(mutation.record_id)
         for mutation in pending:
+            self._require_private_grant_if_claimed()
             if mutation.op == "upsert_node":
                 self._client.upsert_node(mutation.node, graph_id=graph_id)
             elif mutation.op == "delete_node":
@@ -1241,6 +1327,7 @@ class TraverseGraphAdapter:
 
     async def snapshot(self) -> GraphSnapshot:
         self._require("snapshot")
+        self._require_private_grant_if_claimed()
         graph_id = self._open_graph()
         nodes: list[NodeRecord] = []
         cursor: str | None = None
@@ -1575,9 +1662,150 @@ TraverseAdapter = TraverseGraphAdapter
 TraverseHost = TraverseServer
 
 
+class ManagedPrivateTraverseBackend(ManagedPrivateBackend):
+    """Public SWE lifecycle for one isolated private Traverse run backend.
+
+    The lifecycle starts an actual local Traverse server with fresh random
+    loopback ports and a fresh API key, then issues its revocable
+    non-serializable grant. It never exposes the raw server, client or
+    credential; adapters are created through :meth:`adapter`. Closing or
+    restarting revokes the old grant before stopping/reaping the old server,
+    and every new instance has a fresh instance id and credential.
+    """
+
+    def __init__(
+        self,
+        *,
+        binary: str | os.PathLike[str] | None = None,
+        memory_limit: str = DEFAULT_MEMORY_LIMIT,
+        database: str = "traverse",
+        readiness_timeout: float = DEFAULT_READINESS_TIMEOUT,
+        stop_timeout: float = DEFAULT_STOP_TIMEOUT,
+    ) -> None:
+        super().__init__()
+        self._binary = binary
+        self._memory_limit = memory_limit
+        self._database = database
+        self._readiness_timeout = readiness_timeout
+        self._stop_timeout = stop_timeout
+        self._server: TraverseServer | None = None
+        self._client: TraverseClient | None = None
+        self._credential_fingerprint = ""
+
+    @classmethod
+    def start(cls, **kwargs: Any) -> ManagedPrivateTraverseBackend:
+        backend = cls(**kwargs)
+        backend._start_instance()
+        return backend
+
+    @property
+    def credential_fingerprint(self) -> str:
+        return self._credential_fingerprint
+
+    def _start_instance(
+        self,
+        *,
+        ports: tuple[int, int, int] | None = None,
+    ) -> None:
+        if self._server is not None or self.active:
+            raise TraverseStartupError(
+                "managed private backend already has a started instance"
+            )
+        http_port, bolt_port, grpc_port = (
+            ports if ports is not None else (None, None, None)
+        )
+        server = TraverseServer(
+            binary=self._binary,
+            http_port=http_port,
+            bolt_port=bolt_port,
+            grpc_port=grpc_port,
+            api_key=None,
+            memory_limit=self._memory_limit,
+            database=self._database,
+            readiness_timeout=self._readiness_timeout,
+            stop_timeout=self._stop_timeout,
+        )
+        server.start()
+        try:
+            client = server.client
+            instance_id = "pvt_" + secrets.token_hex(16)
+            grant = self._activate_instance(instance_id)
+            client._managed_private_backend = self
+            client._managed_private_grant = grant
+            self._server = server
+            self._client = client
+            self._credential_fingerprint = hashlib.sha256(
+                client.api_key.encode("utf-8")
+            ).hexdigest()
+        except BaseException:
+            self._deactivate_instance()
+            server.stop()
+            self._server = None
+            self._client = None
+            self._credential_fingerprint = ""
+            raise
+
+    def adapter(
+        self,
+        *,
+        require_state_session: bool = False,
+        name: str = "traverse",
+    ) -> TraverseGraphAdapter:
+        if not self.active or self._client is None or self.grant is None:
+            raise PrivateBackendGrantError(
+                "managed private backend is not active"
+            )
+        return TraverseGraphAdapter(
+            self._client,
+            name=name,
+            require_state_session=require_state_session,
+        )
+
+    def revoke(self) -> None:
+        """Revoke the grant first, then safely stop and reap the server."""
+
+        self._deactivate_instance()
+        server = self._server
+        self._server = None
+        self._client = None
+        self._credential_fingerprint = ""
+        if server is not None:
+            server.stop()
+
+    def close(self) -> None:
+        self.revoke()
+
+    def restart(self, *, reuse_ports: bool = False) -> None:
+        """Stop the old instance safely and start a fresh one with new credentials."""
+
+        if self.write_active:
+            raise PrivateBackendGrantError(
+                "cannot restart a managed private backend while an owner write is active"
+            )
+        old_ports: tuple[int, int, int] | None = None
+        if reuse_ports and self._server is not None:
+            old_ports = (
+                self._server.http_port,
+                self._server.bolt_port,
+                self._server.grpc_port,
+            )
+        self.revoke()
+        self._start_instance(ports=old_ports)
+
+    def __enter__(self) -> ManagedPrivateTraverseBackend:
+        return self
+
+    def __exit__(
+        self, exc_type: object, exc: object, traceback: object
+    ) -> None:
+        del exc_type, exc, traceback
+        self.close()
+
+
 __all__ = [
     "DEFAULT_MEMORY_LIMIT",
     "DEFAULT_READINESS_TIMEOUT",
+    "ManagedPrivateTraverseBackend",
     "SERVER_VERSION",
     "TraverseAdapter",
     "TraverseAdapterError",
