@@ -57,6 +57,8 @@ unpersisted runner.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import re
 import uuid
 from collections.abc import Mapping, Sequence
@@ -100,6 +102,7 @@ from swe.runtime_dispatch import (
     cancel_all,
     cancel_invocations,
     reap_owned,
+    run_rehydrator,
     spawn_invocations,
 )
 from swe.runtime_errors import SweHandlerError, SwePreflightError, SweRuntimeError
@@ -109,7 +112,9 @@ from swe.runtime_preflight import (
     assert_providers_registered,
 )
 from swe.runtime_thaw import thaw_json
+from swe.runtime_validate import require_json_value
 from swe.schema import NODE_ID_PATTERN
+from swe.state_session import StateSession, StateSessionError, StatefulNodePolicy
 
 _NODE_ID_RE = re.compile(NODE_ID_PATTERN)
 _MIN_ACTION_TIMEOUT_SECONDS = 1
@@ -140,6 +145,10 @@ class _Driver:
     budget: RuntimeBudget | None = None
     journal: EffectJournal | None = None
     effect_deliveries: Mapping[str, str] = field(default_factory=dict)
+    state_session_id: str = ""
+    stateful_nodes: Mapping[str, StatefulNodePolicy] = field(default_factory=dict)
+    state_session_provider: Any | None = None
+    rehydrating: dict[str, InvocationRecord] = field(default_factory=dict)
     budget_slots: dict[str, list[BudgetReservation | None]] = field(
         default_factory=dict
     )
@@ -181,6 +190,8 @@ class _RunStart:
     persisted_events: int
     last_seq: int
     journal_events: tuple[Mapping[str, Any], ...] = ()
+    state_session_id: str = ""
+    stateful_nodes: Mapping[str, StatefulNodePolicy] = field(default_factory=dict)
 
 
 def require_native() -> Any:
@@ -256,6 +267,10 @@ class WorkflowRunner:
         clock = self.clock or WorkflowClock()
         payload = thaw_json(input_data or {})
         started_at_ms = clock.now_ms()
+        stateful_nodes = _validate_stateful_nodes(self.resources, document)
+        state_session_id = await _resolve_workflow_state_session(
+            self.resources, run_id, stateful_nodes
+        )
         outcome = machine.start(document, self.compiled.sha256, run_id, payload, started_at_ms)
         driver = _build_driver(self, _RunStart(
             machine=machine,
@@ -267,6 +282,8 @@ class WorkflowRunner:
             replay={},
             persisted_events=0,
             last_seq=0,
+            state_session_id=state_session_id,
+            stateful_nodes=stateful_nodes,
         ))
         try:
             await _persist(driver)
@@ -310,6 +327,10 @@ class WorkflowRunner:
                 events=await store.events(run_id),
                 error=None if stored.error is None else dict(stored.error),
             )
+        stateful_nodes = _validate_stateful_nodes(self.resources, self.compiled.document)
+        state_session_id = await _resolve_workflow_state_session(
+            self.resources, run_id, stateful_nodes
+        )
         journal_resume = await _journal_resume(self, store, run_id)
         if journal_resume.block:
             return await _fail_closed_resume(self, store, stored)
@@ -334,6 +355,16 @@ class WorkflowRunner:
             dict(stored.input),
             stored.started_at_ms,
         )
+        replay = {
+            **dict(await store.replay_results(run_id)),
+            **journal_resume.replays,
+        }
+        if stateful_nodes:
+            for record in replay.values():
+                if record.node_id in stateful_nodes and not record.state_session:
+                    return await _fail_closed_stateful_resume(
+                        self, store, stored, record.node_id
+                    )
         driver = _build_driver(self, _RunStart(
             machine=machine,
             document=document,
@@ -341,13 +372,12 @@ class WorkflowRunner:
             run_id=run_id,
             input_data=dict(stored.input),
             started_at_ms=stored.started_at_ms,
-            replay={
-                **dict(await store.replay_results(run_id)),
-                **journal_resume.replays,
-            },
+            replay=replay,
             persisted_events=len(events),
             last_seq=stored.last_seq,
             journal_events=tuple(journal_resume.events),
+            state_session_id=state_session_id,
+            stateful_nodes=stateful_nodes,
         ))
         try:
             return await self._execute(driver, outcome)
@@ -400,6 +430,9 @@ def _build_driver(runner: WorkflowRunner, start: _RunStart) -> _Driver:
         budget=runner.resources.budget,
         journal=_resume_journal(runner, start.journal_events),
         effect_deliveries=dict(runner.effect_deliveries),
+        state_session_id=start.state_session_id,
+        stateful_nodes=start.stateful_nodes,
+        state_session_provider=runner.resources.state_session,
     )
 
 
@@ -503,6 +536,162 @@ async def _persist(driver: _Driver, invocation: InvocationRecord | None = None) 
     )
 
 
+def _begin_rehydration(
+    driver: _Driver,
+    effect: Mapping[str, Any],
+    record: InvocationRecord,
+) -> None:
+    invocation_id = str(effect["invocation_id"])
+    node_id = str(effect["node_id"])
+    policy = driver.stateful_nodes[node_id]
+    handle = _bind_handle(driver, effect)
+    driver.rehydrating[invocation_id] = record
+    task = asyncio.create_task(
+        run_rehydrator(
+            effect,
+            policy,
+            driver.nodes,
+            driver.semaphore,
+            driver.clock.now_ms,
+            handle,
+        ),
+        name=f"swe:{invocation_id}",
+    )
+    driver.pending[invocation_id] = task
+    _arm_action_deadline(driver, effect)
+
+
+def _stable_result_key(policy: StatefulNodePolicy, value: Any, node_id: str) -> str:
+    projected = value if policy.stable_result is None else policy.stable_result(value)
+    projected = require_json_value(projected, node_id=node_id)
+    return json.dumps(
+        projected,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _validate_stateful_nodes(
+    resources: WorkflowResources,
+    document: Mapping[str, Any],
+) -> dict[str, StatefulNodePolicy]:
+    policies = resources.stateful_nodes
+    if not policies:
+        return {}
+    if not callable(resources.state_session):
+        raise SwePreflightError(
+            "stateful_nodes require a state_session provider",
+            path="state_session",
+        )
+    nodes = document.get("nodes") if isinstance(document, Mapping) else None
+    node_map = nodes if isinstance(nodes, Mapping) else {}
+    validated: dict[str, StatefulNodePolicy] = {}
+    for node_id, policy in policies.items():
+        if not isinstance(node_id, str) or _NODE_ID_RE.fullmatch(node_id) is None:
+            raise SwePreflightError(
+                f"invalid stateful node id {node_id!r}",
+                path=(
+                    f"stateful_nodes.{node_id}"
+                    if isinstance(node_id, str)
+                    else "stateful_nodes"
+                ),
+            )
+        node = node_map.get(node_id)
+        if not isinstance(node, Mapping):
+            raise SwePreflightError(
+                f"stateful node {node_id!r} is not in the workflow",
+                path=f"stateful_nodes.{node_id}",
+            )
+        if node.get("type") != "task":
+            raise SwePreflightError(
+                "stateful nodes must be task handlers",
+                path=f"stateful_nodes.{node_id}",
+            )
+        if not isinstance(policy, StatefulNodePolicy):
+            raise SwePreflightError(
+                "stateful node policy must be a StatefulNodePolicy",
+                path=f"stateful_nodes.{node_id}",
+            )
+        delivery = resources.effect_deliveries.get(node_id)
+        if delivery in EXTERNAL_DELIVERIES:
+            raise SwePreflightError(
+                "stateful node cannot declare an external effect delivery",
+                path=f"effect_deliveries.{node_id}",
+            )
+        validated[node_id] = policy
+    return validated
+
+
+async def _call_state_session_provider(provider: Any, run_id: str) -> str:
+    if not callable(provider):
+        raise StateSessionError(
+            "state_session provider is unavailable",
+            reason="state_session_unavailable",
+            path="state_session",
+        )
+    value = provider(run_id)
+    if inspect.isawaitable(value):
+        value = await value
+    session_id = value.session_id if isinstance(value, StateSession) else value
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise StateSessionError(
+            "state_session provider returned an invalid session id",
+            reason="invalid_state_session",
+            path="state_session",
+        )
+    return session_id
+
+
+async def _resolve_workflow_state_session(
+    resources: WorkflowResources,
+    run_id: str,
+    stateful_nodes: Mapping[str, StatefulNodePolicy],
+) -> str:
+    if not stateful_nodes:
+        return ""
+    return await _call_state_session_provider(resources.state_session, run_id)
+
+
+async def _fail_closed_stateful_resume(
+    runner: WorkflowRunner,
+    store: RunStore,
+    stored: RunRecord,
+    node_id: str,
+) -> RunResult:
+    clock = runner.clock or WorkflowClock()
+    now = clock.now_ms()
+    error = {
+        "kind": "state_session",
+        "message": (
+            f"legacy stateful invocation for node {node_id!r} has no "
+            "state_session binding; refusing resume"
+        ),
+        "path": f"nodes.{node_id}",
+    }
+    await store.record(
+        RunRecord(
+            run_id=stored.run_id,
+            definition_sha256=stored.definition_sha256,
+            status="failed",
+            input=stored.input,
+            output=stored.output,
+            error=error,
+            started_at_ms=stored.started_at_ms,
+            updated_at_ms=now,
+            finished_at_ms=now,
+            last_seq=stored.last_seq,
+        )
+    )
+    return RunResult(
+        run_id=stored.run_id,
+        status="failed",
+        output=stored.output,
+        events=await store.events(stored.run_id),
+        error=error,
+    )
+
+
 async def _apply_effects(driver: _Driver, effects: Sequence[Mapping[str, Any]]) -> None:
     queue = list(effects)
     while queue:
@@ -549,6 +738,17 @@ async def _apply_effect(
         )
         _arm_action_deadline(driver, effect)
         return []
+    node_id = str(effect.get("node_id") or replayed.node_id)
+    if node_id in driver.stateful_nodes:
+        if effect["type"] != "invoke_handler":
+            raise StateSessionError(
+                "stateful nodes must be task handlers, not providers",
+                reason="stateful_node_invalid",
+                path=f"nodes.{node_id}",
+            )
+        if replayed.state_session != driver.state_session_id:
+            _begin_rehydration(driver, effect, replayed)
+            return []
     outcome = _apply_replay(driver, replayed)
     await _persist(driver)
     return list(outcome["effects"])
@@ -1163,7 +1363,7 @@ async def _settle_invocation(driver: _Driver, invocation_id: str) -> None:
         await _persist_journal(driver)
         driver.invocation_nodes.pop(invocation_id, None)
         return
-    outcome, invocation = _report_task(driver, invocation_id, task)
+    outcome, invocation = await _report_task_checked(driver, invocation_id, task)
     if invocation is None:
         await _persist_journal(driver)
         return
@@ -1189,17 +1389,76 @@ async def _finish_invocation(
         await _detach_pending(driver)
 
 
+async def _report_task_checked(
+    driver: _Driver,
+    invocation_id: str,
+    task: asyncio.Task[HandlerOutcome],
+) -> tuple[dict[str, Any], InvocationRecord | None]:
+    node_id = driver.invocation_nodes.get(invocation_id, "")
+    if node_id in driver.stateful_nodes and not task.cancelled():
+        error = task.exception()
+        if error is None:
+            result = task.result()
+            if result.ok:
+                try:
+                    current = await _call_state_session_provider(
+                        driver.state_session_provider, driver.run_id
+                    )
+                except Exception as exc:  # noqa: BLE001 - session loss fails closed
+                    current = ""
+                    error = StateSessionError(
+                        f"state session check failed: {exc}",
+                        reason="state_session_changed",
+                    )
+                else:
+                    error = None
+                if error is not None or current != driver.state_session_id:
+                    slots = driver.budget_slots.pop(invocation_id, [])
+                    for reservation in slots:
+                        if reservation is not None and driver.budget is not None:
+                            driver.budget.mark_pending(reservation)
+                    payload = live_invocation_error(
+                        error
+                        or StateSessionError(
+                            "state session changed during effect",
+                            reason="state_session_changed",
+                        )
+                    )
+                    outcome = driver.machine.fail(
+                        invocation_id, payload, driver.clock.now_ms()
+                    )
+                    driver.invocation_nodes.pop(invocation_id, None)
+                    driver.rehydrating.pop(invocation_id, None)
+                    return outcome, InvocationRecord(
+                        invocation_id,
+                        node_id,
+                        False,
+                        None,
+                        payload,
+                        driver.state_session_id,
+                    )
+    return _report_task(driver, invocation_id, task)
+
+
 def _report_task(
     driver: _Driver,
     invocation_id: str,
     task: asyncio.Task[HandlerOutcome],
 ) -> tuple[dict[str, Any], InvocationRecord | None]:
+    original = driver.rehydrating.pop(invocation_id, None)
     error = task.exception()
     if error is not None:
         payload = live_invocation_error(error)
         outcome = driver.machine.fail(invocation_id, payload, driver.clock.now_ms())
         node_id = driver.invocation_nodes.pop(invocation_id, "")
-        return outcome, InvocationRecord(invocation_id, node_id, False, None, payload)
+        return outcome, InvocationRecord(
+            invocation_id,
+            node_id,
+            False,
+            None,
+            payload,
+            driver.state_session_id if node_id in driver.stateful_nodes else "",
+        )
     result = task.result()
     if result.cancelled:
         _note_open_effects(driver, "cancelled")
@@ -1207,12 +1466,73 @@ def _report_task(
         return {"status": "running", "effects": []}, None
     mapped_node_id = driver.invocation_nodes.pop(invocation_id, "")
     node_id = result.node_id or mapped_node_id
+    if original is not None:
+        policy = driver.stateful_nodes[node_id]
+        if not result.ok:
+            payload = live_invocation_error(result.value)
+            outcome = driver.machine.fail(invocation_id, payload, driver.clock.now_ms())
+            return outcome, InvocationRecord(
+                invocation_id,
+                node_id,
+                False,
+                None,
+                payload,
+                driver.state_session_id,
+            )
+        try:
+            recorded_key = _stable_result_key(policy, original.value, node_id)
+            rehydrated_key = _stable_result_key(policy, result.value, node_id)
+        except Exception as exc:  # noqa: BLE001 - malformed result fails closed
+            payload = live_invocation_error(exc)
+            outcome = driver.machine.fail(invocation_id, payload, driver.clock.now_ms())
+            return outcome, InvocationRecord(
+                invocation_id,
+                node_id,
+                False,
+                None,
+                payload,
+                driver.state_session_id,
+            )
+        if recorded_key != rehydrated_key:
+            payload = live_invocation_error(
+                SweHandlerError(
+                    "state rehydration result does not match recorded stable result",
+                    path=f"nodes.{node_id}",
+                    kind="state_session",
+                )
+            )
+            outcome = driver.machine.fail(invocation_id, payload, driver.clock.now_ms())
+            return outcome, InvocationRecord(
+                invocation_id,
+                node_id,
+                False,
+                None,
+                payload,
+                driver.state_session_id,
+            )
+        outcome = driver.machine.complete(
+            invocation_id, original.value, driver.clock.now_ms()
+        )
+        return outcome, InvocationRecord(
+            invocation_id,
+            node_id,
+            True,
+            original.value,
+            None,
+            driver.state_session_id,
+        )
     if result.ok:
         outcome = driver.machine.complete(invocation_id, result.value, driver.clock.now_ms())
-        return outcome, InvocationRecord(invocation_id, node_id, True, result.value, None)
+        session = driver.state_session_id if node_id in driver.stateful_nodes else ""
+        return outcome, InvocationRecord(
+            invocation_id, node_id, True, result.value, None, session
+        )
     payload = live_invocation_error(result.value)
     outcome = driver.machine.fail(invocation_id, payload, driver.clock.now_ms())
-    return outcome, InvocationRecord(invocation_id, node_id, False, None, payload)
+    session = driver.state_session_id if node_id in driver.stateful_nodes else ""
+    return outcome, InvocationRecord(
+        invocation_id, node_id, False, None, payload, session
+    )
 
 
 def _run_result(driver: _Driver) -> RunResult:

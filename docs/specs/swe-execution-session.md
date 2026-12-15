@@ -1,0 +1,109 @@
+# Verifiable execution sessions and stateful-node rehydration (v1)
+
+**Status:** implemented host API. **Contract version:** `swe.execution-session.v1`.
+
+## Problem
+
+Operation journals and `WorkflowRunner` replay historical receipts without
+re-running handlers or reading adapters. That is unsafe when the execution
+state behind a graph boundary was lost or replaced (for example a restarted
+in-memory Traverse server or a cleared workspace): a historical receipt must
+never be treated as proof of the current state. Adapter-object identity is not
+backend-state identity.
+
+## Verifiable backend session marker
+
+A stateful backend adapter exposes a **backend-resident session marker per
+`(graph_id, state_key)`** (state_key is the run/workspace key):
+
+- **Controlled host bootstrap only:** `GraphBoundary.bootstrap_state_session`
+  (adapter-specific) creates the marker if absent and returns the existing
+  token if present. No operation lazily creates a marker.
+- **Read-only resolution:** `GraphBoundary.resolve_state_session` reads the
+  marker without writing. Missing/unreadable markers raise `StateSessionError`
+  (`state_session_unavailable`) and fail closed before journal writes, budget
+  reservation or adapter effects.
+- **Backend-derived identity:** the same backend state instance reconnected by
+  a fresh adapter/client resolves the same token; clear and server restart
+  invalidate the marker (or the backend state), so the next resolution fails
+  closed until controlled host bootstrap creates a new token.
+- **Filtering:** internal marker storage is not exposed through SWE graph or
+  client user surfaces (`health` filters the reserved internal database and
+  its memory; public `query` rejects the reserved database; graph
+  query/snapshot/count/clear paths never include markers).
+- **Traverse implementation:** `TraverseGraphAdapter(require_state_session=True)`
+  stores markers in the reserved internal Traverse database
+  `__swe_state_sessions__` through SWE's public host API. `TraverseClient.clear`
+  deletes the matching markers together with the user graph; a server restart
+  loses them. The marker database is created only by explicit bootstrap.
+- **Legacy compatibility:** adapters that do not opt in keep the legacy
+  unscoped behavior (`state_session_required == False`); stateful hosts must
+  opt in.
+
+## Operation session binding
+
+`GraphOperationRunner` and `TextUnitStore` resolve the session marker **once
+before** journal lookup/write, budget reservation and adapter effects, and use
+that same session id for the whole operation (including lazy graph open):
+
+- Journal keys and effective budget invocation ids are scoped to the session
+  id via lossless structured JSON SHA-256 (`swe.state_session.scoped_identity`,
+  purpose-separated; empty session keeps legacy identity).
+- `OperationResult.state_session` records the resolved session.
+- A session change during an effect (marker missing or changed after adapter
+  work, before a result is recorded) raises `StateSessionError`
+  (`state_session_changed`): no result receipt is written and the budget hold
+  is marked pending, never settled as success or silently released.
+- **Pending old-session holds:** before starting an operation under a verified
+  session, SWE fails closed if the run has an unresolved budget hold under a
+  different invocation/session identity (`state_session_pending_hold`). The
+  host reconciles the old hold with the existing `RuntimeBudget.reconcile` /
+  `reconcile_invocation` API; no silent release, no duplicate settlement.
+
+## Generic stateful-node / rehydration contract
+
+`WorkflowResources.stateful_nodes: Mapping[str, StatefulNodePolicy]` declares
+task nodes whose completed results depend on execution state; `state_session`
+is a host provider resolving the current verified session id (read-only).
+
+- Stateful entries must be task nodes (never provider decisions or external
+  effect-delivery nodes). `StatefulNodePolicy` supplies an explicit pure/
+  ephemeral `rehydrate(payload)` callback; the original handler is **not**
+  re-executed. `stable_result(value)` projects the node result to its declared
+  stable semantic result (excluding session/replay metadata).
+- `InvocationRecord.state_session` binds a completed stateful result to the
+  session that produced it. Hosts that opt into stateful nodes must persist
+  and restore this field; legacy/empty state_session on a completed stateful
+  invocation fails closed on resume.
+- Resume resolves the current session before replay/dispatch/budget. Completed
+  **non-stateful nodes and all provider invocations replay exactly as before**
+  (provider costs/effects are not repeated). A completed stateful node with
+  the same session replays normally; with a different session SWE dispatches
+  the declared rehydrate callback through `run_rehydrator` under an active
+  SWE invocation handle (semaphore/cancellation/action-deadline owned by SWE).
+- Rehydration does not reserve or settle a second workflow-node budget entry;
+  the original logical node settlement remains authoritative, while real SWE
+  operations invoked by the callback are budgeted by those operations under
+  the current session.
+- The callback's stable result must match the recorded stable result. On
+  success the machine completes with the original recorded result and the
+  invocation record's `state_session` is updated to the current session;
+  mismatch/failure/session change during effect fails closed without
+  completing downstream replay.
+
+## Minimal pinned tests
+
+`python/tests/test_swe_stateful_session.py` (real pinned Traverse 0.9.2) pins:
+
+- missing marker fail-closed; controlled bootstrap; fresh adapter reconnect
+  same session; clear invalidation; server restart on same port/key
+  invalidation; marker filtering from health/public query;
+- TextUnit reconnect replay without duplicate budget; clear/new session real
+  operation; pending old-session hold fail-closed then host reconcile/retry;
+- session change during effect yields pending hold and no result receipt;
+- WorkflowRunner crash before persist (task cancellation after materialize and
+  provider, persist incomplete) → new Traverse server/session → resume
+  rehydrates materialize state via explicit callback, provider counter stays
+  1, persist reads actual restored units, stable result ignores session
+  metadata, updated invocation session persisted;
+- legacy stateful invocation without `state_session` fails closed.

@@ -35,6 +35,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from swe.state_session import StateSession, StateSessionError
 from swe.graph_boundary import (
     MAX_LIMIT,
     EdgePattern,
@@ -71,6 +72,8 @@ _RESERVED_KEYS = frozenset({_GRAPH_KEY, _ID_KEY})
 
 _CURSOR_VERSION = 1
 _CURSOR_MAX_LENGTH = 4_096
+_STATE_SESSION_DATABASE = "__swe_state_sessions__"
+_STATE_SESSION_LABEL = "SweStateSession"
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BINARY_CANDIDATES = (
     "/tmp/traverse-0.9.2-aarch64-macos/traverse-server",
@@ -471,7 +474,160 @@ class TraverseClient:
         return result
 
     def health(self) -> dict[str, Any]:
-        return self._request("GET", "/api/health")
+        raw = self._request("GET", "/api/health")
+        result = dict(raw)
+        databases = raw.get("databases")
+        if isinstance(databases, list):
+            filtered: list[Any] = []
+            removed_memory = 0
+            for entry in databases:
+                if isinstance(entry, Mapping) and entry.get("name") == _STATE_SESSION_DATABASE:
+                    memory = entry.get("memory_bytes")
+                    if isinstance(memory, int) and not isinstance(memory, bool):
+                        removed_memory += memory
+                    continue
+                filtered.append(entry)
+            result["databases"] = filtered
+            total_memory = raw.get("memory_bytes")
+            if (
+                isinstance(total_memory, int)
+                and not isinstance(total_memory, bool)
+                and removed_memory
+            ):
+                result["memory_bytes"] = max(0, total_memory - removed_memory)
+        return result
+
+    def _internal_state_session_query(
+        self, cypher: str, parameters: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "query": cypher,
+            "database": _STATE_SESSION_DATABASE,
+        }
+        if parameters is not None:
+            body["parameters"] = dict(parameters)
+        result = self._request("POST", "/api/query", body)
+        error = result.get("error")
+        if error:
+            raise TraverseQueryError(str(error))
+        return result
+
+    @staticmethod
+    def _state_session_marker_key(graph_id: str, state_key: str) -> str:
+        payload = json.dumps(
+            [graph_id, state_key],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def bootstrap_state_session(
+        self,
+        graph_id: str,
+        state_key: str,
+        *,
+        session_id: str | None = None,
+    ) -> StateSession:
+        """Controlled host bootstrap: create the backend marker if absent.
+
+        No operation lazily creates a marker; this method is the explicit
+        host/bootstrap path.  Re-bootstrap returns the existing marker token.
+        """
+
+        graph_id = _require_text(graph_id, "graph_id")
+        state_key = _require_text(state_key, "state_key")
+        if session_id is not None:
+            session_id = _require_text(session_id, "session_id")
+        key = self._state_session_marker_key(graph_id, state_key)
+        existing = self._resolve_marker(graph_id, state_key)
+        if existing is not None:
+            if session_id is not None and existing != session_id:
+                raise TraverseAdapterError(
+                    "state session marker already exists with a different session_id"
+                )
+            return StateSession(graph_id=graph_id, state_key=state_key, session_id=existing)
+        try:
+            self._request("POST", "/api/databases", {"name": _STATE_SESSION_DATABASE})
+        except TraverseHTTPError as error:
+            if error.status != 409:
+                raise
+        token = session_id or ("sess_" + secrets.token_hex(16))
+        result = self._internal_state_session_query(
+            f"MERGE (m:{_STATE_SESSION_LABEL} {{key: $key}}) "
+            "SET m.graph_id = $graph_id, m.state_key = $state_key, "
+            "m.session_id = $session_id "
+            "RETURN m.session_id AS session_id",
+            {
+                "key": key,
+                "graph_id": graph_id,
+                "state_key": state_key,
+                "session_id": token,
+            },
+        )
+        rows = result.get("rows") or []
+        if not rows or not rows[0] or rows[0][0] != token:
+            raise TraverseAdapterError("state session marker bootstrap failed")
+        return StateSession(graph_id=graph_id, state_key=state_key, session_id=token)
+
+    def _resolve_marker(self, graph_id: str, state_key: str) -> str | None:
+        key = self._state_session_marker_key(graph_id, state_key)
+        try:
+            result = self._internal_state_session_query(
+                f"MATCH (m:{_STATE_SESSION_LABEL} {{key: $key}}) "
+                "RETURN m.session_id AS session_id",
+                {"key": key},
+            )
+        except TraverseHTTPError as error:
+            if error.status == 404:
+                return None
+            raise
+        rows = result.get("rows") or []
+        if not rows:
+            return None
+        value = rows[0][0] if rows[0] else None
+        if not isinstance(value, str) or not value.strip():
+            raise TraverseAdapterError("state session marker is malformed")
+        return value
+
+    def resolve_state_session(self, graph_id: str, state_key: str) -> StateSession:
+        """Read-only backend marker resolution; missing marker fails closed."""
+
+        graph_id = _require_text(graph_id, "graph_id")
+        state_key = _require_text(state_key, "state_key")
+        try:
+            session_id = self._resolve_marker(graph_id, state_key)
+        except StateSessionError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - backend failure fails closed
+            raise StateSessionError(
+                f"state session marker read failed: {exc}",
+                reason="state_session_unavailable",
+            ) from exc
+        if session_id is None:
+            raise StateSessionError(
+                "state session marker is absent; controlled host bootstrap is required",
+                reason="state_session_unavailable",
+            )
+        return StateSession(graph_id=graph_id, state_key=state_key, session_id=session_id)
+
+    def _clear_state_sessions(self, graph_id: str | None) -> None:
+        try:
+            if graph_id is None:
+                self._internal_state_session_query(
+                    f"MATCH (m:{_STATE_SESSION_LABEL}) DETACH DELETE m"
+                )
+            else:
+                self._internal_state_session_query(
+                    f"MATCH (m:{_STATE_SESSION_LABEL}) WHERE m.graph_id = $graph_id "
+                    "DETACH DELETE m",
+                    {"graph_id": graph_id},
+                )
+        except TraverseHTTPError as error:
+            if error.status == 404:
+                return
+            raise TraverseAdapterError(
+                f"state session markers could not be invalidated: {error}"
+            ) from error
 
     def query(
         self,
@@ -480,9 +636,12 @@ class TraverseClient:
         *,
         database: str | None = None,
     ) -> dict[str, Any]:
+        selected_database = database or self.database
+        if selected_database == _STATE_SESSION_DATABASE:
+            raise TraverseAdapterError("reserved internal database is not a user surface")
         body: dict[str, Any] = {
             "query": cypher,
-            "database": database or self.database,
+            "database": selected_database,
         }
         if parameters is not None:
             body["parameters"] = dict(parameters)
@@ -719,7 +878,9 @@ class TraverseClient:
                 f"{_property('n', _GRAPH_KEY)} = $graph DETACH DELETE n",
                 {"graph": graph_id},
             )
-        return int((result.get("stats") or {}).get("nodes_deleted", 0))
+        deleted = int((result.get("stats") or {}).get("nodes_deleted", 0))
+        self._clear_state_sessions(graph_id)
+        return deleted
 
     create_node = upsert_node
     create_nodes = upsert_nodes
@@ -741,6 +902,7 @@ class TraverseGraphAdapter:
         *,
         capabilities: GraphCapabilities | None = None,
         name: str = "traverse",
+        require_state_session: bool = False,
     ) -> None:
         self._client = client
         advertised = capabilities or GraphCapabilities(
@@ -760,6 +922,7 @@ class TraverseGraphAdapter:
         self._name = name
         self._graph_id: str | None = None
         self._versions: dict[str, int] = {}
+        self._require_state_session = bool(require_state_session)
 
     @property
     def name(self) -> str:
@@ -776,6 +939,24 @@ class TraverseGraphAdapter:
     @property
     def graph_id(self) -> str | None:
         return self._graph_id
+
+    @property
+    def state_session_required(self) -> bool:
+        return self._require_state_session
+
+    async def resolve_state_session(self, graph_id: str, state_key: str) -> StateSession:
+        return self._client.resolve_state_session(graph_id, state_key)
+
+    async def bootstrap_state_session(
+        self,
+        graph_id: str,
+        state_key: str,
+        *,
+        session_id: str | None = None,
+    ) -> StateSession:
+        return self._client.bootstrap_state_session(
+            graph_id, state_key, session_id=session_id
+        )
 
     @property
     def version(self) -> int:
