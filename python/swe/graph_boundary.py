@@ -34,6 +34,7 @@ import binascii
 import hashlib
 import json
 import re
+from contextlib import asynccontextmanager
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -56,6 +57,7 @@ _CAPABILITY_FIELDS = (
     "pagination",
     "provenance",
     "restore",
+    "private_run_backend",
 )
 _FILTER_OPS = frozenset(
     {"eq", "ne", "in", "nin", "contains", "exists", "prefix", "suffix", "gt", "gte", "lt", "lte"}
@@ -91,6 +93,14 @@ class GraphCursorError(GraphBoundaryError):
     """A pagination cursor is malformed, stale, or for a different query."""
 
 
+class GraphMutationConflictError(GraphBoundaryError):
+    """A private run backend already has a concurrent active SWE writer."""
+
+
+class PrivateBackendGrantError(GraphBoundaryError):
+    """A private run-backend grant is absent, revoked, stale or invalid."""
+
+
 class GraphNotFoundError(GraphBoundaryError):
     """A mutation refers to a node or edge that does not exist."""
 
@@ -117,6 +127,7 @@ class GraphCapabilities:
     pagination: bool = False
     provenance: bool = False
     restore: bool = False
+    private_run_backend: bool = False
 
     def supports(self, capability: str) -> bool:
         if capability not in _CAPABILITY_FIELDS:
@@ -125,9 +136,19 @@ class GraphCapabilities:
 
     @classmethod
     def full(cls) -> GraphCapabilities:
-        """Every capability in this contract."""
+        """Every generic adapter capability in this contract.
 
-        return cls(**{name: True for name in _CAPABILITY_FIELDS})
+        ``private_run_backend`` is host-lifecycle-bound and is never claimed by
+        the generic full descriptor; only a grant-bound managed backend
+        advertises it.
+        """
+
+        return cls(
+            **{
+                name: name != "private_run_backend"
+                for name in _CAPABILITY_FIELDS
+            }
+        )
 
     @classmethod
     def read_only(cls) -> GraphCapabilities:
@@ -649,6 +670,53 @@ class GraphBoundary:
             )
         return await resolve(graph_id, state_key)
 
+    async def verify_private_backend(self) -> None:
+        """Verify the bound managed private backend grant is active."""
+
+        require_capability(self._adapter, "private_run_backend")
+        verify = getattr(self._adapter, "verify_private_backend", None)
+        if not callable(verify):
+            raise UnsupportedCapabilityError(
+                "private_run_backend", adapter=self._adapter.name
+            )
+        await verify()
+
+    async def acquire_private_write(self) -> str:
+        require_capability(self._adapter, "private_run_backend")
+        acquire = getattr(self._adapter, "acquire_private_write", None)
+        if not callable(acquire):
+            raise UnsupportedCapabilityError(
+                "private_run_backend", adapter=self._adapter.name
+            )
+        return await acquire()
+
+    async def release_private_write(self, token: str) -> None:
+        require_capability(self._adapter, "private_run_backend")
+        release = getattr(self._adapter, "release_private_write", None)
+        if not callable(release):
+            raise UnsupportedCapabilityError(
+                "private_run_backend", adapter=self._adapter.name
+            )
+        await release(token)
+
+    @asynccontextmanager
+    async def private_write_guard(self):
+        """Hold the managed-private-backend owner write lock for a write."""
+
+        token = await self.acquire_private_write()
+        try:
+            yield token
+        finally:
+            await self.release_private_write(token)
+
+    @asynccontextmanager
+    async def _private_write_guard_if_supported(self):
+        if self._adapter.capabilities.supports("private_run_backend"):
+            async with self.private_write_guard():
+                yield
+        else:
+            yield
+
     async def open_graph(self, graph_id: str) -> GraphSession:
         try:
             session = await self._adapter.open(graph_id)
@@ -790,27 +858,33 @@ class GraphBoundary:
         *mutations: GraphMutation,
         provenance: ProvenanceEnvelope | None = None,
     ) -> MutationResult:
-        def call() -> Any:
-            # Supplying an envelope always exercises the provenance capability,
-            # even when provenance is not mandatory for this boundary.
-            if self._require_provenance or provenance is not None:
-                require_capability(self._adapter, "provenance")
-            if self._require_provenance and provenance is None:
-                raise GraphProvenanceError("a provenance envelope is required for mutations")
-            if provenance is not None:
-                provenance.validate()
-                if self._provenance_validator is not None:
-                    self._provenance_validator.validate(provenance)
-            return self._adapter.mutate(mutations, provenance=provenance)
+        async with self._private_write_guard_if_supported():
+            def call() -> Any:
+                # Supplying an envelope always exercises the provenance capability,
+                # even when provenance is not mandatory for this boundary.
+                if self._require_provenance or provenance is not None:
+                    require_capability(self._adapter, "provenance")
+                if self._require_provenance and provenance is None:
+                    raise GraphProvenanceError(
+                        "a provenance envelope is required for mutations"
+                    )
+                if provenance is not None:
+                    provenance.validate()
+                    if self._provenance_validator is not None:
+                        self._provenance_validator.validate(provenance)
+                return self._adapter.mutate(mutations, provenance=provenance)
 
-        return await self._call(
-            "mutation",
-            "mutate",
-            "mutate",
-            call,
-            metadata={"count": len(mutations), "provenance": provenance is not None},
-            result_metadata=lambda result: {"applied": result.applied, "version": result.version},
-        )
+            return await self._call(
+                "mutation",
+                "mutate",
+                "mutate",
+                call,
+                metadata={"count": len(mutations), "provenance": provenance is not None},
+                result_metadata=lambda result: {
+                    "applied": result.applied,
+                    "version": result.version,
+                },
+            )
 
     async def snapshot(self) -> GraphSnapshot:
         return await self._call(
@@ -835,24 +909,27 @@ class GraphBoundary:
         if not isinstance(state, GraphSnapshot):
             raise GraphBoundaryError("restore state must be a GraphSnapshot")
 
-        def call() -> Any:
-            restore = getattr(self._adapter, "restore", None)
-            if not callable(restore):
-                raise UnsupportedCapabilityError("restore", adapter=self._adapter.name)
-            return restore(state)
+        async with self._private_write_guard_if_supported():
+            def call() -> Any:
+                restore = getattr(self._adapter, "restore", None)
+                if not callable(restore):
+                    raise UnsupportedCapabilityError(
+                        "restore", adapter=self._adapter.name
+                    )
+                return restore(state)
 
-        return await self._call(
-            "mutation",
-            "restore",
-            "restore",
-            call,
-            metadata={"version": state.version, "nodes": len(state.nodes)},
-            result_metadata=lambda result: {
-                "nodes": len(result.nodes),
-                "edges": len(result.edges),
-                "version": result.version,
-            },
-        )
+            return await self._call(
+                "mutation",
+                "restore",
+                "restore",
+                call,
+                metadata={"version": state.version, "nodes": len(state.nodes)},
+                result_metadata=lambda result: {
+                    "nodes": len(result.nodes),
+                    "edges": len(result.edges),
+                    "version": result.version,
+                },
+            )
 
     def _check_limit(self, limit: int) -> None:
         _bound_limit(limit, "limit", self._max_limit)
@@ -1337,6 +1414,11 @@ class InMemoryGraphAdapter:
         self, mutations: Sequence[GraphMutation], *, provenance: ProvenanceEnvelope | None = None
     ) -> MutationResult:
         require_capability(self, "mutate")
+        return await self._mutate_locked(mutations, provenance=provenance)
+
+    async def _mutate_locked(
+        self, mutations: Sequence[GraphMutation], *, provenance: ProvenanceEnvelope | None = None
+    ) -> MutationResult:
         if provenance is not None:
             # The reference adapter must not accept or log provenance it does
             # not advertise; check before applying any mutation.
