@@ -33,6 +33,7 @@ from swe.graph_boundary import (
     publish_properties_equal,
     publish_records_digest,
 )
+from swe.overgraph_adapter import OverGraphPublishAdapter
 from swe.graph_operation import (
     GraphOperationRunner,
     MemoryOperationJournal,
@@ -134,8 +135,13 @@ def _publish_request(
     )
 
 
-class _OverGraphPublishAdapter:
-    """Test-only neutral OverGraph binding using one real WriteTxn."""
+class _OverGraphPublishAdapter(OverGraphPublishAdapter):
+    """Test harness around the production OverGraph binding.
+
+    Only the protected transaction-observation hooks inject a concurrency
+    barrier, staged readback tampering, or a post-commit failure; all compare,
+    insert, readback and receipt logic remains in the production adapter.
+    """
 
     def __init__(
         self,
@@ -148,270 +154,57 @@ class _OverGraphPublishAdapter:
         shared_db: OverGraph | None = None,
     ) -> None:
         self._path = path
-        self._graph_id = graph_id
-        self._capabilities = GraphCapabilities(publish_records=True)
-        self._db: OverGraph | None = shared_db
+        self._db: OverGraph | None = (
+            shared_db
+            if shared_db is not None
+            else OverGraph.open(path, create_if_missing=True)
+        )
         self._owns_db = shared_db is None
         self._barrier = barrier
         self._fail_after_commit = fail_after_commit
         self._tamper_readback = tamper_readback
-
-    @property
-    def name(self) -> str:
-        return "overgraph"
-
-    @property
-    def capabilities(self) -> GraphCapabilities:
-        return self._capabilities
-
-    async def open(self, graph_id: str) -> GraphSession:
-        if graph_id != self._graph_id:
-            raise GraphBoundaryError("wrong graph id")
-        if self._db is None:
-            self._db = OverGraph.open(self._path, create_if_missing=True)
-        return GraphSession(
-            graph_id=graph_id, version=0, capabilities=self._capabilities
+        super().__init__(
+            self._db,
+            graph_id=graph_id,
+            close_database=self._owns_db,
         )
 
     def close(self) -> None:
-        if self._db is not None and self._owns_db:
-            self._db.close()
+        super().close()
         self._db = None
 
-    async def publish_records(
-        self, request: PublishRecordsRequest
-    ) -> PublishRecordsReceipt:
-        return await asyncio.to_thread(self._publish_sync, request)
+    def _after_compare(
+        self, transaction: Any, request: PublishRecordsRequest
+    ) -> None:
+        del transaction, request
+        if self._barrier is not None:
+            self._barrier.wait(timeout=5)
 
-    @staticmethod
-    def _node_ref(record: PublishNodeRecord) -> dict[str, Any]:
-        return {"labels": [record.label], "key": record.key}
+    def _before_readback(
+        self, transaction: Any, request: PublishRecordsRequest
+    ) -> None:
+        if not self._tamper_readback:
+            return
+        if request.nodes:
+            probe = request.nodes[0]
+            transaction.upsert_node(
+                [probe.label], probe.key, props={"tampered": True}
+            )
+        elif request.edges:
+            edge = request.edges[0]
+            transaction.upsert_edge(
+                {"labels": [edge.from_label], "key": edge.from_key},
+                {"labels": [edge.to_label], "key": edge.to_key},
+                edge.label,
+                props={"tampered": True},
+            )
 
-    def _publish_sync(self, request: PublishRecordsRequest) -> PublishRecordsReceipt:
-        if request.graph_id != self._graph_id:
-            raise GraphPublishConflictError("publication graph does not match adapter")
-        if self._db is None:
-            raise GraphPublishPartialError("OverGraph adapter is not open")
-        tx = self._db.begin_write_txn()
-        committed = False
-        try:
-            missing_node_ids: set[tuple[str, str]] = set()
-            inserted_nodes = 0
-            reused_nodes = 0
-            for node in request.nodes:
-                view = tx.get_node_by_key(node.label, node.key)
-                if view is None:
-                    missing_node_ids.add((node.label, node.key))
-                    inserted_nodes += 1
-                else:
-                    labels = sorted(str(label) for label in view.get("labels") or ())
-                    props = dict(view.get("props") or {})
-                    if labels != [node.label] or not publish_properties_equal(
-                        props, node.to_json()["properties"]
-                    ):
-                        raise GraphPublishConflictError(
-                            f"existing node {node.label}:{node.key} differs"
-                        )
-                    reused_nodes += 1
-            inserted_edges = 0
-            reused_edges = 0
-            missing_edges: list[PublishEdgeRecord] = []
-            for edge in request.edges:
-                if (
-                    (edge.from_label, edge.from_key) in missing_node_ids
-                    or (edge.to_label, edge.to_key) in missing_node_ids
-                ):
-                    missing_edges.append(edge)
-                    inserted_edges += 1
-                    continue
-                view = tx.get_edge_by_triple(
-                    {"labels": [edge.from_label], "key": edge.from_key},
-                    {"labels": [edge.to_label], "key": edge.to_key},
-                    edge.label,
-                )
-                if view is None:
-                    missing_edges.append(edge)
-                    inserted_edges += 1
-                elif not publish_properties_equal(
-                    dict(view.get("props") or {}), edge.to_json()["properties"]
-                ):
-                    raise GraphPublishConflictError(
-                        f"existing edge {edge.from_key}->{edge.to_key}:{edge.label} differs"
-                    )
-                else:
-                    reused_edges += 1
-            if self._barrier is not None:
-                self._barrier.wait(timeout=5)
-            for node in request.nodes:
-                if (node.label, node.key) in missing_node_ids:
-                    tx.upsert_node(
-                        [node.label], node.key, props=node.to_json()["properties"]
-                    )
-            for edge in missing_edges:
-                tx.upsert_edge(
-                    {"labels": [edge.from_label], "key": edge.from_key},
-                    {"labels": [edge.to_label], "key": edge.to_key},
-                    edge.label,
-                    props=edge.to_json()["properties"],
-                )
-            if self._tamper_readback:
-                # Perturb a staged record inside the transaction so the actual
-                # readback differs from the request and must fail closed.
-                if request.nodes:
-                    probe = request.nodes[0]
-                    tx.upsert_node(
-                        [probe.label], probe.key, props={"tampered": True}
-                    )
-                elif request.edges:
-                    edge = request.edges[0]
-                    tx.upsert_edge(
-                        {"labels": [edge.from_label], "key": edge.from_key},
-                        {"labels": [edge.to_label], "key": edge.to_key},
-                        edge.label,
-                        props={"tampered": True},
-                    )
-            # Reconstruct readback records from the actual transaction views.
-            readback_nodes: list[PublishNodeRecord] = []
-            readback_labels: dict[tuple[str, str], str] = {}
-            for node in request.nodes:
-                view = tx.get_node_by_key(node.label, node.key)
-                if view is None:
-                    raise GraphPublishPartialError(
-                        "in-transaction node readback missing"
-                    )
-                labels = sorted(str(label) for label in view.get("labels") or ())
-                props = dict(view.get("props") or {})
-                if labels != [node.label] or not publish_properties_equal(
-                    props, node.to_json()["properties"]
-                ):
-                    raise GraphPublishPartialError(
-                        "in-transaction node readback mismatch"
-                    )
-                readback_nodes.append(PublishNodeRecord(labels[0], node.key, props))
-                readback_labels[(node.label, node.key)] = labels[0]
-            readback_edges: list[PublishEdgeRecord] = []
-            for edge in request.edges:
-                view = tx.get_edge_by_triple(
-                    {"labels": [edge.from_label], "key": edge.from_key},
-                    {"labels": [edge.to_label], "key": edge.to_key},
-                    edge.label,
-                )
-                if view is None:
-                    raise GraphPublishPartialError(
-                        "in-transaction edge readback missing"
-                    )
-                props = dict(view.get("props") or {})
-                if not publish_properties_equal(
-                    props, edge.to_json()["properties"]
-                ):
-                    raise GraphPublishPartialError(
-                        "in-transaction edge readback mismatch"
-                    )
-                readback_edges.append(
-                    PublishEdgeRecord(
-                        readback_labels[(edge.from_label, edge.from_key)],
-                        edge.from_key,
-                        readback_labels[(edge.to_label, edge.to_key)],
-                        edge.to_key,
-                        edge.label,
-                        props,
-                    )
-                )
-            readback = publish_records_digest(
-                request.graph_id, readback_nodes, readback_edges
-            )
-            if readback != request.content_digest:
-                raise GraphPublishPartialError(
-                    "in-transaction readback digest mismatch"
-                )
-            try:
-                tx.commit()
-                committed = True
-            except OverGraphError as exc:
-                if "transaction conflict" in str(exc).lower():
-                    raise GraphPublishConflictError(str(exc)) from exc
-                raise GraphPublishPartialError(str(exc)) from exc
-            if self._fail_after_commit:
-                raise GraphPublishPartialError("injected post-commit failure")
-            # Post-commit readback reconstructed from actual committed views.
-            committed_nodes: list[PublishNodeRecord] = []
-            committed_labels: dict[tuple[str, str], str] = {}
-            for node in request.nodes:
-                view = self._db.get_node_by_key(node.label, node.key)
-                if view is None:
-                    raise GraphPublishPartialError(
-                        "post-commit node readback missing"
-                    )
-                labels = sorted(str(label) for label in view.labels)
-                props = dict(view.props)
-                if labels != [node.label] or not publish_properties_equal(
-                    props, node.to_json()["properties"]
-                ):
-                    raise GraphPublishPartialError(
-                        "post-commit node readback mismatch"
-                    )
-                committed_nodes.append(PublishNodeRecord(labels[0], node.key, props))
-                committed_labels[(node.label, node.key)] = labels[0]
-            committed_edges: list[PublishEdgeRecord] = []
-            for edge in request.edges:
-                from_node = self._db.get_node_by_key(edge.from_label, edge.from_key)
-                to_node = self._db.get_node_by_key(edge.to_label, edge.to_key)
-                if from_node is None or to_node is None:
-                    raise GraphPublishPartialError("post-commit endpoint missing")
-                view = self._db.get_edge_by_triple(
-                    from_node.id, to_node.id, edge.label
-                )
-                if view is None:
-                    raise GraphPublishPartialError(
-                        "post-commit edge readback missing"
-                    )
-                props = dict(view.props)
-                if not publish_properties_equal(
-                    props, edge.to_json()["properties"]
-                ):
-                    raise GraphPublishPartialError(
-                        "post-commit edge readback mismatch"
-                    )
-                committed_edges.append(
-                    PublishEdgeRecord(
-                        committed_labels[(edge.from_label, edge.from_key)],
-                        edge.from_key,
-                        committed_labels[(edge.to_label, edge.to_key)],
-                        edge.to_key,
-                        edge.label,
-                        props,
-                    )
-                )
-            committed_readback = publish_records_digest(
-                request.graph_id, committed_nodes, committed_edges
-            )
-            if committed_readback != request.content_digest:
-                raise GraphPublishPartialError(
-                    "post-commit readback digest mismatch"
-                )
-            return PublishRecordsReceipt(
-                graph_id=request.graph_id,
-                content_digest=request.content_digest,
-                readback_digest=committed_readback,
-                inserted_node_count=inserted_nodes,
-                inserted_edge_count=inserted_edges,
-                reused_node_count=reused_nodes,
-                reused_edge_count=reused_edges,
-            )
-        except (GraphPublishConflictError, GraphPublishPartialError):
-            if not committed:
-                try:
-                    tx.rollback()
-                except Exception:
-                    pass
-            raise
-        except Exception as exc:  # noqa: BLE001 - failure after possible write
-            if not committed:
-                try:
-                    tx.rollback()
-                except Exception:
-                    pass
-            raise GraphPublishPartialError(str(exc)) from exc
+    def _after_commit(
+        self, transaction: Any, request: PublishRecordsRequest
+    ) -> None:
+        del transaction, request
+        if self._fail_after_commit:
+            raise GraphPublishPartialError("injected post-commit failure")
 
 @pytest.mark.asyncio
 async def test_publish_records_inmemory_is_idempotent_conflict_safe_and_bounded() -> None:
@@ -1378,3 +1171,30 @@ def test_publish_records_request_digest_and_lossless_validation() -> None:
                 "edges": [],
             }
         )
+
+
+@pytest.mark.asyncio
+async def test_overgraph_publish_adapter_validates_handle_and_leaves_host_owned_db_open(
+    tmp_path: Path,
+) -> None:
+    class MissingHandle:
+        pass
+
+    with pytest.raises(GraphBoundaryError):
+        OverGraphPublishAdapter(MissingHandle())
+    bad_db = OverGraph.open(str(tmp_path / "x.og"), create_if_missing=True)
+    try:
+        with pytest.raises(GraphBoundaryError):
+            OverGraphPublishAdapter(bad_db, graph_id="")
+    finally:
+        bad_db.close()
+
+    db = OverGraph.open(str(tmp_path / "life.og"), create_if_missing=True)
+    adapter = OverGraphPublishAdapter(db, close_database=False)
+    with pytest.raises(GraphBoundaryError):
+        await adapter.open("wrong")
+    session = await adapter.open("overgraph")
+    assert session.capabilities.supports("publish_records")
+    adapter.close()
+    assert db.get_nodes_by_labels(["Thing"]) == []
+    db.close()

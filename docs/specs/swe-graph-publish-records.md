@@ -115,11 +115,18 @@ never success.
 - Cancellation/session-change behavior follows the existing runner contracts;
   a session change during publication fails closed without a result marker.
 
-## Real OverGraph binding verification
+## Production neutral OverGraph binding and verification
 
-SWE core does not import OverGraph.  The test suite includes a neutral
-test-only OverGraph binding (`overgraph==0.18.0` dev dependency) that uses one
-real `OverGraph.begin_write_txn()` per publication:
+SWE core does not import OverGraph.  The production neutral binding lives
+outside SWE core in `python/swe/overgraph_adapter.py`
+(`OverGraphPublishAdapter`).  A host opens its OverGraph handle inside the
+active SWE invocation and injects it; the binding owns the generic
+one-transaction compare-and-insert/readback/receipt algorithm and has no
+Research/domain labels, no fallback path and no second store or engine.  The
+host retains invocation guarding, cancellation and handle lifecycle
+(`close_database=False` by default).  The test suite exercises this production
+binding against a real `OverGraph` handle (`overgraph==0.18.0` dev dependency),
+using one real `OverGraph.begin_write_txn()` per publication:
 
 - `WriteTxn.get_node_by_key` and `WriteTxn.get_edge_by_triple` read existing
   records inside the same transaction and see this transaction's staged writes.
@@ -130,13 +137,17 @@ real `OverGraph.begin_write_txn()` per publication:
   after commit leaves the committed record visible but returns no SWE success
   receipt (explicit partial outcome).
 
-Tests cover real OverGraph exact readback reconstructed from actual views,
-replay/new-invocation reuse, node/edge conflict rollback, concurrent node and
-edge compare-and-insert conflicts (no TOCTOU), post-commit partial failure,
-an actual staged-readback mismatch (perturbed staged record rolled back),
-malformed receipt shapes/counts/graph/digests, strict JSON type conflicts
+Tests cover the production `OverGraphPublishAdapter` with real OverGraph
+exact readback reconstructed from actual views, replay/new-invocation reuse,
+node/edge conflict rollback, concurrent node and edge compare-and-insert
+conflicts (no TOCTOU), post-commit partial failure, an actual staged-readback
+mismatch (perturbed staged record rolled back), malformed receipt
+shapes/counts/graph/digests, strict JSON type conflicts
 (`bool`/`int`/`float`/signed zero/nested), invalid inputs, capability
-fail-closed and bounded journal content.
+fail-closed and bounded journal content.  Tests subclass the production
+adapter only through protected no-op transaction-observation hooks to place a
+barrier or inject failure; compare/insert/readback logic is not duplicated in
+tests or Research.
 
 The reference `InMemoryGraphAdapter` implements the same contract under its
 adapter lock with copy-on-write validation before applying missing records,
