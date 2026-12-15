@@ -28,6 +28,12 @@ from swe.graph_operation import (
     RunStoreOperationJournal,
 )
 from swe.run_store import MemoryRunStore
+from swe.state_session import (
+    StateSession,
+    StateSessionError,
+    ensure_no_pending_state_holds,
+    scoped_identity,
+)
 
 
 class _MemoryLedger:
@@ -308,12 +314,26 @@ class TextUnitStore:
             "source_sha256": hashlib.sha256(source_bytes).hexdigest() if source_bytes is not None else None,
             "units": [_digest_properties(unit) for unit in units],
         })
-        saved = await self._saved(run_id, invocation_id, op, digest)
+        session = await self._resolve_state_session(run_id)
+        session_id = session.session_id if session is not None else ""
+        logical_budget_id = self.budget_invocation_id(op, run_id, invocation_id)
+        effective_budget_id = self.budget_invocation_id(
+            op, run_id, invocation_id, session_id=session_id
+        )
+        if session is not None:
+            ensure_no_pending_state_holds(
+                self._runtime_budget,
+                run_id=run_id,
+                logical_invocation_id=logical_budget_id,
+                state_session=session_id,
+                invocation_id=effective_budget_id,
+            )
+        saved = await self._saved(run_id, invocation_id, op, digest, session_id=session_id)
         if saved is not None:
             return self._materialization_from(saved)
         if units and self.boundary.graph_id is not None and self.boundary.graph_id != self.graph_id:
             raise TextUnitGraphError(f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}")
-        reservation = self._reserve(run_id, invocation_id, op)
+        reservation = self._reserve(run_id, invocation_id, op, session_id=session_id)
         effect_started = False
         settlement_started = False
         settled = False
@@ -343,9 +363,11 @@ class TextUnitStore:
             }
             trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
             effect_started = True
+            await self._require_session_unchanged(session_id, run_id)
             await self._finish(
                 run_id, invocation_id, op, digest, result, trace,
                 {"op": op, "count": len(units), "units": [unit.unit_id for unit in units]},
+                session_id=session_id,
             )
             settlement_started = True
             self._settle(reservation)
@@ -455,10 +477,24 @@ class TextUnitStore:
         invocation_id = _require_id(invocation_id, "invocation_id")
         op = "textunit.query.v1"
         digest = _digest({"unit_ids": list(unit_ids)})
-        saved = await self._saved(run_id, invocation_id, op, digest)
+        session = await self._resolve_state_session(run_id)
+        session_id = session.session_id if session is not None else ""
+        logical_budget_id = self.budget_invocation_id(op, run_id, invocation_id)
+        effective_budget_id = self.budget_invocation_id(
+            op, run_id, invocation_id, session_id=session_id
+        )
+        if session is not None:
+            ensure_no_pending_state_holds(
+                self._runtime_budget,
+                run_id=run_id,
+                logical_invocation_id=logical_budget_id,
+                state_session=session_id,
+                invocation_id=effective_budget_id,
+            )
+        saved = await self._saved(run_id, invocation_id, op, digest, session_id=session_id)
         if saved is not None:
             return self._query_from(saved)
-        reservation = self._reserve(run_id, invocation_id, op)
+        reservation = self._reserve(run_id, invocation_id, op, session_id=session_id)
         effect_started = False
         settlement_started = False
         settled = False
@@ -468,7 +504,10 @@ class TextUnitStore:
             result = {"units": [_jsonable(unit.properties()) for unit in found]}
             trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
             effect_started = True
-            await self._finish(run_id, invocation_id, op, digest, result, trace)
+            await self._require_session_unchanged(session_id, run_id)
+            await self._finish(
+                run_id, invocation_id, op, digest, result, trace, session_id=session_id
+            )
             settlement_started = True
             self._settle(reservation)
             settled = True
@@ -495,12 +534,26 @@ class TextUnitStore:
         invocation_id = _require_id(invocation_id, "invocation_id")
         op = "textunit.traverse.v1"
         digest = _digest({"start_ids": list(start_ids), "max_depth": max_depth})
-        saved = await self._saved(run_id, invocation_id, op, digest)
+        session = await self._resolve_state_session(run_id)
+        session_id = session.session_id if session is not None else ""
+        logical_budget_id = self.budget_invocation_id(op, run_id, invocation_id)
+        effective_budget_id = self.budget_invocation_id(
+            op, run_id, invocation_id, session_id=session_id
+        )
+        if session is not None:
+            ensure_no_pending_state_holds(
+                self._runtime_budget,
+                run_id=run_id,
+                logical_invocation_id=logical_budget_id,
+                state_session=session_id,
+                invocation_id=effective_budget_id,
+            )
+        saved = await self._saved(run_id, invocation_id, op, digest, session_id=session_id)
         if saved is not None:
             return self._page_from(saved)
         if not self.boundary.capabilities.traverse:
             raise UnsupportedCapabilityError("traverse", adapter="textunit-store")
-        reservation = self._reserve(run_id, invocation_id, op)
+        reservation = self._reserve(run_id, invocation_id, op, session_id=session_id)
         effect_started = False
         settlement_started = False
         settled = False
@@ -514,7 +567,10 @@ class TextUnitStore:
             }
             trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
             effect_started = True
-            await self._finish(run_id, invocation_id, op, digest, result, trace)
+            await self._require_session_unchanged(session_id, run_id)
+            await self._finish(
+                run_id, invocation_id, op, digest, result, trace, session_id=session_id
+            )
             settlement_started = True
             self._settle(reservation)
             settled = True
@@ -530,16 +586,28 @@ class TextUnitStore:
             raise
 
     @staticmethod
-    def budget_invocation_id(op: str, run_id: str, invocation_id: str) -> str:
+    def budget_invocation_id(
+        op: str,
+        run_id: str,
+        invocation_id: str,
+        *,
+        session_id: str = "",
+    ) -> str:
         """Stable host-reconciliation id for every TextUnit budget request.
 
         The id is unique per ``(op, run_id, invocation_id)`` within the
-        RuntimeBudget account and stable across retries/resume. It is passed
-        as ``OperationEnvelope.budget_invocation_id``, so it never changes the
-        envelope idempotency key or the graph-operation journal/replay key.
+        RuntimeBudget account and stable across retries/resume of the same
+        verified execution-state session.  An empty session keeps the legacy
+        unscoped id. It is passed as ``OperationEnvelope.budget_invocation_id``,
+        so it never changes the envelope idempotency key or the graph-operation
+        journal/replay key.
         """
 
-        return f"{op}:{run_id}:{invocation_id}"
+        return scoped_identity(
+            f"{op}:{run_id}:{invocation_id}",
+            purpose="textunit_budget",
+            session_id=session_id,
+        )
 
     async def map_units(self, unit_ids: Sequence[str], *, run_id: str, invocation_id: str):
         """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
@@ -579,10 +647,24 @@ class TextUnitStore:
         invocation_id = _require_id(invocation_id, "invocation_id")
         op = "textunit.assess.v1"
         digest = _digest({"unit_ids": list(unit_ids)})
-        saved = await self._saved(run_id, invocation_id, op, digest)
+        session = await self._resolve_state_session(run_id)
+        session_id = session.session_id if session is not None else ""
+        logical_budget_id = self.budget_invocation_id(op, run_id, invocation_id)
+        effective_budget_id = self.budget_invocation_id(
+            op, run_id, invocation_id, session_id=session_id
+        )
+        if session is not None:
+            ensure_no_pending_state_holds(
+                self._runtime_budget,
+                run_id=run_id,
+                logical_invocation_id=logical_budget_id,
+                state_session=session_id,
+                invocation_id=effective_budget_id,
+            )
+        saved = await self._saved(run_id, invocation_id, op, digest, session_id=session_id)
         if saved is not None:
             return self._assess_from(saved)
-        reservation = self._reserve(run_id, invocation_id, op)
+        reservation = self._reserve(run_id, invocation_id, op, session_id=session_id)
         effect_started = False
         graph_io = [False]
         settlement_started = False
@@ -626,9 +708,11 @@ class TextUnitStore:
                 ledger_before_provider=True,
             )
             effect_started = True
+            await self._require_session_unchanged(session_id, run_id)
             await self._finish(
                 run_id, invocation_id, op, digest, result, trace,
                 {"op": op, "units": [unit.unit_id for unit in found]},
+                session_id=session_id,
             )
             settlement_started = True
             self._settle(reservation)
@@ -670,8 +754,48 @@ class TextUnitStore:
     def _journal_for_ledger(self) -> RunStoreOperationJournal:
         return RunStoreOperationJournal(self._run_store, _LEDGER_RUN_ID, namespace=_LEDGER_NAMESPACE)
 
-    async def _saved(self, run_id: str, invocation_id: str, op: str, digest: str) -> dict[str, Any] | None:
-        events = await self._journal_for_ledger().read(f"{run_id}:{invocation_id}")
+    async def _resolve_state_session(self, run_id: str) -> StateSession | None:
+        if not getattr(self.boundary, "state_session_required", False):
+            return None
+        if self.boundary.graph_id is None:
+            await self.open()
+        return await self.boundary.resolve_state_session(run_id)
+
+    async def _require_session_unchanged(self, session_id: str, run_id: str) -> None:
+        if not session_id:
+            return
+        try:
+            current = await self._resolve_state_session(run_id)
+        except Exception as exc:  # noqa: BLE001 - lost session during effect is unknown
+            raise StateSessionError(
+                f"state session changed during operation: {exc}",
+                reason="state_session_changed",
+            ) from exc
+        if current is None or current.session_id != session_id:
+            raise StateSessionError(
+                "state session changed during operation",
+                reason="state_session_changed",
+            )
+
+    def _journal_key(self, run_id: str, invocation_id: str, session_id: str) -> str:
+        return scoped_identity(
+            f"{run_id}:{invocation_id}",
+            purpose="textunit_journal",
+            session_id=session_id,
+        )
+
+    async def _saved(
+        self,
+        run_id: str,
+        invocation_id: str,
+        op: str,
+        digest: str,
+        *,
+        session_id: str = "",
+    ) -> dict[str, Any] | None:
+        events = await self._journal_for_ledger().read(
+            self._journal_key(run_id, invocation_id, session_id)
+        )
         if not events:
             return None
         event = events[-1]
@@ -692,8 +816,10 @@ class TextUnitStore:
         result: Mapping[str, Any],
         trace: TextUnitOperationTrace,
         memory_event: Mapping[str, Any] | None = None,
+        *,
+        session_id: str = "",
     ) -> None:
-        await self._journal_for_ledger().append(f"{run_id}:{invocation_id}", {
+        await self._journal_for_ledger().append(self._journal_key(run_id, invocation_id, session_id), {
             "op": op,
             "run_id": run_id,
             "invocation_id": invocation_id,
@@ -735,14 +861,22 @@ class TextUnitStore:
         self._last_trace = trace
         return trace
 
-    def _reserve(self, run_id: str, invocation_id: str, op: str):
+    def _reserve(
+        self, run_id: str, invocation_id: str, op: str, *, session_id: str = ""
+    ):
         return self._runtime_budget.reserve(BudgetRequest(
             run_id=run_id,
-            invocation_id=self.budget_invocation_id(op, run_id, invocation_id),
+            invocation_id=self.budget_invocation_id(
+                op, run_id, invocation_id, session_id=session_id
+            ),
             node_id=op,
             kind="textunit",
             name=op,
             input={"op": op, "run_id": run_id, "invocation_id": invocation_id},
+            logical_invocation_id=self.budget_invocation_id(
+                op, run_id, invocation_id
+            ),
+            state_session=session_id,
         ))
 
     def _settle(self, reservation: Any) -> None:
@@ -772,6 +906,9 @@ class TextUnitStore:
         """
 
         if reservation is None:
+            return
+        if isinstance(error, StateSessionError):
+            self._runtime_budget.mark_pending(reservation)
             return
         if settlement_started:
             self._runtime_budget.mark_pending(reservation)

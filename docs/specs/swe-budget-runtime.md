@@ -300,3 +300,17 @@ Repeated runs measured 8–10% overhead. The budget run reserved and settled
 remainder-release events (each settlement spent its full one-unit
 reservation). The overhead is diagnostic, not a hard CI gate; the test's
 assertion is intentionally generous (`<= 5x + 1s`).
+
+
+## Stateful execution-session budget metadata
+
+`BudgetRequest` optionally carries `state_session` and `logical_invocation_id`.
+For stateful session operations, budget invocation ids and ledger keys are
+scoped with lossless structured identity, and the ledger key encodes the
+effective invocation id, logical delivery id and verified session id so
+`RuntimeBudget.restore` can reconstruct them across processes. Existing
+requests with empty `state_session` keep the legacy key format and behavior.
+This lets SWE distinguish same-session concurrent `RESERVED` holds from
+unresolved prior-session holds for the same logical delivery during
+reconciliation; no second ledger is introduced. See
+[execution sessions](swe-execution-session.md).

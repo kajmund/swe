@@ -33,6 +33,8 @@ settle/release/reconcile reject it. Use ``reservation_for`` or
 
 from __future__ import annotations
 
+import base64
+import json
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -74,7 +76,15 @@ class ReservationState(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class BudgetRequest:
-    """One handler or provider invocation presented to the policy."""
+    """One handler or provider invocation presented to the policy.
+
+    ``state_session`` and ``logical_invocation_id`` identify a stateful
+    operation's verified execution-state session and stable logical delivery.
+    They are persisted losslessly in the ledger key for stateful requests so
+    host restore/reconciliation can distinguish same-session concurrent holds
+    from prior-session unresolved holds. Empty state_session preserves legacy
+    keys and behavior.
+    """
 
     run_id: str
     invocation_id: str
@@ -82,6 +92,8 @@ class BudgetRequest:
     kind: str
     name: str
     input: Mapping[str, Any] = field(default_factory=dict)
+    logical_invocation_id: str = ""
+    state_session: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,8 +161,51 @@ def _require_amount(value: object, *, path: str) -> int:
     return value
 
 
+_STATEFUL_KEY_PREFIX = "sfs1."
+
+
+def _encode_stateful_segment(request: BudgetRequest) -> str:
+    payload = json.dumps(
+        [
+            request.invocation_id,
+            request.logical_invocation_id or request.invocation_id,
+            request.state_session,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    return _STATEFUL_KEY_PREFIX + encoded
+
+
+def _decode_stateful_segment(
+    segment: str,
+) -> tuple[str, str, str] | None:
+    if not segment.startswith(_STATEFUL_KEY_PREFIX):
+        return None
+    raw = segment[len(_STATEFUL_KEY_PREFIX) :]
+    try:
+        padding = "=" * (-len(raw) % 4)
+        decoded = base64.urlsafe_b64decode((raw + padding).encode("ascii"))
+        parsed = json.loads(decoded.decode("utf-8"))
+    except Exception:  # noqa: BLE001 - non-stateful legacy invocation key
+        return None
+    if (
+        not isinstance(parsed, list)
+        or len(parsed) != 3
+        or not all(isinstance(item, str) and item for item in parsed)
+    ):
+        return None
+    return parsed[0], parsed[1], parsed[2]
+
+
 def _key(request: BudgetRequest, suffix: str) -> str:
-    return f"{request.run_id}:{request.invocation_id}:{suffix}"
+    segment = (
+        _encode_stateful_segment(request)
+        if request.state_session
+        else request.invocation_id
+    )
+    return f"{request.run_id}:{segment}:{suffix}"
 
 
 DEFAULT_TERMINAL_CAPACITY = 1_024
@@ -576,12 +631,19 @@ class RuntimeBudget:
                 suffix = ":reserve"
                 if not (key.startswith(prefix) and key.endswith(suffix)):
                     continue
-                invocation_id = key[len(prefix) : -len(suffix)]
-                if not invocation_id:
+                segment = key[len(prefix) : -len(suffix)]
+                if not segment:
                     continue
+                decoded = _decode_stateful_segment(segment)
+                if decoded is not None:
+                    invocation_id, logical_id, state_session = decoded
+                else:
+                    invocation_id, logical_id, state_session = segment, segment, ""
                 records[reservation_id] = {
                     "run_id": event_run,
                     "invocation_id": invocation_id,
+                    "logical_invocation_id": logical_id,
+                    "state_session": state_session,
                     "amount": int(event.get("amount_milli", 0)),
                     "state": ReservationState.PENDING,
                     "spent": 0,
@@ -607,6 +669,8 @@ class RuntimeBudget:
                 kind="restored",
                 name="ledger",
                 input={},
+                logical_invocation_id=record["logical_invocation_id"],
+                state_session=record["state_session"],
             )
             reservation = BudgetReservation(
                 request=request,
