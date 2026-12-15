@@ -33,6 +33,15 @@ validates generic label/key/property records, requires an adapter with the
 ``publish_records`` capability, and returns a bounded receipt with exact
 content/readback digest and counts.  It never falls back to mutate/snapshot.
 
+``graph.apply_records.v1`` is the generic append-only exact record operation
+(see ``docs/specs/swe-graph-apply-records.md``). It accepts one batch of
+:class:`NodeRecord`/:class:`EdgeRecord` inputs directly, requires
+``snapshot``, ``mutate`` and ``private_run_backend``, holds the managed
+owner-write guard across preflight, mutation and readback, rejects exact
+conflicts with existing destination records before mutation, and returns a
+bounded result with counts and the full-destination projection digest. It has
+no artifact-store dependency and never publishes permanent knowledge.
+
 Constructor names are kept unambiguous by owner decision F2.  The landed
 family's names from ``5b959d12``/``46ec527`` -- ``OperationEnvelope.persist_state``,
 ``restore_state`` and ``merge_collections`` -- remain aliases of the landed
@@ -200,6 +209,9 @@ IMPORT_STATE_V2_OPERATION_ID = "graph.import_state.v2"
 _IMPORT_OPERATION_NAMES = frozenset(
     {IMPORT_STATE_OPERATION_NAME, IMPORT_STATE_V2_OPERATION_NAME}
 )
+APPLY_RECORDS_OPERATION_NAME = "graph.apply_records"
+APPLY_RECORDS_OPERATION_VERSION = 1
+APPLY_RECORDS_OPERATION_ID = "graph.apply_records.v1"
 PUBLISH_RECORDS_OPERATION_NAME = "graph.publish_records"
 PUBLISH_RECORDS_OPERATION_VERSION = 1
 PUBLISH_RECORDS_OPERATION_ID = "graph.publish_records.v1"
@@ -229,6 +241,7 @@ _IMPLEMENTED_VERSIONS = {
     RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_VERSION,
     IMPORT_STATE_OPERATION_NAME: IMPORT_STATE_OPERATION_VERSION,
     IMPORT_STATE_V2_OPERATION_NAME: IMPORT_STATE_V2_OPERATION_VERSION,
+    APPLY_RECORDS_OPERATION_NAME: APPLY_RECORDS_OPERATION_VERSION,
     PUBLISH_RECORDS_OPERATION_NAME: PUBLISH_RECORDS_OPERATION_VERSION,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
     READ_OPERATION_NAME: READ_OPERATION_VERSION,
@@ -250,6 +263,7 @@ _OPERATION_IDS = {
     RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_ID,
     IMPORT_STATE_OPERATION_NAME: IMPORT_STATE_OPERATION_ID,
     IMPORT_STATE_V2_OPERATION_NAME: IMPORT_STATE_V2_OPERATION_ID,
+    APPLY_RECORDS_OPERATION_NAME: APPLY_RECORDS_OPERATION_ID,
     PUBLISH_RECORDS_OPERATION_NAME: PUBLISH_RECORDS_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_NAME: READ_OPERATION_ID,
@@ -266,6 +280,7 @@ _CAPABILITY_STATE_OPERATION_NAMES = frozenset(
         RESTORE_STATE_V2_OPERATION_NAME,
         IMPORT_STATE_OPERATION_NAME,
         IMPORT_STATE_V2_OPERATION_NAME,
+        APPLY_RECORDS_OPERATION_NAME,
         PUBLISH_RECORDS_OPERATION_NAME,
         MERGE_COLLECTIONS_OPERATION_NAME,
     }
@@ -278,6 +293,7 @@ _CAPABILITY_STATE_OPERATION_IDS = frozenset(
         RESTORE_STATE_V2_OPERATION_ID,
         IMPORT_STATE_OPERATION_ID,
         IMPORT_STATE_V2_OPERATION_ID,
+        APPLY_RECORDS_OPERATION_ID,
         PUBLISH_RECORDS_OPERATION_ID,
         MERGE_COLLECTIONS_OPERATION_ID,
     }
@@ -298,6 +314,7 @@ _V2_LOSSLESS_IDENTITY_OPERATIONS = frozenset(
         RESTORE_STATE_V2_OPERATION_NAME,
         IMPORT_STATE_OPERATION_NAME,
         IMPORT_STATE_V2_OPERATION_NAME,
+        APPLY_RECORDS_OPERATION_NAME,
         PUBLISH_RECORDS_OPERATION_NAME,
     }
 )
@@ -318,6 +335,7 @@ SUPPORTED_OPERATION_IDS = (
     RESTORE_STATE_V2_OPERATION_ID,
     IMPORT_STATE_OPERATION_ID,
     IMPORT_STATE_V2_OPERATION_ID,
+    APPLY_RECORDS_OPERATION_ID,
     PUBLISH_RECORDS_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_ID,
@@ -337,6 +355,7 @@ _PERSIST_INPUT_FIELDS = frozenset({"graph_id"})
 _RESTORE_INPUT_FIELDS = frozenset({"graph_id", "digest", "artifact", "backend"})
 _RESTORE_V2_INPUT_FIELDS = frozenset({"graph_id", "reference", "backend"})
 _IMPORT_INPUT_FIELDS = frozenset({"graph_id", "sources"})
+_APPLY_INPUT_FIELDS = frozenset({"graph_id", "nodes", "edges"})
 _REFERENCE_FIELDS = frozenset(
     {"format", "version", "graph_id", "digest", "artifact_sha256", "size_bytes"}
 )
@@ -538,6 +557,13 @@ class OperationImportConflictError(OperationInputError):
         GraphOperationError.__init__(self, message, kind="import_conflict", path=path)
 
 
+class OperationApplyConflictError(OperationInputError):
+    """Exact-lossless apply conflict, dangling endpoint or active owner writer."""
+
+    def __init__(self, message: str, *, path: str = "records") -> None:
+        GraphOperationError.__init__(self, message, kind="apply_conflict", path=path)
+
+
 class OperationForbiddenError(GraphOperationError):
     """Sealed test material is refused.  The payload is not copied into the ledger."""
 
@@ -649,6 +675,23 @@ class OperationImportMutationError(OperationAdapterError):
         *,
         path: str = "adapter",
         cause: str = "import_mutation_failed",
+    ) -> None:
+        super().__init__(message, path=path, cause=cause)
+
+
+class OperationApplyMutationError(OperationAdapterError):
+    """Apply mutation/readback failed after a possible partial mutation.
+
+    No atomic rollback is claimed. The runner records no result marker and
+    leaves the budget hold pending for host reconciliation.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "adapter",
+        cause: str = "apply_mutation_failed",
     ) -> None:
         super().__init__(message, path=path, cause=cause)
 
@@ -1736,6 +1779,250 @@ class ImportStateV2Result:
             **parsed,
             projection_version=value["projection_version"],  # type: ignore[arg-type]
             projection_digest=value["projection_digest"],  # type: ignore[arg-type]
+        )
+
+
+def _apply_node_from_json(value: object) -> NodeRecord:
+    if isinstance(value, NodeRecord):
+        properties = _require_json(dict(value.properties), "nodes.properties")
+        return NodeRecord(
+            node_id=value.node_id,
+            kinds=value.kinds,
+            properties=properties,
+        )
+    if not isinstance(value, Mapping) or set(value) != _STATE_NODE_FIELDS:
+        raise OperationInputError(
+            f"a node must have exactly {sorted(_STATE_NODE_FIELDS)}", path="nodes"
+        )
+    raw_kinds = value["kinds"]
+    if isinstance(raw_kinds, (str, bytes, Mapping)) or not isinstance(
+        raw_kinds, Sequence
+    ):
+        raise OperationInputError("node kinds must be a list of strings", path="nodes")
+    kinds = tuple(raw_kinds)
+    raw_properties = value["properties"]
+    if not isinstance(raw_properties, Mapping):
+        raise OperationInputError("node properties must be a mapping", path="nodes")
+    properties = _require_json(dict(raw_properties), "nodes.properties")
+    try:
+        return NodeRecord(
+            node_id=value["id"],  # type: ignore[arg-type]
+            kinds=kinds,
+            properties=properties,
+        )
+    except (GraphBoundaryError, TypeError) as exc:
+        raise OperationInputError(str(exc), path="nodes") from exc
+
+
+def _apply_edge_from_json(value: object) -> EdgeRecord:
+    if isinstance(value, EdgeRecord):
+        properties = _require_json(dict(value.properties), "edges.properties")
+        return EdgeRecord(
+            edge_id=value.edge_id,
+            source_id=value.source_id,
+            target_id=value.target_id,
+            kind=value.kind,
+            properties=properties,
+        )
+    if not isinstance(value, Mapping) or set(value) != _STATE_EDGE_FIELDS:
+        raise OperationInputError(
+            f"an edge must have exactly {sorted(_STATE_EDGE_FIELDS)}", path="edges"
+        )
+    raw_properties = value["properties"]
+    if not isinstance(raw_properties, Mapping):
+        raise OperationInputError("edge properties must be a mapping", path="edges")
+    properties = _require_json(dict(raw_properties), "edges.properties")
+    try:
+        return EdgeRecord(
+            edge_id=value["id"],  # type: ignore[arg-type]
+            source_id=value["source"],  # type: ignore[arg-type]
+            target_id=value["target"],  # type: ignore[arg-type]
+            kind=value["kind"],  # type: ignore[arg-type]
+            properties=properties,
+        )
+    except (GraphBoundaryError, TypeError) as exc:
+        raise OperationInputError(str(exc), path="edges") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class ApplyRecordsInputs:
+    """Inputs for ``graph.apply_records.v1``: one exact append-only batch."""
+
+    graph_id: str
+    nodes: tuple[NodeRecord, ...]
+    edges: tuple[EdgeRecord, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        raw_nodes = self.nodes
+        if isinstance(raw_nodes, (str, bytes, Mapping)) or not isinstance(
+            raw_nodes, Sequence
+        ):
+            raise OperationInputError("nodes must be a sequence", path="nodes")
+        raw_edges = self.edges
+        if isinstance(raw_edges, (str, bytes, Mapping)) or not isinstance(
+            raw_edges, Sequence
+        ):
+            raise OperationInputError("edges must be a sequence", path="edges")
+        nodes: list[NodeRecord] = []
+        seen_nodes: set[str] = set()
+        for raw in raw_nodes:
+            node = _apply_node_from_json(raw)
+            if node.node_id in seen_nodes:
+                raise OperationInputError(
+                    f"duplicate node id {node.node_id!r}", path="nodes"
+                )
+            seen_nodes.add(node.node_id)
+            nodes.append(node)
+        edges: list[EdgeRecord] = []
+        seen_edges: set[str] = set()
+        for raw in raw_edges:
+            edge = _apply_edge_from_json(raw)
+            if edge.edge_id in seen_edges:
+                raise OperationInputError(
+                    f"duplicate edge id {edge.edge_id!r}", path="edges"
+                )
+            seen_edges.add(edge.edge_id)
+            edges.append(edge)
+        if not nodes and not edges:
+            raise OperationInputError(
+                "at least one node or edge is required", path="nodes"
+            )
+        object.__setattr__(self, "nodes", tuple(nodes))
+        object.__setattr__(self, "edges", tuple(edges))
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "nodes": [_raw_state_node_dict(node) for node in self.nodes],
+            "edges": [_raw_state_edge_dict(edge) for edge in self.edges],
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> ApplyRecordsInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _APPLY_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = _APPLY_INPUT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        raw_nodes = value["nodes"]
+        raw_edges = value["edges"]
+        if isinstance(raw_nodes, (str, bytes, Mapping)) or not isinstance(
+            raw_nodes, Sequence
+        ):
+            raise OperationInputError("nodes must be a list", path="nodes")
+        if isinstance(raw_edges, (str, bytes, Mapping)) or not isinstance(
+            raw_edges, Sequence
+        ):
+            raise OperationInputError("edges must be a list", path="edges")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            nodes=tuple(_apply_node_from_json(item) for item in raw_nodes),
+            edges=tuple(_apply_edge_from_json(item) for item in raw_edges),
+        )
+
+
+_APPLY_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "node_count",
+        "edge_count",
+        "inserted_node_count",
+        "inserted_edge_count",
+        "existing_node_count",
+        "existing_edge_count",
+        "applied",
+        "projection_version",
+        "projection_digest",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ApplyRecordsResult:
+    """Bounded receipt of one exact append-only apply."""
+
+    graph_id: str
+    node_count: int
+    edge_count: int
+    inserted_node_count: int
+    inserted_edge_count: int
+    existing_node_count: int
+    existing_edge_count: int
+    applied: int
+    projection_version: str
+    projection_digest: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        for name in (
+            "node_count",
+            "edge_count",
+            "inserted_node_count",
+            "inserted_edge_count",
+            "existing_node_count",
+            "existing_edge_count",
+            "applied",
+        ):
+            _require_int(getattr(self, name), name, minimum=0)
+        if self.node_count != self.inserted_node_count + self.existing_node_count:
+            raise OperationInputError(
+                "node apply counts are inconsistent", path="node_count"
+            )
+        if self.edge_count != self.inserted_edge_count + self.existing_edge_count:
+            raise OperationInputError(
+                "edge apply counts are inconsistent", path="edge_count"
+            )
+        if self.applied != self.inserted_node_count + self.inserted_edge_count:
+            raise OperationInputError("applied count is inconsistent", path="applied")
+        if self.projection_version != GRAPH_STATE_PROJECTION_VERSION:
+            raise OperationInputError(
+                f"projection_version must be {GRAPH_STATE_PROJECTION_VERSION}",
+                path="projection_version",
+            )
+        _require_digest(self.projection_digest, "projection_digest")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "inserted_node_count": self.inserted_node_count,
+            "inserted_edge_count": self.inserted_edge_count,
+            "existing_node_count": self.existing_node_count,
+            "existing_edge_count": self.existing_edge_count,
+            "applied": self.applied,
+            "projection_version": self.projection_version,
+            "projection_digest": self.projection_digest,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> ApplyRecordsResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - _APPLY_RESULT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = _APPLY_RESULT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        return cls(
+            **{field_name: value[field_name] for field_name in _APPLY_RESULT_FIELDS}
         )
 
 
@@ -2926,6 +3213,11 @@ _OPERATION_SPECS: dict[str, _OperationSpec] = {
         ImportStateResult,
         ("snapshot", "mutate", "private_run_backend"),
     ),
+    APPLY_RECORDS_OPERATION_ID: _OperationSpec(
+        ApplyRecordsInputs,
+        ApplyRecordsResult,
+        ("snapshot", "mutate", "private_run_backend"),
+    ),
     IMPORT_STATE_V2_OPERATION_ID: _OperationSpec(
         ImportStateInputs,
         ImportStateV2Result,
@@ -4019,6 +4311,7 @@ class OperationEnvelope:
         | RestoreStateInputs
         | RestoreStateV2Inputs
         | ImportStateInputs
+        | ApplyRecordsInputs
         | PublishRecordsInputs
         | MergeCollectionsInputs
     )
@@ -4128,6 +4421,11 @@ class OperationEnvelope:
             if isinstance(inputs, ImportStateInputs):
                 return inputs.to_json()
             return ImportStateInputs.from_json(inputs).to_json()
+        if self.name == APPLY_RECORDS_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, ApplyRecordsInputs):
+                return inputs.to_json()
+            return ApplyRecordsInputs.from_json(inputs).to_json()
         if self.name == PUBLISH_RECORDS_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, PublishRecordsInputs):
@@ -4160,6 +4458,7 @@ class OperationEnvelope:
         | RestoreStateInputs
         | RestoreStateV2Inputs
         | ImportStateInputs
+        | ApplyRecordsInputs
         | PublishRecordsInputs
         | MergeCollectionsInputs
     ):
@@ -4211,6 +4510,11 @@ class OperationEnvelope:
             if isinstance(inputs, ImportStateInputs):
                 return inputs
             return ImportStateInputs.from_json(thaw_json(inputs))
+        if self.name == APPLY_RECORDS_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, ApplyRecordsInputs):
+                return inputs
+            return ApplyRecordsInputs.from_json(thaw_json(inputs))
         if self.name == PUBLISH_RECORDS_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, PublishRecordsInputs):
@@ -4626,6 +4930,28 @@ class OperationEnvelope:
         )
 
     @classmethod
+    def graph_apply_records(
+        cls,
+        inputs: ApplyRecordsInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=APPLY_RECORDS_OPERATION_NAME,
+            version=APPLY_RECORDS_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
+    @classmethod
     def graph_publish_records(
         cls,
         inputs: PublishRecordsInputs | Mapping[str, Any],
@@ -4892,6 +5218,7 @@ class OperationResult:
         | RestoreStateV2Result
         | ImportStateResult
         | ImportStateV2Result
+        | ApplyRecordsResult
         | PublishRecordsResult
         | MergeCollectionsResult
     )
@@ -5212,7 +5539,10 @@ class GraphOperationRunner:
                 )
                 raise error
 
-        if envelope.name in _IMPORT_OPERATION_NAMES:
+        if (
+            envelope.name in _IMPORT_OPERATION_NAMES
+            or envelope.name == APPLY_RECORDS_OPERATION_NAME
+        ):
             try:
                 await self._boundary.verify_private_backend()
             except Exception as exc:  # noqa: BLE001 - grant preflight fails closed
@@ -5418,7 +5748,11 @@ class GraphOperationRunner:
                     self._budget.mark_pending(reservation)
                 settled = True
                 raise
-            except (OperationImportMutationError, OperationPublishMutationError) as exc:
+            except (
+                OperationImportMutationError,
+                OperationApplyMutationError,
+                OperationPublishMutationError,
+            ) as exc:
                 await record(
                     EVENT_ADAPTER_FAILED,
                     ok=False,
@@ -5682,6 +6016,7 @@ class GraphOperationRunner:
         | RestoreStateV2Result
         | ImportStateResult
         | ImportStateV2Result
+        | ApplyRecordsResult
         | PublishRecordsResult
         | MergeCollectionsResult
     ):
@@ -5728,6 +6063,10 @@ class GraphOperationRunner:
             return await self._import_state(
                 parsed, v2=envelope.name == IMPORT_STATE_V2_OPERATION_NAME
             )
+        if envelope.name == APPLY_RECORDS_OPERATION_NAME:
+            if not isinstance(parsed, ApplyRecordsInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._apply_records(parsed)
         if envelope.name == PUBLISH_RECORDS_OPERATION_NAME:
             if not isinstance(parsed, PublishRecordsInputs):
                 raise OperationInputError("format", path="inputs")
@@ -6212,6 +6551,176 @@ class GraphOperationRunner:
                 projection_digest=graph_state_projection_digest(snapshot_after),
             )
         return ImportStateResult(**common_result)
+
+    async def _apply_records(self, inputs: ApplyRecordsInputs) -> ApplyRecordsResult:
+        try:
+            token = await self._boundary.acquire_private_write()
+        except GraphMutationConflictError as exc:
+            raise OperationApplyConflictError(
+                "destination has an active private-backend writer",
+                path="destination",
+            ) from exc
+        try:
+            result = await self._apply_records_under_owner(inputs)
+        except BaseException as exc:
+            try:
+                await self._boundary.release_private_write(token)
+            except Exception as release_exc:  # noqa: BLE001 - keep original failure
+                exc.add_note(f"private owner write release failed: {release_exc}")
+            raise
+        try:
+            await self._boundary.release_private_write(token)
+        except Exception as exc:
+            raise OperationApplyMutationError(
+                "apply completed but private owner write release failed; "
+                "destination may be changed",
+                path="adapter",
+                cause="apply_mutation_failed",
+            ) from exc
+        return result
+
+    async def _apply_records_under_owner(
+        self, inputs: ApplyRecordsInputs
+    ) -> ApplyRecordsResult:
+        await self._boundary.verify_private_backend()
+        node_union = {
+            node.node_id: (node, _raw_state_node_key(node)) for node in inputs.nodes
+        }
+        edge_union = {
+            edge.edge_id: (edge, _raw_state_edge_key(edge)) for edge in inputs.edges
+        }
+
+        snapshot_before = await self._boundary.snapshot()
+        if snapshot_before.graph_id != inputs.graph_id:
+            raise OperationGraphMismatchError(
+                f"envelope graph {inputs.graph_id!r} is not the open boundary "
+                f"graph {snapshot_before.graph_id!r}"
+            )
+        dest_nodes = {
+            node.node_id: (node, _raw_state_node_key(node))
+            for node in snapshot_before.nodes
+        }
+        dest_edges = {
+            edge.edge_id: (edge, _raw_state_edge_key(edge))
+            for edge in snapshot_before.edges
+        }
+
+        missing_nodes: list[NodeRecord] = []
+        existing_node_count = 0
+        for node_id in sorted(node_union):
+            node, key = node_union[node_id]
+            existing = dest_nodes.get(node_id)
+            if existing is not None:
+                if existing[1] != key:
+                    raise OperationApplyConflictError(
+                        f"apply conflict for node {node_id!r} with destination",
+                        path="destination",
+                    )
+                existing_node_count += 1
+            else:
+                missing_nodes.append(node)
+        missing_edges: list[EdgeRecord] = []
+        existing_edge_count = 0
+        for edge_id in sorted(edge_union):
+            edge, key = edge_union[edge_id]
+            existing_edge = dest_edges.get(edge_id)
+            if existing_edge is not None:
+                if existing_edge[1] != key:
+                    raise OperationApplyConflictError(
+                        f"apply conflict for edge {edge_id!r} with destination",
+                        path="destination",
+                    )
+                existing_edge_count += 1
+            else:
+                missing_edges.append(edge)
+        known_node_ids = set(dest_nodes) | set(node_union)
+        for edge_id in sorted(edge_union):
+            edge, _key = edge_union[edge_id]
+            if (
+                edge.source_id not in known_node_ids
+                or edge.target_id not in known_node_ids
+            ):
+                raise OperationApplyConflictError(
+                    f"apply edge {edge_id!r} has an endpoint outside the graph",
+                    path="edges",
+                )
+
+        mutations: list[GraphMutation] = [
+            GraphMutation.upsert_node(node) for node in missing_nodes
+        ] + [GraphMutation.upsert_edge(edge) for edge in missing_edges]
+        applied = 0
+        if mutations:
+            try:
+                mutation_result = await self._boundary.mutate(*mutations)
+            except OperationApplyMutationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - destination may be partial
+                raise OperationApplyMutationError(
+                    "apply mutation failed; destination may be partially changed",
+                    path="adapter",
+                    cause="apply_mutation_failed",
+                ) from exc
+            if mutation_result.applied != len(mutations):
+                raise OperationApplyMutationError(
+                    f"apply mutation applied {mutation_result.applied} of "
+                    f"{len(mutations)} records; destination may be partially changed",
+                    path="adapter",
+                    cause="apply_mutation_failed",
+                )
+            applied = mutation_result.applied
+        try:
+            await self._boundary.verify_private_backend()
+            snapshot_after = await self._boundary.snapshot()
+            await self._boundary.verify_private_backend()
+        except OperationApplyMutationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - readback fails closed
+            raise OperationApplyMutationError(
+                "apply readback failed; destination state may be unknown",
+                path="destination",
+                cause="apply_readback_mismatch",
+            ) from exc
+
+        expected_nodes = {
+            node_id: key for node_id, (_node, key) in dest_nodes.items()
+        }
+        for node in missing_nodes:
+            expected_nodes[node.node_id] = _raw_state_node_key(node)
+        expected_edges = {
+            edge_id: key for edge_id, (_edge, key) in dest_edges.items()
+        }
+        for edge in missing_edges:
+            expected_edges[edge.edge_id] = _raw_state_edge_key(edge)
+        actual_nodes = {
+            node.node_id: _raw_state_node_key(node)
+            for node in snapshot_after.nodes
+        }
+        actual_edges = {
+            edge.edge_id: _raw_state_edge_key(edge)
+            for edge in snapshot_after.edges
+        }
+        if (
+            snapshot_after.graph_id != inputs.graph_id
+            or actual_nodes != expected_nodes
+            or actual_edges != expected_edges
+        ):
+            raise OperationApplyMutationError(
+                "destination changed during apply; readback mismatch",
+                path="destination",
+                cause="apply_readback_mismatch",
+            )
+        return ApplyRecordsResult(
+            graph_id=inputs.graph_id,
+            node_count=len(node_union),
+            edge_count=len(edge_union),
+            inserted_node_count=len(missing_nodes),
+            inserted_edge_count=len(missing_edges),
+            existing_node_count=existing_node_count,
+            existing_edge_count=existing_edge_count,
+            applied=applied,
+            projection_version=GRAPH_STATE_PROJECTION_VERSION,
+            projection_digest=graph_state_projection_digest(snapshot_after),
+        )
 
     async def _publish_records(
         self, inputs: PublishRecordsInputs
@@ -6728,6 +7237,7 @@ class GraphOperationRunner:
                     | RestoreStateV2Result
                     | ImportStateResult
                     | ImportStateV2Result
+                    | ApplyRecordsResult
                     | MergeCollectionsResult
                 ) = MapCandidatesResult.from_json(recorded_value)
             elif envelope.name == SIMILAR_OPERATION_NAME:
@@ -6750,6 +7260,8 @@ class GraphOperationRunner:
                 value = ImportStateResult.from_json(recorded_value)
             elif envelope.name == IMPORT_STATE_V2_OPERATION_NAME:
                 value = ImportStateV2Result.from_json(recorded_value)
+            elif envelope.name == APPLY_RECORDS_OPERATION_NAME:
+                value = ApplyRecordsResult.from_json(recorded_value)
             elif envelope.name == PUBLISH_RECORDS_OPERATION_NAME:
                 value = PublishRecordsResult.from_json(recorded_value)
             elif envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
@@ -6841,7 +7353,7 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         return ("snapshot",)
     if name == RESTORE_OPERATION_NAME:
         return ("restore",)
-    if name in _IMPORT_OPERATION_NAMES:
+    if name in _IMPORT_OPERATION_NAMES or name == APPLY_RECORDS_OPERATION_NAME:
         return ("snapshot", "mutate", "private_run_backend")
     if name == PUBLISH_RECORDS_OPERATION_NAME:
         return ("publish_records",)
@@ -6871,6 +7383,9 @@ def _raise_recorded_rejection(event: OperationEvent) -> None:
 
 
 __all__ = [
+    "APPLY_RECORDS_OPERATION_ID",
+    "APPLY_RECORDS_OPERATION_NAME",
+    "APPLY_RECORDS_OPERATION_VERSION",
     "GRAPH_OPERATION_JOURNAL_NAMESPACE",
     "GRAPH_STATE_PROJECTION_VERSION",
     "IMPORT_STATE_OPERATION_ID",
@@ -6927,6 +7442,8 @@ __all__ = [
     "SIMILAR_VECTORS_OPERATION_ID",
     "SIMILAR_VECTORS_OPERATION_NAME",
     "SIMILAR_VECTORS_OPERATION_VERSION",
+    "ApplyRecordsInputs",
+    "ApplyRecordsResult",
     "CandidateMatch",
     "GraphOperationError",
     "GraphReadEdge",
@@ -6948,6 +7465,8 @@ __all__ = [
     "MemoryOperationEventSink",
     "MemoryOperationJournal",
     "OperationAdapterError",
+    "OperationApplyConflictError",
+    "OperationApplyMutationError",
     "OperationArtifactError",
     "OperationAuthorizationError",
     "OperationImportConflictError",

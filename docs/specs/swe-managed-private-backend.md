@@ -93,22 +93,26 @@ The lifecycle serializes all SWE writes for the owner instance:
   adapter's grant-bound private backend, and descriptor flag is forced true
   when the client belongs to a managed backend.
 
-`graph.import_state.v1` and `graph.import_state.v2` require `snapshot`,
-`mutate` and `private_run_backend`. Before `started`, budget reservation or artifact reads,
-the runner verifies the active private grant. During dispatch the import holds
-the lifecycle owner write guard over the **entire** source-artifact preflight,
-destination snapshot/conflict check, mutation and readback/verification. A
-revoked grant or conflicting owner write fails closed before further writes;
-no write path (mutate, restore, alias or additional adapters sharing the
-managed backend) can run concurrently.
+`graph.import_state.v1`, `graph.import_state.v2` and
+`graph.apply_records.v1` require `snapshot`, `mutate` and
+`private_run_backend`. Before `started` or budget reservation (and before
+artifact reads for import), the runner verifies the active private grant.
+During dispatch the operation holds the lifecycle owner write guard over the
+**entire** source-artifact/direct-record preflight, destination
+snapshot/conflict check, mutation and readback/verification. A revoked grant or
+conflicting owner write fails closed before further writes; no write path
+(mutate, restore, alias or additional adapters sharing the managed backend) can
+run concurrently. See [generic apply records](swe-graph-apply-records.md) for
+the direct-record operation's bounded result and failure semantics.
 
 Adapters on shared or persistent backends (for example a plain
 `TraverseServer`/`TraverseGraphAdapter` or any adapter without a managed grant)
-do not advertise `private_run_backend`; import fails with
+do not advertise `private_run_backend`; import and direct record application fail with
 `OperationCapabilityError` before artifact reads/mutation. A caller-supplied
 `GraphCapabilities` descriptor claiming `private_run_backend` without a grant
 fails grant verification (including at boundary open/use) before started.
-Import is never enabled on shared or persistent backends under this contract.
+Import and direct record application are never enabled on shared or persistent
+backends under this contract.
 
 ## Failure, cancellation and no atomic rollback
 
