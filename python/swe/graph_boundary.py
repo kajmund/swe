@@ -29,10 +29,12 @@ therefore pass through non-matching nodes to reach matching ones.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
 import json
+import math
 import re
 from contextlib import asynccontextmanager
 from collections import deque
@@ -58,6 +60,7 @@ _CAPABILITY_FIELDS = (
     "provenance",
     "restore",
     "private_run_backend",
+    "publish_records",
 )
 _FILTER_OPS = frozenset(
     {"eq", "ne", "in", "nin", "contains", "exists", "prefix", "suffix", "gt", "gte", "lt", "lte"}
@@ -109,6 +112,14 @@ class GraphProvenanceError(GraphBoundaryError):
     """A provenance envelope is malformed or required provenance is missing."""
 
 
+class GraphPublishConflictError(GraphBoundaryError):
+    """An existing graph record differs from an exact publication record."""
+
+
+class GraphPublishPartialError(GraphBoundaryError):
+    """Publication failed after a possible or committed write; outcome is unknown."""
+
+
 @dataclass(frozen=True, slots=True)
 class GraphCapabilities:
     """What an adapter can actually do.
@@ -128,6 +139,7 @@ class GraphCapabilities:
     provenance: bool = False
     restore: bool = False
     private_run_backend: bool = False
+    publish_records: bool = False
 
     def supports(self, capability: str) -> bool:
         if capability not in _CAPABILITY_FIELDS:
@@ -140,7 +152,9 @@ class GraphCapabilities:
 
         ``private_run_backend`` is host-lifecycle-bound and is never claimed by
         the generic full descriptor; only a grant-bound managed backend
-        advertises it.
+        advertises it.  ``publish_records`` is implemented by the reference
+        in-memory adapter and by host bindings that provide the atomic
+        backend-transaction contract.
         """
 
         return cls(
@@ -225,6 +239,242 @@ class EdgeRecord:
         object.__setattr__(self, "target_id", _require_text(self.target_id, "target_id"))
         object.__setattr__(self, "kind", _require_text(self.kind, "kind"))
         object.__setattr__(self, "properties", _freeze_mapping(self.properties))
+
+
+PUBLISH_RECORDS_SCHEMA = "swe.graph.publish_records.v1"
+
+
+def _publish_raw(value: Any, field_name: str) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise GraphBoundaryError(f"{field_name} must be finite JSON numbers")
+        return value
+    if isinstance(value, Mapping):
+        copied: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise GraphBoundaryError(f"{field_name} keys must be strings")
+            copied[key] = _publish_raw(item, field_name)
+        return copied
+    if isinstance(value, (list, tuple)):
+        return [_publish_raw(item, field_name) for item in value]
+    raise GraphBoundaryError(
+        f"{field_name} has unsupported type {type(value).__name__}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PublishNodeRecord:
+    """One generic publication node: exact ``(label, key)`` identity."""
+
+    label: str
+    key: str
+    properties: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "label", _require_text(self.label, "label"))
+        object.__setattr__(self, "key", _require_text(self.key, "key"))
+        if not isinstance(self.properties, Mapping):
+            raise GraphBoundaryError("properties must be a mapping")
+        _publish_raw(dict(self.properties), "properties")
+        object.__setattr__(self, "properties", _freeze_mapping(self.properties))
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "key": self.key,
+            "properties": _publish_raw(dict(self.properties), "properties"),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PublishEdgeRecord:
+    """One generic publication edge: exact endpoint labels/keys and label."""
+
+    from_label: str
+    from_key: str
+    to_label: str
+    to_key: str
+    label: str
+    properties: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for field_name in ("from_label", "from_key", "to_label", "to_key", "label"):
+            object.__setattr__(
+                self, field_name, _require_text(getattr(self, field_name), field_name)
+            )
+        if not isinstance(self.properties, Mapping):
+            raise GraphBoundaryError("properties must be a mapping")
+        _publish_raw(dict(self.properties), "properties")
+        object.__setattr__(self, "properties", _freeze_mapping(self.properties))
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "from_label": self.from_label,
+            "from_key": self.from_key,
+            "to_label": self.to_label,
+            "to_key": self.to_key,
+            "label": self.label,
+            "properties": _publish_raw(dict(self.properties), "properties"),
+        }
+
+
+def publish_records_digest(
+    graph_id: str,
+    nodes: Sequence[PublishNodeRecord],
+    edges: Sequence[PublishEdgeRecord],
+) -> str:
+    """Lossless deterministic content digest of one publication record set.
+
+    Identity is exact ``(label, key)`` for nodes and exact
+    ``(from_label, from_key, to_label, to_key, label)`` for edges.  All
+    property keys/values (including locators) and exact strings are preserved
+    without NFC or CR/LF normalization.  The schema version names the generic
+    publication projection, independent of any domain labels.
+    """
+
+    _require_text(graph_id, "graph_id")
+    node_rows = sorted(
+        (
+            _publish_raw(node.to_json(), "node")
+            for node in nodes
+            if isinstance(node, PublishNodeRecord)
+        ),
+        key=lambda row: (row["label"], row["key"]),
+    )
+    if len(node_rows) != len(tuple(nodes)):
+        raise GraphBoundaryError("nodes must contain PublishNodeRecord values")
+    edge_rows = sorted(
+        (
+            _publish_raw(edge.to_json(), "edge")
+            for edge in edges
+            if isinstance(edge, PublishEdgeRecord)
+        ),
+        key=lambda row: (
+            row["from_label"],
+            row["from_key"],
+            row["to_label"],
+            row["to_key"],
+            row["label"],
+        ),
+    )
+    if len(edge_rows) != len(tuple(edges)):
+        raise GraphBoundaryError("edges must contain PublishEdgeRecord values")
+    payload = {
+        "schema": PUBLISH_RECORDS_SCHEMA,
+        "graph_id": graph_id,
+        "nodes": node_rows,
+        "edges": edge_rows,
+    }
+    raw = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PublishRecordsRequest:
+    """Exact record set offered to one backend publication transaction."""
+
+    graph_id: str
+    nodes: tuple[PublishNodeRecord, ...]
+    edges: tuple[PublishEdgeRecord, ...]
+    content_digest: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "graph_id", _require_text(self.graph_id, "graph_id"))
+        raw_nodes = self.nodes
+        raw_edges = self.edges
+        if isinstance(raw_nodes, (str, bytes, Mapping)) or not isinstance(
+            raw_nodes, Sequence
+        ):
+            raise GraphBoundaryError("nodes must be a sequence")
+        if isinstance(raw_edges, (str, bytes, Mapping)) or not isinstance(
+            raw_edges, Sequence
+        ):
+            raise GraphBoundaryError("edges must be a sequence")
+        nodes = tuple(raw_nodes)
+        edges = tuple(raw_edges)
+        if not nodes and not edges:
+            raise GraphBoundaryError("publication must contain at least one record")
+        node_ids: set[tuple[str, str]] = set()
+        node_keys: set[str] = set()
+        for node in nodes:
+            if not isinstance(node, PublishNodeRecord):
+                raise GraphBoundaryError("nodes must contain PublishNodeRecord values")
+            identity = (node.label, node.key)
+            if identity in node_ids:
+                raise GraphBoundaryError(
+                    f"duplicate publication node identity {node.label}:{node.key}"
+                )
+            if node.key in node_keys:
+                raise GraphBoundaryError(
+                    f"duplicate publication node key {node.key!r} across labels"
+                )
+            node_ids.add(identity)
+            node_keys.add(node.key)
+        edge_ids: set[tuple[str, str, str, str, str]] = set()
+        for edge in edges:
+            if not isinstance(edge, PublishEdgeRecord):
+                raise GraphBoundaryError("edges must contain PublishEdgeRecord values")
+            identity = (
+                edge.from_label,
+                edge.from_key,
+                edge.to_label,
+                edge.to_key,
+                edge.label,
+            )
+            if identity in edge_ids:
+                raise GraphBoundaryError("duplicate publication edge identity")
+            if (edge.from_label, edge.from_key) not in node_ids or (
+                edge.to_label,
+                edge.to_key,
+            ) not in node_ids:
+                raise GraphBoundaryError(
+                    "publication edge endpoints must be included in nodes"
+                )
+            edge_ids.add(identity)
+        if not isinstance(self.content_digest, str) or not _SHA256_RE.fullmatch(
+            self.content_digest
+        ):
+            raise GraphBoundaryError("content_digest must be 64 lowercase hex")
+        object.__setattr__(self, "nodes", nodes)
+        object.__setattr__(self, "edges", edges)
+
+
+@dataclass(frozen=True, slots=True)
+class PublishRecordsReceipt:
+    """Bounded backend receipt for one atomic compare-and-insert publication."""
+
+    graph_id: str
+    content_digest: str
+    readback_digest: str
+    inserted_node_count: int
+    inserted_edge_count: int
+    reused_node_count: int
+    reused_edge_count: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "graph_id", _require_text(self.graph_id, "graph_id"))
+        for field_name in ("content_digest", "readback_digest"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+                raise GraphBoundaryError(f"{field_name} must be 64 lowercase hex")
+        for field_name in (
+            "inserted_node_count",
+            "inserted_edge_count",
+            "reused_node_count",
+            "reused_edge_count",
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise GraphBoundaryError(f"{field_name} must be a non-negative integer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -853,6 +1103,57 @@ class GraphBoundary:
             },
         )
 
+    async def publish_records(
+        self, request: PublishRecordsRequest
+    ) -> PublishRecordsReceipt:
+        """Atomically compare-and-insert one exact record set.
+
+        Requires the ``publish_records`` capability.  The adapter method must
+        perform existing-record reads and missing-record inserts in one backend
+        transaction, fail closed on any existing differing record, verify the
+        readback, and return the bounded receipt.  There is no fallback to
+        ``mutate`` or to separate snapshot+mutate calls.
+        """
+
+        if not isinstance(request, PublishRecordsRequest):
+            raise GraphBoundaryError("request must be a PublishRecordsRequest")
+        if self.graph_id is None:
+            raise GraphBoundaryError("no graph is open")
+        if request.graph_id != self.graph_id:
+            raise GraphBoundaryError(
+                f"publication graph {request.graph_id!r} is not the open graph "
+                f"{self.graph_id!r}"
+            )
+        async with self._private_write_guard_if_supported():
+            def call() -> Any:
+                require_capability(self._adapter, "publish_records")
+                method = getattr(self._adapter, "publish_records", None)
+                if not callable(method):
+                    raise UnsupportedCapabilityError(
+                        "publish_records", adapter=self._adapter.name
+                    )
+                return method(request)
+
+            return await self._call(
+                "mutation",
+                "publish_records",
+                "publish_records",
+                call,
+                metadata={
+                    "graph_id": request.graph_id,
+                    "nodes": len(request.nodes),
+                    "edges": len(request.edges),
+                },
+                result_metadata=lambda receipt: {
+                    "content_digest": receipt.content_digest,
+                    "readback_digest": receipt.readback_digest,
+                    "inserted_nodes": receipt.inserted_node_count,
+                    "inserted_edges": receipt.inserted_edge_count,
+                    "reused_nodes": receipt.reused_node_count,
+                    "reused_edges": receipt.reused_edge_count,
+                },
+            )
+
     async def mutate(
         self,
         *mutations: GraphMutation,
@@ -1223,6 +1524,7 @@ class InMemoryGraphAdapter:
         self._name = name
         self._graphs: dict[str, _GraphState] = {}
         self._open_graph: str | None = None
+        self._publish_lock = asyncio.Lock()
         self.provenance_log: list[ProvenanceEnvelope] = []
 
     @property
@@ -1510,6 +1812,164 @@ class InMemoryGraphAdapter:
             raise GraphBoundaryError("alias endpoint is not open")
         self._graphs[graph_id] = self._graphs[staging_id]
         self._open_graph = graph_id
+
+    async def publish_records(
+        self, request: PublishRecordsRequest
+    ) -> PublishRecordsReceipt:
+        require_capability(self, "publish_records")
+        if self._open_graph is None:
+            raise GraphBoundaryError("no graph is open")
+        if request.graph_id != self._open_graph:
+            raise GraphPublishConflictError(
+                "publication graph does not match the open graph"
+            )
+        async with self._publish_lock:
+            state = self._state()
+            missing_nodes: list[PublishNodeRecord] = []
+            reused_nodes = 0
+            for node in request.nodes:
+                existing = state.nodes.get(node.key)
+                if existing is None:
+                    missing_nodes.append(node)
+                    continue
+                if (
+                    existing.kinds != (node.label,)
+                    or dict(existing.properties) != dict(node.properties)
+                ):
+                    raise GraphPublishConflictError(
+                        f"existing node {node.label}:{node.key} differs"
+                    )
+                reused_nodes += 1
+            missing_edges: list[tuple[PublishEdgeRecord, str]] = []
+            reused_edges = 0
+            for edge in request.edges:
+                edge_id = "pubedge:" + hashlib.sha256(
+                    json.dumps(
+                        [
+                            edge.from_label,
+                            edge.from_key,
+                            edge.to_label,
+                            edge.to_key,
+                            edge.label,
+                        ],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                existing_edge = state.edges.get(edge_id)
+                if existing_edge is None:
+                    missing_edges.append((edge, edge_id))
+                    continue
+                if (
+                    existing_edge.source_id != edge.from_key
+                    or existing_edge.target_id != edge.to_key
+                    or existing_edge.kind != edge.label
+                    or dict(existing_edge.properties) != dict(edge.properties)
+                ):
+                    raise GraphPublishConflictError(
+                        f"existing edge {edge.from_key}->{edge.to_key}:{edge.label} differs"
+                    )
+                reused_edges += 1
+            candidate_nodes = dict(state.nodes)
+            candidate_edges = dict(state.edges)
+            for node in missing_nodes:
+                candidate_nodes[node.key] = NodeRecord(
+                    node.key, (node.label,), node.to_json()["properties"]
+                )
+            for edge, edge_id in missing_edges:
+                candidate_edges[edge_id] = EdgeRecord(
+                    edge_id,
+                    edge.from_key,
+                    edge.to_key,
+                    edge.label,
+                    edge.to_json()["properties"],
+                )
+            # Reconstruct and verify the actual staged record set before commit.
+            readback_nodes: list[PublishNodeRecord] = []
+            for node in request.nodes:
+                stored = candidate_nodes.get(node.key)
+                if stored is None or len(stored.kinds) != 1:
+                    raise GraphPublishPartialError(
+                        "publication readback mismatch"
+                    )
+                props = dict(stored.properties)
+                if stored.kinds[0] != node.label or props != node.to_json()["properties"]:
+                    raise GraphPublishPartialError(
+                        "publication readback mismatch"
+                    )
+                readback_nodes.append(
+                    PublishNodeRecord(stored.kinds[0], node.key, props)
+                )
+            readback_edges: list[PublishEdgeRecord] = []
+            for edge in request.edges:
+                edge_id = "pubedge:" + hashlib.sha256(
+                    json.dumps(
+                        [
+                            edge.from_label,
+                            edge.from_key,
+                            edge.to_label,
+                            edge.to_key,
+                            edge.label,
+                        ],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                stored_edge = candidate_edges.get(edge_id)
+                from_node = candidate_nodes.get(edge.from_key)
+                to_node = candidate_nodes.get(edge.to_key)
+                if (
+                    stored_edge is None
+                    or from_node is None
+                    or to_node is None
+                    or len(from_node.kinds) != 1
+                    or len(to_node.kinds) != 1
+                ):
+                    raise GraphPublishPartialError(
+                        "publication readback mismatch"
+                    )
+                from_label = from_node.kinds[0]
+                to_label = to_node.kinds[0]
+                props = dict(stored_edge.properties)
+                if (
+                    from_label != edge.from_label
+                    or to_label != edge.to_label
+                    or stored_edge.source_id != edge.from_key
+                    or stored_edge.target_id != edge.to_key
+                    or stored_edge.kind != edge.label
+                    or props != edge.to_json()["properties"]
+                ):
+                    raise GraphPublishPartialError(
+                        "publication readback mismatch"
+                    )
+                readback_edges.append(
+                    PublishEdgeRecord(
+                        from_label,
+                        edge.from_key,
+                        to_label,
+                        edge.to_key,
+                        edge.label,
+                        props,
+                    )
+                )
+            readback = publish_records_digest(
+                request.graph_id, readback_nodes, readback_edges
+            )
+            if readback != request.content_digest:
+                raise GraphPublishPartialError("publication readback mismatch")
+            state.nodes = candidate_nodes
+            state.edges = candidate_edges
+            if missing_nodes or missing_edges:
+                state.version += 1
+            return PublishRecordsReceipt(
+                graph_id=request.graph_id,
+                content_digest=request.content_digest,
+                readback_digest=readback,
+                inserted_node_count=len(missing_nodes),
+                inserted_edge_count=len(missing_edges),
+                reused_node_count=reused_nodes,
+                reused_edge_count=reused_edges,
+            )
 
     async def snapshot(self) -> GraphSnapshot:
         require_capability(self, "snapshot")

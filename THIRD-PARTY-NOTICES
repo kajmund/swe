@@ -17,6 +17,7 @@ Generated for Rust with `cargo about generate --all-features --locked about.hbs`
 | iniconfig | 2.3.1 | MIT |
 | jsonschema | 4.26.0 | MIT |
 | jsonschema-specifications | 2025.9.1 | MIT |
+| overgraph | 0.18.0 | MIT OR Apache-2.0 |
 | packaging | 26.3 | Apache-2.0 OR BSD-2-Clause |
 | pluggy | 1.7.0 | MIT |
 | Pygments | 2.21.0 | BSD-2-Clause |
