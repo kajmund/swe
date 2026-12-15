@@ -20,6 +20,13 @@ confused:
   ``graph.collections.merge.v1`` (the content-addressed state path over
   :mod:`swe.graph_state`, with its runner-owned ``state_store``).
 
+``graph.import_state.v1`` and ``graph.import_state.v2`` share the same managed
+private additive import/validation/readback execution and exact-reference
+input. v1's ``ImportStateResult`` schema is frozen; v2 returns
+``ImportStateV2Result`` with the deterministic lossless full-destination
+projection version/digest computed from SWE's already verified readback (see
+``swe.graph_state.graph_state_projection_digest``).
+
 Constructor names are kept unambiguous by owner decision F2.  The landed
 family's names from ``5b959d12``/``46ec527`` -- ``OperationEnvelope.persist_state``,
 ``restore_state`` and ``merge_collections`` -- remain aliases of the landed
@@ -117,6 +124,7 @@ from swe.state_session import (
 from swe.graph_state import (
     BACKEND_A1,
     BACKEND_A2,
+    GRAPH_STATE_PROJECTION_VERSION,
     ArtifactDraft,
     ArtifactStore,
     ContentAddressedStateStore,
@@ -127,6 +135,7 @@ from swe.graph_state import (
     parse_state_inputs,
     persist_snapshot,
     prepare_merge,
+    graph_state_projection_digest,
     prepare_restore,
     project_snapshot,
     same_projection,
@@ -171,6 +180,12 @@ RESTORE_STATE_V2_OPERATION_ID = "graph.restore_state.v2"
 IMPORT_STATE_OPERATION_NAME = "graph.import_state"
 IMPORT_STATE_OPERATION_VERSION = 1
 IMPORT_STATE_OPERATION_ID = "graph.import_state.v1"
+IMPORT_STATE_V2_OPERATION_NAME = "graph.import_state.v2"
+IMPORT_STATE_V2_OPERATION_VERSION = 2
+IMPORT_STATE_V2_OPERATION_ID = "graph.import_state.v2"
+_IMPORT_OPERATION_NAMES = frozenset(
+    {IMPORT_STATE_OPERATION_NAME, IMPORT_STATE_V2_OPERATION_NAME}
+)
 MERGE_COLLECTIONS_OPERATION_NAME = "graph.merge_collections"
 MERGE_COLLECTIONS_OPERATION_VERSION = 1
 MERGE_COLLECTIONS_OPERATION_ID = "graph.merge_collections.v1"
@@ -196,6 +211,7 @@ _IMPLEMENTED_VERSIONS = {
     PERSIST_STATE_V2_OPERATION_NAME: PERSIST_STATE_V2_OPERATION_VERSION,
     RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_VERSION,
     IMPORT_STATE_OPERATION_NAME: IMPORT_STATE_OPERATION_VERSION,
+    IMPORT_STATE_V2_OPERATION_NAME: IMPORT_STATE_V2_OPERATION_VERSION,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
     READ_OPERATION_NAME: READ_OPERATION_VERSION,
 }
@@ -215,6 +231,7 @@ _OPERATION_IDS = {
     PERSIST_STATE_V2_OPERATION_NAME: PERSIST_STATE_V2_OPERATION_ID,
     RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_ID,
     IMPORT_STATE_OPERATION_NAME: IMPORT_STATE_OPERATION_ID,
+    IMPORT_STATE_V2_OPERATION_NAME: IMPORT_STATE_V2_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_NAME: READ_OPERATION_ID,
 }
@@ -229,6 +246,7 @@ _CAPABILITY_STATE_OPERATION_NAMES = frozenset(
         PERSIST_STATE_V2_OPERATION_NAME,
         RESTORE_STATE_V2_OPERATION_NAME,
         IMPORT_STATE_OPERATION_NAME,
+        IMPORT_STATE_V2_OPERATION_NAME,
         MERGE_COLLECTIONS_OPERATION_NAME,
     }
 )
@@ -239,6 +257,7 @@ _CAPABILITY_STATE_OPERATION_IDS = frozenset(
         PERSIST_STATE_V2_OPERATION_ID,
         RESTORE_STATE_V2_OPERATION_ID,
         IMPORT_STATE_OPERATION_ID,
+        IMPORT_STATE_V2_OPERATION_ID,
         MERGE_COLLECTIONS_OPERATION_ID,
     }
 )
@@ -247,6 +266,7 @@ _STATE_REFERENCE_OPERATION_IDS = frozenset(
         PERSIST_STATE_V2_OPERATION_ID,
         RESTORE_STATE_V2_OPERATION_ID,
         IMPORT_STATE_OPERATION_ID,
+        IMPORT_STATE_V2_OPERATION_ID,
     }
 )
 #: v2 operation families whose input digest and idempotency identity must be
@@ -256,6 +276,7 @@ _V2_LOSSLESS_IDENTITY_OPERATIONS = frozenset(
         PERSIST_STATE_V2_OPERATION_NAME,
         RESTORE_STATE_V2_OPERATION_NAME,
         IMPORT_STATE_OPERATION_NAME,
+        IMPORT_STATE_V2_OPERATION_NAME,
     }
 )
 
@@ -274,6 +295,7 @@ SUPPORTED_OPERATION_IDS = (
     PERSIST_STATE_V2_OPERATION_ID,
     RESTORE_STATE_V2_OPERATION_ID,
     IMPORT_STATE_OPERATION_ID,
+    IMPORT_STATE_V2_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_ID,
 )
@@ -1475,6 +1497,129 @@ class ImportSourceSummary:
         )
 
 
+_IMPORT_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "sources",
+        "node_count",
+        "edge_count",
+        "imported_node_count",
+        "imported_edge_count",
+        "existing_node_count",
+        "existing_edge_count",
+        "duplicate_node_count",
+        "duplicate_edge_count",
+        "applied",
+    }
+)
+_IMPORT_V2_RESULT_FIELDS = _IMPORT_RESULT_FIELDS | {
+    "projection_version",
+    "projection_digest",
+}
+_IMPORT_RESULT_COUNT_FIELDS = (
+    "node_count",
+    "edge_count",
+    "imported_node_count",
+    "imported_edge_count",
+    "existing_node_count",
+    "existing_edge_count",
+    "duplicate_node_count",
+    "duplicate_edge_count",
+    "applied",
+)
+
+
+def _validate_import_result_common(result: Any) -> None:
+    object.__setattr__(
+        result, "graph_id", _require_text(result.graph_id, "graph_id")
+    )
+    raw_sources = result.sources
+    if isinstance(raw_sources, (str, bytes, Mapping)) or not isinstance(
+        raw_sources, Sequence
+    ):
+        raise OperationInputError(
+            "result sources must be a sequence", path="result.sources"
+        )
+    sources = tuple(
+        item
+        if isinstance(item, ImportSourceSummary)
+        else ImportSourceSummary.from_json(item)
+        for item in raw_sources
+    )
+    if not sources:
+        raise OperationInputError(
+            "result sources must not be empty", path="result.sources"
+        )
+    object.__setattr__(result, "sources", sources)
+    for name in _IMPORT_RESULT_COUNT_FIELDS:
+        _require_int(getattr(result, name), name, minimum=0)
+    if result.node_count != result.imported_node_count + result.existing_node_count:
+        raise OperationInputError(
+            "node counts are inconsistent", path="result.node_count"
+        )
+    if result.edge_count != result.imported_edge_count + result.existing_edge_count:
+        raise OperationInputError(
+            "edge counts are inconsistent", path="result.edge_count"
+        )
+    if result.applied != result.imported_node_count + result.imported_edge_count:
+        raise OperationInputError(
+            "applied count is inconsistent", path="result.applied"
+        )
+
+
+def _import_result_json(result: Any) -> dict[str, Any]:
+    return {
+        "graph_id": result.graph_id,
+        "sources": [source.to_json() for source in result.sources],
+        "node_count": result.node_count,
+        "edge_count": result.edge_count,
+        "imported_node_count": result.imported_node_count,
+        "imported_edge_count": result.imported_edge_count,
+        "existing_node_count": result.existing_node_count,
+        "existing_edge_count": result.existing_edge_count,
+        "duplicate_node_count": result.duplicate_node_count,
+        "duplicate_edge_count": result.duplicate_edge_count,
+        "applied": result.applied,
+    }
+
+
+def _import_result_from_json_common(value: object, fields: frozenset[str]) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise OperationInputError("result must be a mapping", path="result")
+    unknown = set(value) - fields
+    if unknown:
+        raise OperationInputError(
+            f"result has unknown fields: {sorted(unknown)}", path="result"
+        )
+    missing = fields - set(value)
+    if missing:
+        raise OperationInputError(
+            f"result is missing fields: {sorted(missing)}", path="result"
+        )
+    raw_sources = value["sources"]
+    if isinstance(raw_sources, (str, bytes, Mapping)) or not isinstance(
+        raw_sources, Sequence
+    ):
+        raise OperationInputError(
+            "result sources must be a list", path="result.sources"
+        )
+    return {
+        "graph_id": value["graph_id"],  # type: ignore[arg-type]
+        "sources": tuple(
+            ImportSourceSummary.from_json(item) for item in raw_sources
+        ),
+        "node_count": value["node_count"],  # type: ignore[arg-type]
+        "edge_count": value["edge_count"],  # type: ignore[arg-type]
+        "imported_node_count": value["imported_node_count"],  # type: ignore[arg-type]
+        "imported_edge_count": value["imported_edge_count"],  # type: ignore[arg-type]
+        "existing_node_count": value["existing_node_count"],  # type: ignore[arg-type]
+        "existing_edge_count": value["existing_edge_count"],  # type: ignore[arg-type]
+        "duplicate_node_count": value["duplicate_node_count"],  # type: ignore[arg-type]
+        "duplicate_edge_count": value["duplicate_edge_count"],  # type: ignore[arg-type]
+        "applied": value["applied"],  # type: ignore[arg-type]
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class ImportStateResult:
     """Bounded result of one additive exact import; never contains graph payloads."""
@@ -1492,113 +1637,58 @@ class ImportStateResult:
     applied: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "graph_id", _require_text(self.graph_id, "graph_id")
-        )
-        raw_sources = self.sources
-        if isinstance(raw_sources, (str, bytes, Mapping)) or not isinstance(
-            raw_sources, Sequence
-        ):
-            raise OperationInputError(
-                "result sources must be a sequence", path="result.sources"
-            )
-        sources = tuple(
-            item if isinstance(item, ImportSourceSummary) else ImportSourceSummary.from_json(item)
-            for item in raw_sources
-        )
-        if not sources:
-            raise OperationInputError(
-                "result sources must not be empty", path="result.sources"
-            )
-        object.__setattr__(self, "sources", sources)
-        for name in (
-            "node_count",
-            "edge_count",
-            "imported_node_count",
-            "imported_edge_count",
-            "existing_node_count",
-            "existing_edge_count",
-            "duplicate_node_count",
-            "duplicate_edge_count",
-            "applied",
-        ):
-            _require_int(getattr(self, name), name, minimum=0)
-        if self.node_count != self.imported_node_count + self.existing_node_count:
-            raise OperationInputError(
-                "node counts are inconsistent", path="result.node_count"
-            )
-        if self.edge_count != self.imported_edge_count + self.existing_edge_count:
-            raise OperationInputError(
-                "edge counts are inconsistent", path="result.edge_count"
-            )
-        if self.applied != self.imported_node_count + self.imported_edge_count:
-            raise OperationInputError(
-                "applied count is inconsistent", path="result.applied"
-            )
+        _validate_import_result_common(self)
 
     def to_json(self) -> dict[str, Any]:
-        return {
-            "graph_id": self.graph_id,
-            "sources": [source.to_json() for source in self.sources],
-            "node_count": self.node_count,
-            "edge_count": self.edge_count,
-            "imported_node_count": self.imported_node_count,
-            "imported_edge_count": self.imported_edge_count,
-            "existing_node_count": self.existing_node_count,
-            "existing_edge_count": self.existing_edge_count,
-            "duplicate_node_count": self.duplicate_node_count,
-            "duplicate_edge_count": self.duplicate_edge_count,
-            "applied": self.applied,
-        }
+        return _import_result_json(self)
 
     @classmethod
     def from_json(cls, value: object) -> ImportStateResult:
-        fields = {
-            "graph_id",
-            "sources",
-            "node_count",
-            "edge_count",
-            "imported_node_count",
-            "imported_edge_count",
-            "existing_node_count",
-            "existing_edge_count",
-            "duplicate_node_count",
-            "duplicate_edge_count",
-            "applied",
+        return cls(**_import_result_from_json_common(value, _IMPORT_RESULT_FIELDS))
+
+
+@dataclass(frozen=True, slots=True)
+class ImportStateV2Result:
+    """Bounded v2 import result with the verified destination projection digest."""
+
+    graph_id: str
+    sources: tuple[ImportSourceSummary, ...]
+    node_count: int
+    edge_count: int
+    imported_node_count: int
+    imported_edge_count: int
+    existing_node_count: int
+    existing_edge_count: int
+    duplicate_node_count: int
+    duplicate_edge_count: int
+    applied: int
+    projection_version: str
+    projection_digest: str
+
+    def __post_init__(self) -> None:
+        _validate_import_result_common(self)
+        if self.projection_version != GRAPH_STATE_PROJECTION_VERSION:
+            raise OperationInputError(
+                f"projection_version must be {GRAPH_STATE_PROJECTION_VERSION}",
+                path="projection_version",
+            )
+        _require_digest(self.projection_digest, "projection_digest")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            **_import_result_json(self),
+            "projection_version": self.projection_version,
+            "projection_digest": self.projection_digest,
         }
-        if not isinstance(value, Mapping):
-            raise OperationInputError("result must be a mapping", path="result")
-        unknown = set(value) - fields
-        if unknown:
-            raise OperationInputError(
-                f"result has unknown fields: {sorted(unknown)}", path="result"
-            )
-        missing = fields - set(value)
-        if missing:
-            raise OperationInputError(
-                f"result is missing fields: {sorted(missing)}", path="result"
-            )
-        raw_sources = value["sources"]
-        if isinstance(raw_sources, (str, bytes, Mapping)) or not isinstance(
-            raw_sources, Sequence
-        ):
-            raise OperationInputError(
-                "result sources must be a list", path="result.sources"
-            )
+
+    @classmethod
+    def from_json(cls, value: object) -> ImportStateV2Result:
+        parsed = _import_result_from_json_common(value, _IMPORT_V2_RESULT_FIELDS)
+        assert isinstance(value, Mapping)
         return cls(
-            graph_id=value["graph_id"],  # type: ignore[arg-type]
-            sources=tuple(
-                ImportSourceSummary.from_json(item) for item in raw_sources
-            ),
-            node_count=value["node_count"],  # type: ignore[arg-type]
-            edge_count=value["edge_count"],  # type: ignore[arg-type]
-            imported_node_count=value["imported_node_count"],  # type: ignore[arg-type]
-            imported_edge_count=value["imported_edge_count"],  # type: ignore[arg-type]
-            existing_node_count=value["existing_node_count"],  # type: ignore[arg-type]
-            existing_edge_count=value["existing_edge_count"],  # type: ignore[arg-type]
-            duplicate_node_count=value["duplicate_node_count"],  # type: ignore[arg-type]
-            duplicate_edge_count=value["duplicate_edge_count"],  # type: ignore[arg-type]
-            applied=value["applied"],  # type: ignore[arg-type]
+            **parsed,
+            projection_version=value["projection_version"],  # type: ignore[arg-type]
+            projection_digest=value["projection_digest"],  # type: ignore[arg-type]
         )
 
 
@@ -2571,6 +2661,11 @@ _OPERATION_SPECS: dict[str, _OperationSpec] = {
     IMPORT_STATE_OPERATION_ID: _OperationSpec(
         ImportStateInputs,
         ImportStateResult,
+        ("snapshot", "mutate", "private_run_backend"),
+    ),
+    IMPORT_STATE_V2_OPERATION_ID: _OperationSpec(
+        ImportStateInputs,
+        ImportStateV2Result,
         ("snapshot", "mutate", "private_run_backend"),
     ),
     MERGE_COLLECTIONS_OPERATION_ID: _OperationSpec(
@@ -3758,7 +3853,7 @@ class OperationEnvelope:
             if isinstance(inputs, RestoreStateV2Inputs):
                 return inputs.to_json()
             return RestoreStateV2Inputs.from_json(inputs).to_json()
-        if self.name == IMPORT_STATE_OPERATION_NAME:
+        if self.name in _IMPORT_OPERATION_NAMES:
             inputs = self.inputs
             if isinstance(inputs, ImportStateInputs):
                 return inputs.to_json()
@@ -3835,7 +3930,7 @@ class OperationEnvelope:
             if isinstance(inputs, RestoreStateV2Inputs):
                 return inputs
             return RestoreStateV2Inputs.from_json(thaw_json(inputs))
-        if self.name == IMPORT_STATE_OPERATION_NAME:
+        if self.name in _IMPORT_OPERATION_NAMES:
             inputs = self.inputs
             if isinstance(inputs, ImportStateInputs):
                 return inputs
@@ -4228,6 +4323,28 @@ class OperationEnvelope:
         )
 
     @classmethod
+    def graph_import_state_v2(
+        cls,
+        inputs: ImportStateInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=IMPORT_STATE_V2_OPERATION_NAME,
+            version=IMPORT_STATE_V2_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
+    @classmethod
     def graph_merge_collections(
         cls,
         inputs: MergeCollectionsInputs | Mapping[str, Any],
@@ -4470,6 +4587,8 @@ class OperationResult:
         | RestoreStateResult
         | PersistStateV2Result
         | RestoreStateV2Result
+        | ImportStateResult
+        | ImportStateV2Result
         | MergeCollectionsResult
     )
     events: tuple[OperationEvent, ...]
@@ -4789,7 +4908,7 @@ class GraphOperationRunner:
                 )
                 raise error
 
-        if envelope.name == IMPORT_STATE_OPERATION_NAME:
+        if envelope.name in _IMPORT_OPERATION_NAMES:
             try:
                 await self._boundary.verify_private_backend()
             except Exception as exc:  # noqa: BLE001 - grant preflight fails closed
@@ -5258,6 +5377,7 @@ class GraphOperationRunner:
         | PersistStateV2Result
         | RestoreStateV2Result
         | ImportStateResult
+        | ImportStateV2Result
         | MergeCollectionsResult
     ):
         parsed = envelope.parsed_inputs
@@ -5297,10 +5417,12 @@ class GraphOperationRunner:
             if not isinstance(parsed, RestoreStateV2Inputs):
                 raise OperationInputError("format", path="inputs")
             return await self._restore_state_v2(parsed)
-        if envelope.name == IMPORT_STATE_OPERATION_NAME:
+        if envelope.name in _IMPORT_OPERATION_NAMES:
             if not isinstance(parsed, ImportStateInputs):
                 raise OperationInputError("format", path="inputs")
-            return await self._import_state(parsed)
+            return await self._import_state(
+                parsed, v2=envelope.name == IMPORT_STATE_V2_OPERATION_NAME
+            )
         if envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
             if not isinstance(parsed, MergeCollectionsInputs):
                 raise OperationInputError("format", path="inputs")
@@ -5570,7 +5692,9 @@ class GraphOperationRunner:
             backend=inputs.backend,
         )
 
-    async def _import_state(self, inputs: ImportStateInputs) -> ImportStateResult:
+    async def _import_state(
+        self, inputs: ImportStateInputs, *, v2: bool = False
+    ) -> ImportStateResult | ImportStateV2Result:
         store = self.artifact_store
         if store is None:
             raise OperationArtifactError(
@@ -5586,7 +5710,7 @@ class GraphOperationRunner:
                 path="destination",
             ) from exc
         try:
-            result = await self._import_state_under_owner(inputs, store)
+            result = await self._import_state_under_owner(inputs, store, v2=v2)
         except BaseException as exc:
             try:
                 await self._boundary.release_private_write(token)
@@ -5605,8 +5729,8 @@ class GraphOperationRunner:
         return result
 
     async def _import_state_under_owner(
-        self, inputs: ImportStateInputs, store: ArtifactStore
-    ) -> ImportStateResult:
+        self, inputs: ImportStateInputs, store: ArtifactStore, *, v2: bool = False
+    ) -> ImportStateResult | ImportStateV2Result:
         await self._boundary.verify_private_backend()
         node_union: dict[str, tuple[NodeRecord, bytes]] = {}
         edge_union: dict[str, tuple[EdgeRecord, bytes]] = {}
@@ -5759,19 +5883,26 @@ class GraphOperationRunner:
                 path="destination",
                 cause="import_readback_mismatch",
             )
-        return ImportStateResult(
-            graph_id=inputs.graph_id,
-            sources=tuple(summaries),
-            node_count=len(node_union),
-            edge_count=len(edge_union),
-            imported_node_count=len(missing_nodes),
-            imported_edge_count=len(missing_edges),
-            existing_node_count=existing_node_count,
-            existing_edge_count=existing_edge_count,
-            duplicate_node_count=duplicate_node_count,
-            duplicate_edge_count=duplicate_edge_count,
-            applied=applied,
-        )
+        common_result = {
+            "graph_id": inputs.graph_id,
+            "sources": tuple(summaries),
+            "node_count": len(node_union),
+            "edge_count": len(edge_union),
+            "imported_node_count": len(missing_nodes),
+            "imported_edge_count": len(missing_edges),
+            "existing_node_count": existing_node_count,
+            "existing_edge_count": existing_edge_count,
+            "duplicate_node_count": duplicate_node_count,
+            "duplicate_edge_count": duplicate_edge_count,
+            "applied": applied,
+        }
+        if v2:
+            return ImportStateV2Result(
+                **common_result,
+                projection_version=GRAPH_STATE_PROJECTION_VERSION,
+                projection_digest=graph_state_projection_digest(snapshot_after),
+            )
+        return ImportStateResult(**common_result)
 
     async def _merge_collections(
         self, inputs: MergeCollectionsInputs
@@ -6227,6 +6358,8 @@ class GraphOperationRunner:
                     | RestoreStateResult
                     | PersistStateV2Result
                     | RestoreStateV2Result
+                    | ImportStateResult
+                    | ImportStateV2Result
                     | MergeCollectionsResult
                 ) = MapCandidatesResult.from_json(recorded_value)
             elif envelope.name == SIMILAR_OPERATION_NAME:
@@ -6247,6 +6380,8 @@ class GraphOperationRunner:
                 value = RestoreStateV2Result.from_json(recorded_value)
             elif envelope.name == IMPORT_STATE_OPERATION_NAME:
                 value = ImportStateResult.from_json(recorded_value)
+            elif envelope.name == IMPORT_STATE_V2_OPERATION_NAME:
+                value = ImportStateV2Result.from_json(recorded_value)
             elif envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
                 value = MergeCollectionsResult.from_json(recorded_value)
             else:
@@ -6336,7 +6471,7 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         return ("snapshot",)
     if name == RESTORE_OPERATION_NAME:
         return ("restore",)
-    if name == IMPORT_STATE_OPERATION_NAME:
+    if name in _IMPORT_OPERATION_NAMES:
         return ("snapshot", "mutate", "private_run_backend")
     if name in (
         RESTORE_STATE_OPERATION_NAME,
@@ -6365,9 +6500,13 @@ def _raise_recorded_rejection(event: OperationEvent) -> None:
 
 __all__ = [
     "GRAPH_OPERATION_JOURNAL_NAMESPACE",
+    "GRAPH_STATE_PROJECTION_VERSION",
     "IMPORT_STATE_OPERATION_ID",
     "IMPORT_STATE_OPERATION_NAME",
     "IMPORT_STATE_OPERATION_VERSION",
+    "IMPORT_STATE_V2_OPERATION_ID",
+    "IMPORT_STATE_V2_OPERATION_NAME",
+    "IMPORT_STATE_V2_OPERATION_VERSION",
     "JOURNAL_KEY_FIELD",
     "MERGE_COLLECTIONS_OPERATION_ID",
     "MERGE_COLLECTIONS_OPERATION_NAME",
@@ -6424,6 +6563,8 @@ __all__ = [
     "ImportSourceSummary",
     "ImportStateInputs",
     "ImportStateResult",
+    "ImportStateV2Result",
+    "graph_state_projection_digest",
     "MapCandidatesInputs",
     "MapCandidatesResult",
     "MergeBasis",
