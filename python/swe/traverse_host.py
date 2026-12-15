@@ -16,6 +16,7 @@ an ephemeral server can hold more than one working graph without a directory.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -45,6 +46,7 @@ from swe.graph_boundary import (
     GraphCursorError,
     GraphLimitError,
     GraphMutation,
+    GraphMutationConflictError,
     GraphNotFoundError,
     GraphPath,
     GraphSession,
@@ -74,6 +76,7 @@ _CURSOR_VERSION = 1
 _CURSOR_MAX_LENGTH = 4_096
 _STATE_SESSION_DATABASE = "__swe_state_sessions__"
 _STATE_SESSION_LABEL = "SweStateSession"
+_MUTATION_LEASE_LABEL = "SweMutationLease"
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BINARY_CANDIDATES = (
     "/tmp/traverse-0.9.2-aarch64-macos/traverse-server",
@@ -636,6 +639,100 @@ class TraverseClient:
                 f"state session markers could not be invalidated: {error}"
             ) from error
 
+    @staticmethod
+    def _mutation_lease_key(graph_id: str) -> str:
+        payload = json.dumps(
+            ["mutation_lease", graph_id],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def _ensure_internal_database(self) -> None:
+        try:
+            self._request("POST", "/api/databases", {"name": _STATE_SESSION_DATABASE})
+        except TraverseHTTPError as error:
+            if error.status != 409:
+                raise
+
+    def acquire_mutation_lease(self, graph_id: str, owner: str) -> None:
+        """Atomically claim the backend-resident exclusive mutation owner."""
+
+        graph_id = _require_text(graph_id, "graph_id")
+        owner = _require_text(owner, "owner")
+        key = self._mutation_lease_key(graph_id)
+        self._ensure_internal_database()
+        result = self._internal_state_session_query(
+            f"MERGE (l:{_MUTATION_LEASE_LABEL} {{key: $key}}) "
+            "ON CREATE SET l.graph_id = $graph_id, l.owner = $owner "
+            "RETURN l.owner AS owner",
+            {"key": key, "graph_id": graph_id, "owner": owner},
+        )
+        rows = result.get("rows") or []
+        if not rows or not isinstance(rows[0], list) or not rows[0] or not isinstance(rows[0][0], str):
+            raise TraverseAdapterError("mutation lease acquire failed")
+        stored = rows[0][0]
+        if stored != owner:
+            raise GraphMutationConflictError(
+                f"destination graph {graph_id!r} has an active exclusive mutation lease"
+            )
+
+    def verify_mutation_lease(self, graph_id: str, owner: str) -> None:
+        graph_id = _require_text(graph_id, "graph_id")
+        owner = _require_text(owner, "owner")
+        key = self._mutation_lease_key(graph_id)
+        try:
+            result = self._internal_state_session_query(
+                f"MATCH (l:{_MUTATION_LEASE_LABEL} {{key: $key}}) "
+                "RETURN l.owner AS owner",
+                {"key": key},
+            )
+        except TraverseHTTPError as error:
+            if error.status == 404:
+                raise GraphMutationConflictError("mutation lease is absent") from error
+            raise
+        rows = result.get("rows") or []
+        if not rows or not isinstance(rows[0], list) or not rows[0]:
+            raise GraphMutationConflictError("mutation lease is absent")
+        if rows[0][0] != owner:
+            raise GraphMutationConflictError(
+                f"destination graph {graph_id!r} is owned by another mutation lease"
+            )
+
+    def release_mutation_lease(self, graph_id: str, owner: str) -> None:
+        graph_id = _require_text(graph_id, "graph_id")
+        owner = _require_text(owner, "owner")
+        key = self._mutation_lease_key(graph_id)
+        result = self._internal_state_session_query(
+            f"MATCH (l:{_MUTATION_LEASE_LABEL}) "
+            "WHERE l.key = $key AND l.owner = $owner DETACH DELETE l",
+            {"key": key, "owner": owner},
+        )
+        deleted = int((result.get("stats") or {}).get("nodes_deleted", 0))
+        if deleted != 1:
+            raise GraphMutationConflictError(
+                f"mutation lease for {graph_id!r} was lost before release"
+            )
+
+    def _clear_mutation_leases(self, graph_id: str | None) -> None:
+        try:
+            if graph_id is None:
+                self._internal_state_session_query(
+                    f"MATCH (l:{_MUTATION_LEASE_LABEL}) DETACH DELETE l"
+                )
+            else:
+                self._internal_state_session_query(
+                    f"MATCH (l:{_MUTATION_LEASE_LABEL}) WHERE l.graph_id = $graph_id "
+                    "DETACH DELETE l",
+                    {"graph_id": graph_id},
+                )
+        except TraverseHTTPError as error:
+            if error.status == 404:
+                return
+            raise TraverseAdapterError(
+                f"mutation leases could not be invalidated: {error}"
+            ) from error
+
     def query(
         self,
         cypher: str,
@@ -887,6 +984,7 @@ class TraverseClient:
             )
         deleted = int((result.get("stats") or {}).get("nodes_deleted", 0))
         self._clear_state_sessions(graph_id)
+        self._clear_mutation_leases(graph_id)
         return deleted
 
     create_node = upsert_node
@@ -917,6 +1015,7 @@ class TraverseGraphAdapter:
             mutate=True,
             snapshot=True,
             pagination=True,
+            exclusive_mutation=True,
         )
         # The descriptor is always truthful: this thin adapter has no generic
         # traversal planner and stores no provenance.
@@ -925,11 +1024,14 @@ class TraverseGraphAdapter:
             mutate=advertised.mutate,
             snapshot=advertised.snapshot,
             pagination=advertised.pagination,
+            exclusive_mutation=advertised.exclusive_mutation,
         )
         self._name = name
         self._graph_id: str | None = None
         self._versions: dict[str, int] = {}
         self._require_state_session = bool(require_state_session)
+        self._mutation_lease: tuple[str, Any] | None = None
+        self._mutation_lease_depth = 0
 
     @property
     def name(self) -> str:
@@ -950,6 +1052,68 @@ class TraverseGraphAdapter:
     @property
     def state_session_required(self) -> bool:
         return self._require_state_session
+
+    async def acquire_mutation_lease(self) -> str:
+        if not self._capabilities.exclusive_mutation:
+            raise UnsupportedCapabilityError(
+                "exclusive_mutation", adapter=self._name
+            )
+        graph_id = self._open_graph()
+        task = asyncio.current_task()
+        if self._mutation_lease is not None:
+            token, holder = self._mutation_lease
+            if holder is task:
+                self._mutation_lease_depth += 1
+                return token
+            raise GraphMutationConflictError(
+                f"adapter already holds a mutation lease for graph {graph_id!r}"
+            )
+        token = "lease_" + secrets.token_hex(16)
+        self._client.acquire_mutation_lease(graph_id, token)
+        self._mutation_lease = (token, task)
+        self._mutation_lease_depth = 1
+        return token
+
+    async def verify_mutation_lease(self, token: str) -> None:
+        if not self._capabilities.exclusive_mutation:
+            raise UnsupportedCapabilityError(
+                "exclusive_mutation", adapter=self._name
+            )
+        graph_id = self._open_graph()
+        task = asyncio.current_task()
+        if (
+            self._mutation_lease is None
+            or self._mutation_lease[0] != token
+            or self._mutation_lease[1] is not task
+        ):
+            raise GraphMutationConflictError(
+                "exclusive mutation lease is not held by this operation"
+            )
+        self._client.verify_mutation_lease(graph_id, token)
+
+    async def release_mutation_lease(self, token: str) -> None:
+        if not self._capabilities.exclusive_mutation:
+            raise UnsupportedCapabilityError(
+                "exclusive_mutation", adapter=self._name
+            )
+        graph_id = self._open_graph()
+        task = asyncio.current_task()
+        if (
+            self._mutation_lease is None
+            or self._mutation_lease[0] != token
+            or self._mutation_lease[1] is not task
+        ):
+            raise GraphMutationConflictError(
+                "exclusive mutation lease is not held by this operation"
+            )
+        self._mutation_lease_depth -= 1
+        if self._mutation_lease_depth > 0:
+            return
+        try:
+            self._client.release_mutation_lease(graph_id, token)
+        finally:
+            self._mutation_lease = None
+            self._mutation_lease_depth = 0
 
     async def resolve_state_session(self, graph_id: str, state_key: str) -> StateSession:
         return self._client.resolve_state_session(graph_id, state_key)
@@ -1174,6 +1338,35 @@ class TraverseGraphAdapter:
         self._require("mutate")
         if provenance is not None:
             raise UnsupportedCapabilityError("provenance", adapter=self.name)
+        lease_token: str | None = None
+        acquired = False
+        if self.capabilities.exclusive_mutation:
+            task = asyncio.current_task()
+            if self._mutation_lease is not None:
+                held_token, holder = self._mutation_lease
+                if holder is task:
+                    await self.verify_mutation_lease(held_token)
+                    lease_token = held_token
+                else:
+                    raise GraphMutationConflictError(
+                        "graph has an active exclusive mutation lease"
+                    )
+            else:
+                lease_token = await self.acquire_mutation_lease()
+                acquired = True
+        try:
+            return await self._mutate_locked(mutations, provenance=provenance)
+        finally:
+            if acquired and lease_token is not None:
+                await self.release_mutation_lease(lease_token)
+
+    async def _mutate_locked(
+        self,
+        mutations: Sequence[GraphMutation],
+        *,
+        provenance: ProvenanceEnvelope | None = None,
+    ) -> MutationResult:
+        del provenance
         graph_id = self._open_graph()
         pending = tuple(mutations)
         if not pending:

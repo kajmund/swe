@@ -102,6 +102,11 @@ that same session id for the whole operation (including lazy graph open):
   settlement; same-session pending retry idempotence remains RuntimeBudget's
   existing behavior.
 
+`graph.import_state.v1` is covered by the same session binding: its journal
+and budget identities are session-scoped, a change during import yields a
+pending hold and no result marker, and its exclusive mutation lease is
+released on failure before the session-change check fails closed.
+
 ## Generic stateful-node / rehydration contract
 
 `WorkflowResources.stateful_nodes: Mapping[str, StatefulNodePolicy]` declares

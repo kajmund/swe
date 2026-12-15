@@ -252,6 +252,7 @@ async def test_adapter_maps_query_edges_cursors_snapshot_and_counts(
         mutate=True,
         snapshot=True,
         pagination=True,
+        exclusive_mutation=True,
     )
 
     nodes = await boundary.query_nodes(

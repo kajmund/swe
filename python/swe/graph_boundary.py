@@ -29,11 +29,14 @@ therefore pass through non-matching nodes to reach matching ones.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
 import json
 import re
+import secrets
+from contextlib import asynccontextmanager
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -52,6 +55,7 @@ _CAPABILITY_FIELDS = (
     "paths",
     "subgraph",
     "mutate",
+    "exclusive_mutation",
     "snapshot",
     "pagination",
     "provenance",
@@ -91,6 +95,10 @@ class GraphCursorError(GraphBoundaryError):
     """A pagination cursor is malformed, stale, or for a different query."""
 
 
+class GraphMutationConflictError(GraphBoundaryError):
+    """The destination graph has a concurrent or lost exclusive mutation owner."""
+
+
 class GraphNotFoundError(GraphBoundaryError):
     """A mutation refers to a node or edge that does not exist."""
 
@@ -117,6 +125,7 @@ class GraphCapabilities:
     pagination: bool = False
     provenance: bool = False
     restore: bool = False
+    exclusive_mutation: bool = False
 
     def supports(self, capability: str) -> bool:
         if capability not in _CAPABILITY_FIELDS:
@@ -649,6 +658,45 @@ class GraphBoundary:
             )
         return await resolve(graph_id, state_key)
 
+    async def acquire_mutation_lease(self) -> str:
+        """Acquire the adapter's exclusive destination-mutation lease."""
+
+        require_capability(self._adapter, "exclusive_mutation")
+        acquire = getattr(self._adapter, "acquire_mutation_lease", None)
+        if not callable(acquire):
+            raise UnsupportedCapabilityError(
+                "exclusive_mutation", adapter=self._adapter.name
+            )
+        return await acquire()
+
+    async def release_mutation_lease(self, token: str) -> None:
+        require_capability(self._adapter, "exclusive_mutation")
+        release = getattr(self._adapter, "release_mutation_lease", None)
+        if not callable(release):
+            raise UnsupportedCapabilityError(
+                "exclusive_mutation", adapter=self._adapter.name
+            )
+        await release(token)
+
+    async def verify_mutation_lease(self, token: str) -> None:
+        require_capability(self._adapter, "exclusive_mutation")
+        verify = getattr(self._adapter, "verify_mutation_lease", None)
+        if not callable(verify):
+            raise UnsupportedCapabilityError(
+                "exclusive_mutation", adapter=self._adapter.name
+            )
+        await verify(token)
+
+    @asynccontextmanager
+    async def exclusive_mutation(self):
+        """Hold the verified backend mutation lease across a multi-step effect."""
+
+        token = await self.acquire_mutation_lease()
+        try:
+            yield token
+        finally:
+            await self.release_mutation_lease(token)
+
     async def open_graph(self, graph_id: str) -> GraphSession:
         try:
             session = await self._adapter.open(graph_id)
@@ -1147,6 +1195,8 @@ class InMemoryGraphAdapter:
         self._graphs: dict[str, _GraphState] = {}
         self._open_graph: str | None = None
         self.provenance_log: list[ProvenanceEnvelope] = []
+        self._mutation_lease: tuple[str, Any] | None = None
+        self._mutation_lease_depth = 0
 
     @property
     def name(self) -> str:
@@ -1333,10 +1383,80 @@ class InMemoryGraphAdapter:
             next_cursor=page.next_cursor,
         )
 
+    async def acquire_mutation_lease(self) -> str:
+        require_capability(self, "exclusive_mutation")
+        self._state()
+        task = asyncio.current_task()
+        if self._mutation_lease is not None:
+            token, holder = self._mutation_lease
+            if holder is task:
+                self._mutation_lease_depth += 1
+                return token
+            raise GraphMutationConflictError(
+                "graph has an active exclusive mutation lease"
+            )
+        token = "lease_" + secrets.token_hex(16)
+        self._mutation_lease = (token, task)
+        self._mutation_lease_depth = 1
+        return token
+
+    async def verify_mutation_lease(self, token: str) -> None:
+        require_capability(self, "exclusive_mutation")
+        task = asyncio.current_task()
+        if (
+            self._mutation_lease is None
+            or self._mutation_lease[0] != token
+            or self._mutation_lease[1] is not task
+        ):
+            raise GraphMutationConflictError(
+                "exclusive mutation lease is not held by this operation"
+            )
+
+    async def release_mutation_lease(self, token: str) -> None:
+        require_capability(self, "exclusive_mutation")
+        task = asyncio.current_task()
+        if (
+            self._mutation_lease is None
+            or self._mutation_lease[0] != token
+            or self._mutation_lease[1] is not task
+        ):
+            raise GraphMutationConflictError(
+                "exclusive mutation lease is not held by this operation"
+            )
+        self._mutation_lease_depth -= 1
+        if self._mutation_lease_depth <= 0:
+            self._mutation_lease = None
+            self._mutation_lease_depth = 0
+
     async def mutate(
         self, mutations: Sequence[GraphMutation], *, provenance: ProvenanceEnvelope | None = None
     ) -> MutationResult:
         require_capability(self, "mutate")
+        lease_token: str | None = None
+        acquired = False
+        if self.capabilities.supports("exclusive_mutation"):
+            task = asyncio.current_task()
+            if self._mutation_lease is not None:
+                held_token, holder = self._mutation_lease
+                if holder is task:
+                    await self.verify_mutation_lease(held_token)
+                    lease_token = held_token
+                else:
+                    raise GraphMutationConflictError(
+                        "graph has an active exclusive mutation lease"
+                    )
+            else:
+                lease_token = await self.acquire_mutation_lease()
+                acquired = True
+        try:
+            return await self._mutate_locked(mutations, provenance=provenance)
+        finally:
+            if acquired and lease_token is not None:
+                await self.release_mutation_lease(lease_token)
+
+    async def _mutate_locked(
+        self, mutations: Sequence[GraphMutation], *, provenance: ProvenanceEnvelope | None = None
+    ) -> MutationResult:
         if provenance is not None:
             # The reference adapter must not accept or log provenance it does
             # not advertise; check before applying any mutation.

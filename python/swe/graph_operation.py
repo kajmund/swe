@@ -103,6 +103,7 @@ from swe.graph_boundary import (
     GraphBoundary,
     GraphCapabilities,
     GraphMutation,
+    GraphMutationConflictError,
     NodePattern,
     NodeRecord,
     PropertyFilter,
@@ -167,6 +168,9 @@ PERSIST_STATE_V2_OPERATION_ID = "graph.persist_state.v2"
 RESTORE_STATE_V2_OPERATION_NAME = "graph.restore_state.v2"
 RESTORE_STATE_V2_OPERATION_VERSION = 2
 RESTORE_STATE_V2_OPERATION_ID = "graph.restore_state.v2"
+IMPORT_STATE_OPERATION_NAME = "graph.import_state"
+IMPORT_STATE_OPERATION_VERSION = 1
+IMPORT_STATE_OPERATION_ID = "graph.import_state.v1"
 MERGE_COLLECTIONS_OPERATION_NAME = "graph.merge_collections"
 MERGE_COLLECTIONS_OPERATION_VERSION = 1
 MERGE_COLLECTIONS_OPERATION_ID = "graph.merge_collections.v1"
@@ -191,6 +195,7 @@ _IMPLEMENTED_VERSIONS = {
     RESTORE_STATE_OPERATION_NAME: RESTORE_STATE_OPERATION_VERSION,
     PERSIST_STATE_V2_OPERATION_NAME: PERSIST_STATE_V2_OPERATION_VERSION,
     RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_VERSION,
+    IMPORT_STATE_OPERATION_NAME: IMPORT_STATE_OPERATION_VERSION,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
     READ_OPERATION_NAME: READ_OPERATION_VERSION,
 }
@@ -209,6 +214,7 @@ _OPERATION_IDS = {
     RESTORE_STATE_OPERATION_NAME: RESTORE_STATE_OPERATION_ID,
     PERSIST_STATE_V2_OPERATION_NAME: PERSIST_STATE_V2_OPERATION_ID,
     RESTORE_STATE_V2_OPERATION_NAME: RESTORE_STATE_V2_OPERATION_ID,
+    IMPORT_STATE_OPERATION_NAME: IMPORT_STATE_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_NAME: READ_OPERATION_ID,
 }
@@ -222,6 +228,7 @@ _CAPABILITY_STATE_OPERATION_NAMES = frozenset(
         RESTORE_STATE_OPERATION_NAME,
         PERSIST_STATE_V2_OPERATION_NAME,
         RESTORE_STATE_V2_OPERATION_NAME,
+        IMPORT_STATE_OPERATION_NAME,
         MERGE_COLLECTIONS_OPERATION_NAME,
     }
 )
@@ -231,16 +238,25 @@ _CAPABILITY_STATE_OPERATION_IDS = frozenset(
         RESTORE_STATE_OPERATION_ID,
         PERSIST_STATE_V2_OPERATION_ID,
         RESTORE_STATE_V2_OPERATION_ID,
+        IMPORT_STATE_OPERATION_ID,
         MERGE_COLLECTIONS_OPERATION_ID,
     }
 )
 _STATE_REFERENCE_OPERATION_IDS = frozenset(
-    {PERSIST_STATE_V2_OPERATION_ID, RESTORE_STATE_V2_OPERATION_ID}
+    {
+        PERSIST_STATE_V2_OPERATION_ID,
+        RESTORE_STATE_V2_OPERATION_ID,
+        IMPORT_STATE_OPERATION_ID,
+    }
 )
 #: v2 operation families whose input digest and idempotency identity must be
 #: lossless: NFC/NFD and CRLF/LF variants are distinct inputs/identities.
 _V2_LOSSLESS_IDENTITY_OPERATIONS = frozenset(
-    {PERSIST_STATE_V2_OPERATION_NAME, RESTORE_STATE_V2_OPERATION_NAME}
+    {
+        PERSIST_STATE_V2_OPERATION_NAME,
+        RESTORE_STATE_V2_OPERATION_NAME,
+        IMPORT_STATE_OPERATION_NAME,
+    }
 )
 
 #: Every operation id this module implements, in stable order.  The first is
@@ -257,6 +273,7 @@ SUPPORTED_OPERATION_IDS = (
     RESTORE_STATE_OPERATION_ID,
     PERSIST_STATE_V2_OPERATION_ID,
     RESTORE_STATE_V2_OPERATION_ID,
+    IMPORT_STATE_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_ID,
 )
@@ -274,6 +291,7 @@ _STATE_EDGE_FIELDS = frozenset({"id", "source", "target", "kind", "properties"})
 _PERSIST_INPUT_FIELDS = frozenset({"graph_id"})
 _RESTORE_INPUT_FIELDS = frozenset({"graph_id", "digest", "artifact", "backend"})
 _RESTORE_V2_INPUT_FIELDS = frozenset({"graph_id", "reference", "backend"})
+_IMPORT_INPUT_FIELDS = frozenset({"graph_id", "sources"})
 _REFERENCE_FIELDS = frozenset(
     {"format", "version", "graph_id", "digest", "artifact_sha256", "size_bytes"}
 )
@@ -468,6 +486,13 @@ class OperationInputError(GraphOperationError):
         super().__init__(message, kind="input", path=path)
 
 
+class OperationImportConflictError(OperationInputError):
+    """Exact-lossless import conflict between sources or with destination."""
+
+    def __init__(self, message: str, *, path: str = "sources") -> None:
+        GraphOperationError.__init__(self, message, kind="import_conflict", path=path)
+
+
 class OperationForbiddenError(GraphOperationError):
     """Sealed test material is refused.  The payload is not copied into the ledger."""
 
@@ -564,6 +589,23 @@ class OperationAdapterError(GraphOperationError):
     ) -> None:
         super().__init__(message, kind="adapter", path=path)
         self.cause = cause
+
+
+class OperationImportMutationError(OperationAdapterError):
+    """Import mutation/readback failed after a possible partial mutation.
+
+    No atomic rollback is claimed. The runner records no result marker and
+    leaves the budget hold pending for host reconciliation.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "adapter",
+        cause: str = "import_mutation_failed",
+    ) -> None:
+        super().__init__(message, path=path, cause=cause)
 
 
 class OperationArtifactError(GraphOperationError):
@@ -1284,6 +1326,283 @@ class RestoreStateV2Inputs:
 
 
 @dataclass(frozen=True, slots=True)
+class ImportStateInputs:
+    """Inputs for ``graph.import_state.v1``: additive verified import.
+
+    ``sources`` carries 1..N exact v2 artifact references from prior graph
+    states. No inline artifact, destination replacement or conflict-winner
+    policy is accepted. Identical source references are rejected.
+    """
+
+    graph_id: str
+    sources: tuple[GraphStateArtifactReference, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        raw_sources = self.sources
+        if isinstance(raw_sources, (str, bytes, Mapping)) or not isinstance(
+            raw_sources, Sequence
+        ):
+            raise OperationInputError(
+                "sources must be a sequence of references", path="sources"
+            )
+        refs: list[GraphStateArtifactReference] = []
+        seen: set[tuple[Any, ...]] = set()
+        for raw in raw_sources:
+            if isinstance(raw, GraphStateArtifactReference):
+                reference = raw
+            else:
+                reference = GraphStateArtifactReference.from_json(raw)
+            identity = (
+                reference.format,
+                reference.version,
+                reference.graph_id,
+                reference.digest,
+                reference.artifact_sha256,
+                reference.size_bytes,
+            )
+            if identity in seen:
+                raise OperationInputError(
+                    "duplicate source reference", path="sources"
+                )
+            seen.add(identity)
+            refs.append(reference)
+        if not refs:
+            raise OperationInputError(
+                "sources must contain at least one source reference",
+                path="sources",
+            )
+        object.__setattr__(self, "sources", tuple(refs))
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "sources": [reference.to_json() for reference in self.sources],
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> ImportStateInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _IMPORT_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = _IMPORT_INPUT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        raw_sources = value["sources"]
+        if isinstance(raw_sources, (str, bytes, Mapping)) or not isinstance(
+            raw_sources, Sequence
+        ):
+            raise OperationInputError(
+                "sources must be a list of references", path="sources"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            sources=tuple(
+                GraphStateArtifactReference.from_json(item)
+                for item in raw_sources
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ImportSourceSummary:
+    """Exact source identity and bounded membership proof for one import source.
+
+    ``membership_digest`` is SHA-256 over lossless JSON
+    ``{"nodes": sorted node ids, "edges": sorted edge ids}``; it proves the
+    source membership without copying full ID lists or payloads into the journal.
+    """
+
+    reference: GraphStateArtifactReference
+    node_count: int
+    edge_count: int
+    membership_digest: str
+
+    def __post_init__(self) -> None:
+        reference = self.reference
+        if isinstance(reference, Mapping):
+            reference = GraphStateArtifactReference.from_json(reference)
+        if not isinstance(reference, GraphStateArtifactReference):
+            raise OperationInputError(
+                "reference must be a GraphStateArtifactReference or mapping",
+                path="sources.reference",
+            )
+        object.__setattr__(self, "reference", reference)
+        _require_int(self.node_count, "sources.node_count", minimum=0)
+        _require_int(self.edge_count, "sources.edge_count", minimum=0)
+        _require_digest(self.membership_digest, "sources.membership_digest")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "reference": self.reference.to_json(),
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "membership_digest": self.membership_digest,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> ImportSourceSummary:
+        fields = {"reference", "node_count", "edge_count", "membership_digest"}
+        if not isinstance(value, Mapping):
+            raise OperationInputError(
+                "source summary must be a mapping", path="sources"
+            )
+        unknown = set(value) - fields
+        if unknown:
+            raise OperationInputError(
+                f"source summary has unknown fields: {sorted(unknown)}",
+                path="sources",
+            )
+        missing = fields - set(value)
+        if missing:
+            raise OperationInputError(
+                f"source summary is missing fields: {sorted(missing)}",
+                path="sources",
+            )
+        return cls(
+            reference=GraphStateArtifactReference.from_json(value["reference"]),
+            node_count=value["node_count"],  # type: ignore[arg-type]
+            edge_count=value["edge_count"],  # type: ignore[arg-type]
+            membership_digest=value["membership_digest"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ImportStateResult:
+    """Bounded result of one additive exact import; never contains graph payloads."""
+
+    graph_id: str
+    sources: tuple[ImportSourceSummary, ...]
+    node_count: int
+    edge_count: int
+    imported_node_count: int
+    imported_edge_count: int
+    existing_node_count: int
+    existing_edge_count: int
+    duplicate_node_count: int
+    duplicate_edge_count: int
+    applied: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        raw_sources = self.sources
+        if isinstance(raw_sources, (str, bytes, Mapping)) or not isinstance(
+            raw_sources, Sequence
+        ):
+            raise OperationInputError(
+                "result sources must be a sequence", path="result.sources"
+            )
+        sources = tuple(
+            item if isinstance(item, ImportSourceSummary) else ImportSourceSummary.from_json(item)
+            for item in raw_sources
+        )
+        if not sources:
+            raise OperationInputError(
+                "result sources must not be empty", path="result.sources"
+            )
+        object.__setattr__(self, "sources", sources)
+        for name in (
+            "node_count",
+            "edge_count",
+            "imported_node_count",
+            "imported_edge_count",
+            "existing_node_count",
+            "existing_edge_count",
+            "duplicate_node_count",
+            "duplicate_edge_count",
+            "applied",
+        ):
+            _require_int(getattr(self, name), name, minimum=0)
+        if self.node_count != self.imported_node_count + self.existing_node_count:
+            raise OperationInputError(
+                "node counts are inconsistent", path="result.node_count"
+            )
+        if self.edge_count != self.imported_edge_count + self.existing_edge_count:
+            raise OperationInputError(
+                "edge counts are inconsistent", path="result.edge_count"
+            )
+        if self.applied != self.imported_node_count + self.imported_edge_count:
+            raise OperationInputError(
+                "applied count is inconsistent", path="result.applied"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "sources": [source.to_json() for source in self.sources],
+            "node_count": self.node_count,
+            "edge_count": self.edge_count,
+            "imported_node_count": self.imported_node_count,
+            "imported_edge_count": self.imported_edge_count,
+            "existing_node_count": self.existing_node_count,
+            "existing_edge_count": self.existing_edge_count,
+            "duplicate_node_count": self.duplicate_node_count,
+            "duplicate_edge_count": self.duplicate_edge_count,
+            "applied": self.applied,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> ImportStateResult:
+        fields = {
+            "graph_id",
+            "sources",
+            "node_count",
+            "edge_count",
+            "imported_node_count",
+            "imported_edge_count",
+            "existing_node_count",
+            "existing_edge_count",
+            "duplicate_node_count",
+            "duplicate_edge_count",
+            "applied",
+        }
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - fields
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = fields - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        raw_sources = value["sources"]
+        if isinstance(raw_sources, (str, bytes, Mapping)) or not isinstance(
+            raw_sources, Sequence
+        ):
+            raise OperationInputError(
+                "result sources must be a list", path="result.sources"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            sources=tuple(
+                ImportSourceSummary.from_json(item) for item in raw_sources
+            ),
+            node_count=value["node_count"],  # type: ignore[arg-type]
+            edge_count=value["edge_count"],  # type: ignore[arg-type]
+            imported_node_count=value["imported_node_count"],  # type: ignore[arg-type]
+            imported_edge_count=value["imported_edge_count"],  # type: ignore[arg-type]
+            existing_node_count=value["existing_node_count"],  # type: ignore[arg-type]
+            existing_edge_count=value["existing_edge_count"],  # type: ignore[arg-type]
+            duplicate_node_count=value["duplicate_node_count"],  # type: ignore[arg-type]
+            duplicate_edge_count=value["duplicate_edge_count"],  # type: ignore[arg-type]
+            applied=value["applied"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class MergeBasis:
     """One persisted state envelope offered to a merge, with its digest."""
 
@@ -1992,6 +2311,121 @@ def _state_edge_from_json(value: object) -> EdgeRecord:
     )
 
 
+def _raw_state_node_key(node: NodeRecord) -> bytes:
+    return _lossless_json_bytes(_raw_state_node_dict(node), field_name="node")
+
+
+def _raw_state_edge_key(edge: EdgeRecord) -> bytes:
+    return _lossless_json_bytes(_raw_state_edge_dict(edge), field_name="edge")
+
+
+def _source_membership_digest(
+    nodes: Sequence[NodeRecord], edges: Sequence[EdgeRecord]
+) -> str:
+    payload = {
+        "nodes": sorted(node.node_id for node in nodes),
+        "edges": sorted(edge.edge_id for edge in edges),
+    }
+    return _lossless_sha256_hex(payload, field_name="sources.membership_digest")
+
+
+async def _read_verified_state_artifact(
+    store: ArtifactStore, reference: GraphStateArtifactReference
+) -> tuple[tuple[NodeRecord, ...], tuple[EdgeRecord, ...]]:
+    """Read one exact reference and verify bytes, identity and content."""
+
+    try:
+        raw = await store.get(reference.artifact_sha256)
+    except Exception as exc:  # noqa: BLE001 - store errors fail closed
+        raise OperationArtifactError(
+            f"artifact_store failed to read {reference.artifact_sha256}: {exc}",
+            path="artifact_store",
+            cause="artifact_store_error",
+        ) from exc
+    if raw is None:
+        raise OperationArtifactError(
+            f"artifact_missing: {reference.artifact_sha256} is not in the store",
+            path="reference",
+            cause="artifact_missing",
+        )
+    if not isinstance(raw, (bytes, bytearray)):
+        raise OperationArtifactError(
+            "artifact store returned a non-bytes payload",
+            path="reference",
+            cause="artifact_malformed",
+        )
+    data = bytes(raw)
+    if (
+        len(data) != reference.size_bytes
+        or hashlib.sha256(data).hexdigest() != reference.artifact_sha256
+    ):
+        raise OperationArtifactError(
+            "stored artifact bytes do not match the reference",
+            path="reference",
+            cause="artifact_tampered",
+        )
+    try:
+        decoded = data.decode("utf-8")
+        artifact = json.loads(decoded)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OperationArtifactError(
+            "stored artifact is not valid JSON",
+            path="reference",
+            cause="artifact_malformed",
+        ) from exc
+    if not isinstance(artifact, Mapping):
+        raise OperationArtifactError(
+            "stored artifact is not a JSON object",
+            path="reference",
+            cause="artifact_malformed",
+        )
+    try:
+        canonical = _lossless_json_bytes(dict(artifact))
+    except OperationInputError as exc:
+        raise OperationArtifactError(
+            f"stored artifact is not deterministic lossless JSON: {exc}",
+            path="reference",
+            cause="artifact_malformed",
+        ) from exc
+    if canonical != data:
+        raise OperationArtifactError(
+            "stored artifact bytes are not deterministic lossless JSON",
+            path="reference",
+            cause="artifact_malformed",
+        )
+    if (
+        artifact.get("format") != reference.format
+        or artifact.get("version") != reference.version
+        or artifact.get("graph_id") != reference.graph_id
+        or artifact.get("digest") != reference.digest
+    ):
+        raise OperationArtifactError(
+            "stored artifact does not match the reference identity",
+            path="reference",
+            cause="reference_mismatch",
+        )
+    try:
+        _graph_id, _digest, nodes, edges = _read_state_artifact(
+            dict(artifact), reference.digest
+        )
+        node_ids = {node.node_id for node in nodes}
+        for edge in edges:
+            if edge.source_id not in node_ids or edge.target_id not in node_ids:
+                raise OperationInputError(
+                    f"artifact edge {edge.edge_id!r} references a missing node",
+                    path="artifact.edges",
+                )
+    except OperationArtifactError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - stored artifact validation fails closed
+        raise OperationArtifactError(
+            f"stored artifact failed validation: {exc}",
+            path="reference",
+            cause="artifact_malformed",
+        ) from exc
+    return nodes, edges
+
+
 def _read_state_artifact(
     artifact: object, expected_digest: str
 ) -> tuple[str, str, tuple[NodeRecord, ...], tuple[EdgeRecord, ...]]:
@@ -2134,6 +2568,11 @@ _OPERATION_SPECS: dict[str, _OperationSpec] = {
     RESTORE_STATE_V2_OPERATION_ID: _OperationSpec(
         RestoreStateV2Inputs, RestoreStateV2Result, ("mutate",)
     ),
+    IMPORT_STATE_OPERATION_ID: _OperationSpec(
+        ImportStateInputs,
+        ImportStateResult,
+        ("snapshot", "mutate", "exclusive_mutation"),
+    ),
     MERGE_COLLECTIONS_OPERATION_ID: _OperationSpec(
         MergeCollectionsInputs, MergeCollectionsResult, ("mutate",)
     ),
@@ -2142,6 +2581,12 @@ _OPERATION_SPECS: dict[str, _OperationSpec] = {
 _ADAPTER_METHODS = {
     "query": ("query_nodes", "query_edges"),
     "mutate": ("mutate",),
+    "snapshot": ("snapshot",),
+    "exclusive_mutation": (
+        "acquire_mutation_lease",
+        "release_mutation_lease",
+        "verify_mutation_lease",
+    ),
 }
 
 
@@ -3209,6 +3654,7 @@ class OperationEnvelope:
         | PersistStateInputs
         | RestoreStateInputs
         | RestoreStateV2Inputs
+        | ImportStateInputs
         | MergeCollectionsInputs
     )
     auth_scope: str
@@ -3312,6 +3758,11 @@ class OperationEnvelope:
             if isinstance(inputs, RestoreStateV2Inputs):
                 return inputs.to_json()
             return RestoreStateV2Inputs.from_json(inputs).to_json()
+        if self.name == IMPORT_STATE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, ImportStateInputs):
+                return inputs.to_json()
+            return ImportStateInputs.from_json(inputs).to_json()
         if self.name == MERGE_COLLECTIONS_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, MergeCollectionsInputs):
@@ -3338,6 +3789,7 @@ class OperationEnvelope:
         | PersistStateInputs
         | RestoreStateInputs
         | RestoreStateV2Inputs
+        | ImportStateInputs
         | MergeCollectionsInputs
     ):
         if self.name == OPERATION_NAME:
@@ -3383,6 +3835,11 @@ class OperationEnvelope:
             if isinstance(inputs, RestoreStateV2Inputs):
                 return inputs
             return RestoreStateV2Inputs.from_json(thaw_json(inputs))
+        if self.name == IMPORT_STATE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, ImportStateInputs):
+                return inputs
+            return ImportStateInputs.from_json(thaw_json(inputs))
         if self.name == MERGE_COLLECTIONS_OPERATION_NAME:
             inputs = self.inputs
             if isinstance(inputs, MergeCollectionsInputs):
@@ -3744,6 +4201,28 @@ class OperationEnvelope:
             invocation_id=invocation_id,
             name=RESTORE_STATE_V2_OPERATION_NAME,
             version=RESTORE_STATE_V2_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
+    @classmethod
+    def graph_import_state(
+        cls,
+        inputs: ImportStateInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=IMPORT_STATE_OPERATION_NAME,
+            version=IMPORT_STATE_OPERATION_VERSION,
             budget=budget,
             budget_invocation_id=budget_invocation_id,
         )
@@ -4499,6 +4978,17 @@ class GraphOperationRunner:
                     self._budget.mark_pending(reservation)
                 settled = True
                 raise
+            except OperationImportMutationError as exc:
+                await record(
+                    EVENT_ADAPTER_FAILED,
+                    ok=False,
+                    error=_describe(exc),
+                    metadata={"cause": exc.cause},
+                )
+                if reservation is not None and self._budget is not None:
+                    self._budget.mark_pending(reservation)
+                settled = True
+                raise
             except Exception as exc:
                 await record(
                     EVENT_ADAPTER_FAILED, ok=False, error=_describe(exc)
@@ -4750,6 +5240,7 @@ class GraphOperationRunner:
         | RestoreStateResult
         | PersistStateV2Result
         | RestoreStateV2Result
+        | ImportStateResult
         | MergeCollectionsResult
     ):
         parsed = envelope.parsed_inputs
@@ -4789,6 +5280,10 @@ class GraphOperationRunner:
             if not isinstance(parsed, RestoreStateV2Inputs):
                 raise OperationInputError("format", path="inputs")
             return await self._restore_state_v2(parsed)
+        if envelope.name == IMPORT_STATE_OPERATION_NAME:
+            if not isinstance(parsed, ImportStateInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._import_state(parsed)
         if envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
             if not isinstance(parsed, MergeCollectionsInputs):
                 raise OperationInputError("format", path="inputs")
@@ -5027,98 +5522,10 @@ class GraphOperationRunner:
                 cause="artifact_store_absent",
             )
         reference = inputs.reference
-        try:
-            raw = await store.get(reference.artifact_sha256)
-        except Exception as exc:  # noqa: BLE001 - store errors fail closed
-            raise OperationArtifactError(
-                f"artifact_store failed to read {reference.artifact_sha256}: {exc}",
-                path="artifact_store",
-                cause="artifact_store_error",
-            ) from exc
-        if raw is None:
-            raise OperationArtifactError(
-                f"artifact_missing: {reference.artifact_sha256} is not in the store",
-                path="reference",
-                cause="artifact_missing",
-            )
-        if not isinstance(raw, (bytes, bytearray)):
-            raise OperationArtifactError(
-                "artifact store returned a non-bytes payload",
-                path="reference",
-                cause="artifact_malformed",
-            )
-        data = bytes(raw)
-        if (
-            len(data) != reference.size_bytes
-            or hashlib.sha256(data).hexdigest() != reference.artifact_sha256
-        ):
-            raise OperationArtifactError(
-                "stored artifact bytes do not match the reference",
-                path="reference",
-                cause="artifact_tampered",
-            )
-        try:
-            decoded = data.decode("utf-8")
-            artifact = json.loads(decoded)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise OperationArtifactError(
-                "stored artifact is not valid JSON",
-                path="reference",
-                cause="artifact_malformed",
-            ) from exc
-        if not isinstance(artifact, Mapping):
-            raise OperationArtifactError(
-                "stored artifact is not a JSON object",
-                path="reference",
-                cause="artifact_malformed",
-            )
-        try:
-            canonical = _lossless_json_bytes(dict(artifact))
-        except OperationInputError as exc:
-            raise OperationArtifactError(
-                f"stored artifact is not deterministic lossless JSON: {exc}",
-                path="reference",
-                cause="artifact_malformed",
-            ) from exc
-        if canonical != data:
-            raise OperationArtifactError(
-                "stored artifact bytes are not deterministic lossless JSON",
-                path="reference",
-                cause="artifact_malformed",
-            )
-        if (
-            artifact.get("format") != reference.format
-            or artifact.get("version") != reference.version
-            or artifact.get("graph_id") != reference.graph_id
-            or artifact.get("digest") != reference.digest
-        ):
-            raise OperationArtifactError(
-                "stored artifact does not match the reference identity",
-                path="reference",
-                cause="reference_mismatch",
-            )
-        try:
-            graph_id, digest, nodes, edges = _read_state_artifact(
-                dict(artifact), reference.digest
-            )
-            node_ids = {node.node_id for node in nodes}
-            for edge in edges:
-                if edge.source_id not in node_ids or edge.target_id not in node_ids:
-                    raise OperationInputError(
-                        f"artifact edge {edge.edge_id!r} references a missing node",
-                        path="artifact.edges",
-                    )
-        except OperationArtifactError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - stored artifact validation fails closed
-            raise OperationArtifactError(
-                f"stored artifact failed validation: {exc}",
-                path="reference",
-                cause="artifact_malformed",
-            ) from exc
-        if graph_id != inputs.graph_id:
+        nodes, edges = await _read_verified_state_artifact(store, reference)
+        if reference.graph_id != inputs.graph_id:
             raise OperationInputError(
-                f"artifact graph {graph_id!r} is not the target graph "
+                f"artifact graph {reference.graph_id!r} is not the target graph "
                 f"{inputs.graph_id!r}",
                 path="artifact.graph_id",
             )
@@ -5137,6 +5544,205 @@ class GraphOperationRunner:
             edge_count=len(edges),
             backend=inputs.backend,
         )
+
+    async def _import_state(self, inputs: ImportStateInputs) -> ImportStateResult:
+        store = self.artifact_store
+        if store is None:
+            raise OperationArtifactError(
+                "artifact_store_absent: no host artifact store is injected",
+                path="artifact_store",
+                cause="artifact_store_absent",
+            )
+        node_union: dict[str, tuple[NodeRecord, bytes]] = {}
+        edge_union: dict[str, tuple[EdgeRecord, bytes]] = {}
+        duplicate_node_count = 0
+        duplicate_edge_count = 0
+        summaries: list[ImportSourceSummary] = []
+        for reference in inputs.sources:
+            nodes, edges = await _read_verified_state_artifact(store, reference)
+            for node in nodes:
+                key = _raw_state_node_key(node)
+                existing = node_union.get(node.node_id)
+                if existing is not None:
+                    if existing[1] != key:
+                        raise OperationImportConflictError(
+                            f"import conflict for node {node.node_id!r} between sources",
+                            path="sources",
+                        )
+                    duplicate_node_count += 1
+                else:
+                    node_union[node.node_id] = (node, key)
+            for edge in edges:
+                key = _raw_state_edge_key(edge)
+                existing_edge = edge_union.get(edge.edge_id)
+                if existing_edge is not None:
+                    if existing_edge[1] != key:
+                        raise OperationImportConflictError(
+                            f"import conflict for edge {edge.edge_id!r} between sources",
+                            path="sources",
+                        )
+                    duplicate_edge_count += 1
+                else:
+                    edge_union[edge.edge_id] = (edge, key)
+            summaries.append(
+                ImportSourceSummary(
+                    reference=reference,
+                    node_count=len(nodes),
+                    edge_count=len(edges),
+                    membership_digest=_source_membership_digest(nodes, edges),
+                )
+            )
+        for edge_id, (edge, _key) in edge_union.items():
+            if edge.source_id not in node_union or edge.target_id not in node_union:
+                raise OperationImportConflictError(
+                    f"import edge {edge_id!r} has an endpoint outside the imported nodes",
+                    path="sources",
+                )
+
+        async def _under_lease(lease: str) -> ImportStateResult:
+            snapshot_before = await self._boundary.snapshot()
+            if snapshot_before.graph_id != inputs.graph_id:
+                raise OperationGraphMismatchError(
+                    f"envelope graph {inputs.graph_id!r} is not the open boundary "
+                    f"graph {snapshot_before.graph_id!r}"
+                )
+            dest_nodes = {
+                node.node_id: (node, _raw_state_node_key(node))
+                for node in snapshot_before.nodes
+            }
+            dest_edges = {
+                edge.edge_id: (edge, _raw_state_edge_key(edge))
+                for edge in snapshot_before.edges
+            }
+            missing_nodes: list[NodeRecord] = []
+            existing_node_count = 0
+            for node_id in sorted(node_union):
+                node, key = node_union[node_id]
+                existing = dest_nodes.get(node_id)
+                if existing is not None:
+                    if existing[1] != key:
+                        raise OperationImportConflictError(
+                            f"import conflict for node {node_id!r} with destination",
+                            path="destination",
+                        )
+                    existing_node_count += 1
+                else:
+                    missing_nodes.append(node)
+            missing_edges: list[EdgeRecord] = []
+            existing_edge_count = 0
+            for edge_id in sorted(edge_union):
+                edge, key = edge_union[edge_id]
+                existing_edge = dest_edges.get(edge_id)
+                if existing_edge is not None:
+                    if existing_edge[1] != key:
+                        raise OperationImportConflictError(
+                            f"import conflict for edge {edge_id!r} with destination",
+                            path="destination",
+                        )
+                    existing_edge_count += 1
+                else:
+                    missing_edges.append(edge)
+            mutations: list[GraphMutation] = [
+                GraphMutation.upsert_node(node) for node in missing_nodes
+            ] + [GraphMutation.upsert_edge(edge) for edge in missing_edges]
+            applied = 0
+            if mutations:
+                try:
+                    mutation_result = await self._boundary.mutate(*mutations)
+                except OperationImportMutationError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - destination may be partial
+                    raise OperationImportMutationError(
+                        "import mutation failed; destination may be partially changed",
+                        path="adapter",
+                        cause="import_mutation_failed",
+                    ) from exc
+                if mutation_result.applied != len(mutations):
+                    raise OperationImportMutationError(
+                        f"import mutation applied {mutation_result.applied} of "
+                        f"{len(mutations)} records; destination may be partially changed",
+                        path="adapter",
+                        cause="import_mutation_failed",
+                    )
+                applied = mutation_result.applied
+            try:
+                await self._boundary.verify_mutation_lease(lease)
+                snapshot_after = await self._boundary.snapshot()
+            except OperationImportMutationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - readback fails closed
+                raise OperationImportMutationError(
+                    "import readback failed; destination state may be unknown",
+                    path="destination",
+                    cause="import_readback_mismatch",
+                ) from exc
+            expected_nodes = {
+                node_id: key for node_id, (_node, key) in dest_nodes.items()
+            }
+            for node in missing_nodes:
+                expected_nodes[node.node_id] = _raw_state_node_key(node)
+            expected_edges = {
+                edge_id: key for edge_id, (_edge, key) in dest_edges.items()
+            }
+            for edge in missing_edges:
+                expected_edges[edge.edge_id] = _raw_state_edge_key(edge)
+            actual_nodes = {
+                node.node_id: _raw_state_node_key(node)
+                for node in snapshot_after.nodes
+            }
+            actual_edges = {
+                edge.edge_id: _raw_state_edge_key(edge)
+                for edge in snapshot_after.edges
+            }
+            if (
+                snapshot_after.graph_id != inputs.graph_id
+                or actual_nodes != expected_nodes
+                or actual_edges != expected_edges
+            ):
+                raise OperationImportMutationError(
+                    "destination changed during import; readback mismatch",
+                    path="destination",
+                    cause="import_readback_mismatch",
+                )
+            return ImportStateResult(
+                graph_id=inputs.graph_id,
+                sources=tuple(summaries),
+                node_count=len(node_union),
+                edge_count=len(edge_union),
+                imported_node_count=len(missing_nodes),
+                imported_edge_count=len(missing_edges),
+                existing_node_count=existing_node_count,
+                existing_edge_count=existing_edge_count,
+                duplicate_node_count=duplicate_node_count,
+                duplicate_edge_count=duplicate_edge_count,
+                applied=applied,
+            )
+
+        try:
+            lease = await self._boundary.acquire_mutation_lease()
+        except GraphMutationConflictError as exc:
+            raise OperationImportConflictError(
+                "destination graph has an active exclusive mutation lease",
+                path="destination",
+            ) from exc
+        try:
+            result = await _under_lease(lease)
+        except BaseException as exc:
+            try:
+                await self._boundary.release_mutation_lease(lease)
+            except Exception as release_exc:  # noqa: BLE001 - keep original failure
+                exc.add_note(f"mutation lease release failed: {release_exc}")
+            raise
+        try:
+            await self._boundary.release_mutation_lease(lease)
+        except Exception as exc:  # noqa: BLE001 - destination may be changed
+            raise OperationImportMutationError(
+                "import mutation completed but lease release failed; "
+                "destination may be changed",
+                path="adapter",
+                cause="import_mutation_failed",
+            ) from exc
+        return result
 
     async def _merge_collections(
         self, inputs: MergeCollectionsInputs
@@ -5610,6 +6216,8 @@ class GraphOperationRunner:
                 value = PersistStateV2Result.from_json(recorded_value)
             elif envelope.name == RESTORE_STATE_V2_OPERATION_NAME:
                 value = RestoreStateV2Result.from_json(recorded_value)
+            elif envelope.name == IMPORT_STATE_OPERATION_NAME:
+                value = ImportStateResult.from_json(recorded_value)
             elif envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
                 value = MergeCollectionsResult.from_json(recorded_value)
             else:
@@ -5699,6 +6307,8 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         return ("snapshot",)
     if name == RESTORE_OPERATION_NAME:
         return ("restore",)
+    if name == IMPORT_STATE_OPERATION_NAME:
+        return ("snapshot", "mutate", "exclusive_mutation")
     if name in (
         RESTORE_STATE_OPERATION_NAME,
         RESTORE_STATE_V2_OPERATION_NAME,
@@ -5726,6 +6336,9 @@ def _raise_recorded_rejection(event: OperationEvent) -> None:
 
 __all__ = [
     "GRAPH_OPERATION_JOURNAL_NAMESPACE",
+    "IMPORT_STATE_OPERATION_ID",
+    "IMPORT_STATE_OPERATION_NAME",
+    "IMPORT_STATE_OPERATION_VERSION",
     "JOURNAL_KEY_FIELD",
     "MERGE_COLLECTIONS_OPERATION_ID",
     "MERGE_COLLECTIONS_OPERATION_NAME",
@@ -5779,6 +6392,9 @@ __all__ = [
     "GraphReadResult",
     "GraphOperationRunner",
     "GraphStateArtifactReference",
+    "ImportSourceSummary",
+    "ImportStateInputs",
+    "ImportStateResult",
     "MapCandidatesInputs",
     "MapCandidatesResult",
     "MergeBasis",
@@ -5789,6 +6405,8 @@ __all__ = [
     "OperationAdapterError",
     "OperationArtifactError",
     "OperationAuthorizationError",
+    "OperationImportConflictError",
+    "OperationImportMutationError",
     "OperationBudget",
     "OperationBudgetRefused",
     "OperationCancelled",
