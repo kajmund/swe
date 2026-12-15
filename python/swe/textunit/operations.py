@@ -502,7 +502,13 @@ class TextUnitStore:
             effect_started = True
             found = await self._find_units(unit_ids)
             result = {"units": [_jsonable(unit.properties()) for unit in found]}
-            trace = self._emit(op=op, run_id=run_id, invocation_id=invocation_id, result=result)
+            trace = self._emit(
+                op=op,
+                run_id=run_id,
+                invocation_id=invocation_id,
+                result=result,
+                units_materialized=self._exact_requested_units(unit_ids, found),
+            )
             effect_started = True
             await self._require_session_unchanged(session_id, run_id)
             await self._finish(
@@ -706,6 +712,7 @@ class TextUnitStore:
                 result=result,
                 assessed_units=tuple(task.unit_id for task in tasks),
                 ledger_before_provider=True,
+                units_materialized=self._exact_requested_units(unit_ids, found),
             )
             effect_started = True
             await self._require_session_unchanged(session_id, run_id)
@@ -830,6 +837,23 @@ class TextUnitStore:
         if memory_event is not None:
             self._journal.append(dict(memory_event))
 
+    @staticmethod
+    def _exact_requested_units(
+        unit_ids: Sequence[str], found: Sequence[TextUnitRecord]
+    ) -> bool:
+        """True only when live reads returned every requested unit exactly once.
+
+        This covers graph-backed units after restart or verified import without
+        relying on the process-local ``_units`` cache. Empty requests, missing
+        or extra/duplicate nodes, and mismatched unit ids stay false; session
+        validation still happens before any graph read.
+        """
+
+        requested = list(unit_ids)
+        if not requested or len(found) != len(requested):
+            return False
+        return [unit.unit_id for unit in found] == requested
+
     def _emit(
         self,
         *,
@@ -839,15 +863,17 @@ class TextUnitStore:
         result: Mapping[str, Any],
         assessed_units: tuple[str, ...] = (),
         ledger_before_provider: bool = False,
+        units_materialized: bool | None = None,
     ) -> TextUnitOperationTrace:
         stored = _jsonable(result)
         gaps, truncation, reader_chunking, traverse_bypass = _flags_from_result(op, stored)
+        materialized = bool(self._units) if units_materialized is None else bool(units_materialized)
         trace = TextUnitOperationTrace(
             op=op,
             run_id=run_id,
             invocation_id=invocation_id,
             result=stored,
-            units_materialized=bool(self._units),
+            units_materialized=materialized,
             assessment_before_units=False,
             coverage_gaps=gaps,
             truncation_without_receipt=truncation,
