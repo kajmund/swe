@@ -43,6 +43,16 @@ below. Any other object returns only that violation.
 A pass is an operation-emitted `TextUnitOperationTrace`. The same fields in a
 caller dict are not a pass.
 
+For `textunit.query.v1` and `textunit.assess.v1`, `units_materialized` is true
+when the requested unit ids are present exactly once in the store's
+materialized set or are verified exactly once against a live graph-boundary
+read, even if the `TextUnitStore` has a fresh process-local cache (for example
+after restart, verified restore or import of graph-backed live units).
+It stays false for empty requests, missing/extra/duplicate nodes or mismatched
+unit ids, and missing `assess` still raises `TextUnitNotFoundError`. Required
+state-session resolution runs before the live read, so a missing or mismatched
+session fails closed without reporting units as materialized.
+
 ## Boundary with the design
 
 The design is `docs/architecture/textunit-operations.md` (PR #35). This gate is

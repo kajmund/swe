@@ -23,7 +23,7 @@ from swe.budget import (
     BudgetStateError,
     RuntimeBudget,
 )
-from swe.graph_boundary import GraphBoundary, InMemoryGraphAdapter
+from swe.graph_boundary import GraphBoundary, GraphMutation, InMemoryGraphAdapter
 from swe.graph_operation import (
     GraphOperationRunner,
     MapCandidatesInputs,
@@ -32,11 +32,13 @@ from swe.graph_operation import (
     RunStoreOperationJournal,
 )
 from swe.run_store import MemoryRunStore
+from swe.state_session import StateSessionError
 from swe.textunit import (
     TextUnitNotFoundError,
     TextUnitOperationTrace,
     TextUnitRecord,
     TextUnitStore,
+    textunit_pipeline_check,
 )
 from swe.traverse_host import TraverseGraphAdapter, TraverseServer, find_traverse_server
 
@@ -1075,5 +1077,149 @@ def test_journal_commit_then_cancel_keeps_hold_pending_and_replay_does_not_relea
             expected_id
         ]
         assert list(host_store.journals[journal_key]) == journal_before
+
+    asyncio.run(run())
+
+
+def test_graph_backed_live_units_are_materialized_on_fresh_store_same_run_and_restart(
+    traverse_server: TraverseServer,
+) -> None:
+    async def run() -> None:
+        graph_id = _graph_id()
+        boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await boundary.open_graph(graph_id)
+        seed = TextUnitStore(boundary=boundary, graph_id=graph_id, run_store=MemoryRunStore())
+        await seed.materialize(
+            [_record(quote=RAW)],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="seed-run",
+            invocation_id="seed-materialize",
+        )
+        # A fresh store has an empty process-local cache: the units exist only
+        # in the verified live Traverse graph, as after restart.
+        fresh = TextUnitStore(boundary=boundary, graph_id=graph_id, run_store=MemoryRunStore())
+        queried = await fresh.query(
+            ["tu_probe"], run_id="restart-run", invocation_id="query-1"
+        )
+        assert [unit.unit_id for unit in queried] == ["tu_probe"]
+        assert queried.trace.units_materialized is True
+        assert textunit_pipeline_check(queried.trace) == []
+        assessed = await fresh.assess(
+            ["tu_probe"], run_id="restart-run", invocation_id="assess-1"
+        )
+        assert [task.unit_id for task in assessed] == ["tu_probe"]
+        assert assessed.trace.units_materialized is True
+        assert textunit_pipeline_check(assessed.trace) == []
+
+    asyncio.run(run())
+
+
+def test_graph_backed_imported_live_units_pass_trace_without_memory_cache(
+    traverse_server: TraverseServer,
+) -> None:
+    async def run() -> None:
+        source_id = _graph_id()
+        source_boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await source_boundary.open_graph(source_id)
+        seed = TextUnitStore(
+            boundary=source_boundary, graph_id=source_id, run_store=MemoryRunStore()
+        )
+        await seed.materialize(
+            [_record(quote=RAW)],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="source-run",
+            invocation_id="source-materialize",
+        )
+        snapshot = await source_boundary.snapshot()
+        destination_id = _graph_id()
+        destination = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await destination.open_graph(destination_id)
+        await destination.mutate(
+            *[GraphMutation.upsert_node(node) for node in snapshot.nodes],
+            *[GraphMutation.upsert_edge(edge) for edge in snapshot.edges],
+        )
+        imported = TextUnitStore(
+            boundary=destination, graph_id=destination_id, run_store=MemoryRunStore()
+        )
+        queried = await imported.query(
+            ["tu_probe"], run_id="imported-run", invocation_id="query-1"
+        )
+        assert [unit.unit_id for unit in queried] == ["tu_probe"]
+        assert queried.trace.units_materialized is True
+        assert textunit_pipeline_check(queried.trace) == []
+        assessed = await imported.assess(
+            ["tu_probe"], run_id="imported-run", invocation_id="assess-1"
+        )
+        assert [task.unit_id for task in assessed] == ["tu_probe"]
+        assert assessed.trace.units_materialized is True
+        assert textunit_pipeline_check(assessed.trace) == []
+
+    asyncio.run(run())
+
+
+def test_graph_backed_trace_still_fails_closed_for_empty_wrong_and_session_mismatch(
+    traverse_server: TraverseServer,
+) -> None:
+    async def run() -> None:
+        empty_id = _graph_id()
+        empty_boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await empty_boundary.open_graph(empty_id)
+        empty_store = TextUnitStore(
+            boundary=empty_boundary, graph_id=empty_id, run_store=MemoryRunStore()
+        )
+        missing = await empty_store.query(
+            ["tu_probe"], run_id="empty-run", invocation_id="query-1"
+        )
+        assert list(missing) == []
+        assert missing.trace.units_materialized is False
+        assert "no materialized TextUnit before assessment" in textunit_pipeline_check(
+            missing.trace
+        )
+        with pytest.raises(TextUnitNotFoundError):
+            await empty_store.assess(
+                ["tu_probe"], run_id="empty-run", invocation_id="assess-1"
+            )
+
+        graph_id = _graph_id()
+        adapter = TraverseGraphAdapter(
+            traverse_server.client, require_state_session=True
+        )
+        boundary = GraphBoundary(adapter)
+        await boundary.open_graph(graph_id)
+        await boundary.bootstrap_state_session("session-run")
+        seed = TextUnitStore(boundary=boundary, graph_id=graph_id, run_store=MemoryRunStore())
+        await seed.materialize(
+            [_record(quote=RAW)],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="session-run",
+            invocation_id="seed-materialize",
+        )
+        fresh = TextUnitStore(boundary=boundary, graph_id=graph_id, run_store=MemoryRunStore())
+        wrong = await fresh.query(
+            ["not-the-unit"], run_id="session-run", invocation_id="wrong-id"
+        )
+        assert list(wrong) == []
+        assert wrong.trace.units_materialized is False
+        assert "no materialized TextUnit before assessment" in textunit_pipeline_check(
+            wrong.trace
+        )
+        # A different run id has no session marker and must fail before the
+        # live graph is treated as materialized.
+        with pytest.raises(StateSessionError):
+            await fresh.query(
+                ["tu_probe"], run_id="missing-session-run", invocation_id="query-session"
+            )
+        # The verified matching session remains usable after restart.
+        restarted = TextUnitStore(
+            boundary=boundary, graph_id=graph_id, run_store=MemoryRunStore()
+        )
+        verified = await restarted.query(
+            ["tu_probe"], run_id="session-run", invocation_id="verified-query"
+        )
+        assert verified.trace.units_materialized is True
+        assert textunit_pipeline_check(verified.trace) == []
 
     asyncio.run(run())
