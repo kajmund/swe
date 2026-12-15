@@ -430,6 +430,58 @@ def same_projection(left: GraphSnapshot, right: GraphSnapshot) -> bool:
     )
 
 
+GRAPH_STATE_PROJECTION_VERSION = "swe.graph.projection.v1"
+
+
+def graph_state_projection(snapshot: GraphSnapshot) -> dict[str, Any]:
+    """Pure deterministic lossless content projection of a ``GraphSnapshot``.
+
+    Projection schema version is :data:`GRAPH_STATE_PROJECTION_VERSION`.
+    The projection contains the exact raw ``graph_id``, nodes sorted by node
+    id with their exact kinds and properties, and edges sorted by
+    ``(source_id, target_id, kind, edge_id)`` with their exact endpoints,
+    kind and properties.  String values (including locators and any locator
+    stored in properties) are preserved exactly: no NFC/CRLF normalization is
+    applied.  Canonical JSON serialization sorts object keys and ASCII-escapes
+    non-ASCII code points while preserving every code point.
+
+    Adapter-local ``GraphSnapshot.version`` is deliberately excluded: it is
+    not a portable graph revision across fresh public adapters/boundaries over
+    the same backend.  The digest verifies graph content, not mutation history;
+    session and journal identity remain separate SWE lifecycle/replay bindings.
+    """
+
+    if not isinstance(snapshot, GraphSnapshot):
+        raise TypeError("snapshot must be a GraphSnapshot")
+    nodes = sorted(snapshot.nodes, key=lambda node: node.node_id)
+    edges = sorted(
+        snapshot.edges,
+        key=lambda edge: (edge.source_id, edge.target_id, edge.kind, edge.edge_id),
+    )
+    return {
+        "projection": GRAPH_STATE_PROJECTION_VERSION,
+        "graph_id": snapshot.graph_id,
+        "nodes": [_node_dict(node) for node in nodes],
+        "edges": [_edge_dict(edge) for edge in edges],
+    }
+
+
+def graph_state_projection_digest(snapshot: GraphSnapshot) -> str:
+    """SHA-256 of :func:`graph_state_projection` canonical lossless bytes.
+
+    The digest is a stable pure-content identity: unchanged graph content
+    observed through another public adapter or boundary over the same backend
+    produces the same digest regardless of adapter-local snapshot version.
+    The digest changes for any graph-id, node id/kind/property (including
+    locator strings), edge endpoint/kind/property or added/removed record
+    change.  It verifies content, not mutation history.  Callers compare it
+    with the digest of a live ``GraphSnapshot`` obtained through the public
+    graph boundary API; the projection version must match before comparing.
+    """
+
+    return sha256_hex(graph_state_projection(snapshot))
+
+
 def _draft(artifact: dict[str, Any], snapshot: GraphSnapshot) -> ArtifactDraft:
     raw = canonical_bytes(artifact)
     digest = sha256_hex(raw)

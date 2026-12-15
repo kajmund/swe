@@ -93,8 +93,8 @@ The lifecycle serializes all SWE writes for the owner instance:
   adapter's grant-bound private backend, and descriptor flag is forced true
   when the client belongs to a managed backend.
 
-`graph.import_state.v1` requires `snapshot`, `mutate` and
-`private_run_backend`. Before `started`, budget reservation or artifact reads,
+`graph.import_state.v1` and `graph.import_state.v2` require `snapshot`,
+`mutate` and `private_run_backend`. Before `started`, budget reservation or artifact reads,
 the runner verifies the active private grant. During dispatch the import holds
 the lifecycle owner write guard over the **entire** source-artifact preflight,
 destination snapshot/conflict check, mutation and readback/verification. A
