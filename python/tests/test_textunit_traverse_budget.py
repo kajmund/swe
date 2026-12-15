@@ -32,6 +32,7 @@ from swe.graph_operation import (
     RunStoreOperationJournal,
 )
 from swe.run_store import MemoryRunStore
+from swe.state_scope import scoped_identity
 from swe.textunit import (
     TextUnitNotFoundError,
     TextUnitOperationTrace,
@@ -278,20 +279,38 @@ def test_textunit_store_uses_host_runtime_budget_and_journal_on_real_traverse(
         assert len(ledger.settled) == 3
         assert all(row["spent_milli"] == 10 for row in ledger.settled)
         assert any("graph_operation" in key for key in host_store.journals)
+        generation = boundary.state_generation
         assert [request.invocation_id for request in policy.reserved] == [
             TextUnitStore.budget_invocation_id(
-                "textunit.materialize.v1", "host-run", "materialize-1"
+                "textunit.materialize.v1",
+                "host-run",
+                "materialize-1",
+                state_generation=generation,
             ),
-            TextUnitStore.budget_invocation_id("textunit.query.v1", "host-run", "query-1"),
-            TextUnitStore.budget_invocation_id("textunit.assess.v1", "host-run", "assess-1"),
+            TextUnitStore.budget_invocation_id(
+                "textunit.query.v1",
+                "host-run",
+                "query-1",
+                state_generation=generation,
+            ),
+            TextUnitStore.budget_invocation_id(
+                "textunit.assess.v1",
+                "host-run",
+                "assess-1",
+                state_generation=generation,
+            ),
         ]
         mapped = await store.map_units(
             ["tu_probe"], run_id="host-run", invocation_id="map-1"
         )
         assert mapped.value.mapping["tu_probe"] == ("tu_probe",)
         assert policy.reserved[-1].name == "graph.map_candidates.v1"
-        assert policy.reserved[-1].invocation_id == TextUnitStore.budget_invocation_id(
-            "graph.map_candidates.v1", "host-run", "map-1"
+        assert policy.reserved[-1].invocation_id == scoped_identity(
+            TextUnitStore.budget_invocation_id(
+                "graph.map_candidates.v1", "host-run", "map-1"
+            ),
+            purpose="graph_operation_budget",
+            state_generation=generation,
         )
         mapped_again = await store.map_units(
             ["tu_probe"], run_id="host-run", invocation_id="map-1"
@@ -555,7 +574,10 @@ def test_failed_settlement_keeps_pending_and_replay_does_not_release(
         assert list(host_store.journals["textunit:graph_operation"]) == events
         assert (await boundary.snapshot()).version == snapshot.version
         invocation_id = TextUnitStore.budget_invocation_id(
-            "textunit.materialize.v1", "failed-settle-run", "materialize-1"
+            "textunit.materialize.v1",
+            "failed-settle-run",
+            "materialize-1",
+            state_generation=store.boundary.state_generation,
         )
         assert host_budget.reservation_for(invocation_id) in host_budget.pending()
         host_budget.reconcile_invocation(invocation_id, release=True)
@@ -914,7 +936,10 @@ def test_runtime_budget_restore_reconciles_pending_textunit_hold_after_crash(
                 invocation_id="materialize-1",
             )
         invocation_id = TextUnitStore.budget_invocation_id(
-            "textunit.materialize.v1", run_id, "materialize-1"
+            "textunit.materialize.v1",
+            run_id,
+            "materialize-1",
+            state_generation=store.boundary.state_generation,
         )
         assert [item.request.invocation_id for item in budget.pending()] == [invocation_id]
 
@@ -1056,7 +1081,10 @@ def test_journal_commit_then_cancel_keeps_hold_pending_and_replay_does_not_relea
         ]
         assert len(op_events) == 1
         expected_id = TextUnitStore.budget_invocation_id(
-            _OPERATION_NAMES[operation], "commit-error-run", "op-1"
+            _OPERATION_NAMES[operation],
+            "commit-error-run",
+            "op-1",
+            state_generation=store.boundary.state_generation,
         )
         assert [item.request.invocation_id for item in host_budget.pending()] == [
             expected_id
@@ -1075,5 +1103,52 @@ def test_journal_commit_then_cancel_keeps_hold_pending_and_replay_does_not_relea
             expected_id
         ]
         assert list(host_store.journals[journal_key]) == journal_before
+
+    asyncio.run(run())
+
+
+def test_new_traverse_adapter_generation_materializes_real_state(
+    traverse_server: TraverseServer,
+) -> None:
+    async def run() -> None:
+        graph_id = _graph_id()
+        host_store = MemoryRunStore()
+        first_boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await first_boundary.open_graph(graph_id)
+        first = TextUnitStore(
+            boundary=first_boundary,
+            graph_id=graph_id,
+            run_store=host_store,
+        )
+        await first.materialize(
+            [_record(quote=RAW)],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="generation-run",
+            invocation_id="materialize-1",
+        )
+        assert [node.node_id for node in (await first_boundary.snapshot()).nodes] == [
+            "tu_probe"
+        ]
+        traverse_server.client.clear(graph_id)
+
+        second_boundary = GraphBoundary(TraverseGraphAdapter(traverse_server.client))
+        await second_boundary.open_graph(graph_id)
+        second = TextUnitStore(
+            boundary=second_boundary,
+            graph_id=graph_id,
+            run_store=host_store,
+        )
+        replayed = await second.materialize(
+            [_record(quote=RAW)],
+            document_length=len(RAW),
+            source_bytes=RAW.encode(),
+            run_id="generation-run",
+            invocation_id="materialize-1",
+        )
+        assert replayed.replayed is False
+        assert [node.node_id for node in (await second_boundary.snapshot()).nodes] == [
+            "tu_probe"
+        ]
 
     asyncio.run(run())

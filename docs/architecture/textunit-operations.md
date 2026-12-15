@@ -256,7 +256,13 @@ Trace checks (run artifact):
   reserve/settle, unit ids / document version + content hash, provider identity
   for assess, result hash, cancellation.
 - Replay returns the recorded result and ordered events; no adapter or provider
-  call.
+  call. Replay is scoped to the execution-state generation exposed by
+  `GraphBoundary.state_generation` (see
+  [execution-state generation scoping](../specs/swe-execution-state-scope.md)):
+  when non-empty, journal keys and budget invocation ids include the generation
+  through `swe.state_scope.scoped_identity`, so a new/lost workspace instance
+  executes a real materialize/query/assess instead of replaying a historical
+  receipt from another instance. Empty generation preserves legacy behaviour.
 
 ## 7. Non-goals
 

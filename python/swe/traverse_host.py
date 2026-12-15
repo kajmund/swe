@@ -741,6 +741,7 @@ class TraverseGraphAdapter:
         *,
         capabilities: GraphCapabilities | None = None,
         name: str = "traverse",
+        state_generation: str | None = None,
     ) -> None:
         self._client = client
         advertised = capabilities or GraphCapabilities(
@@ -760,6 +761,13 @@ class TraverseGraphAdapter:
         self._name = name
         self._graph_id: str | None = None
         self._versions: dict[str, int] = {}
+        if state_generation is None:
+            state_generation = secrets.token_hex(16)
+        if not isinstance(state_generation, str) or not state_generation.strip():
+            raise GraphBoundaryError(
+                "state_generation must be a non-empty string"
+            )
+        self._state_generation = state_generation
 
     @property
     def name(self) -> str:
@@ -778,6 +786,10 @@ class TraverseGraphAdapter:
         return self._graph_id
 
     @property
+    def state_generation(self) -> str:
+        return self._state_generation
+
+    @property
     def version(self) -> int:
         if self._graph_id is None:
             return 0
@@ -790,6 +802,7 @@ class TraverseGraphAdapter:
             graph_id=self._graph_id,
             version=version,
             capabilities=self._capabilities,
+            state_generation=self._state_generation,
         )
 
     async def query_nodes(

@@ -28,6 +28,7 @@ from swe.graph_operation import (
     RunStoreOperationJournal,
 )
 from swe.run_store import MemoryRunStore
+from swe.state_scope import scoped_identity
 
 
 class _MemoryLedger:
@@ -530,16 +531,25 @@ class TextUnitStore:
             raise
 
     @staticmethod
-    def budget_invocation_id(op: str, run_id: str, invocation_id: str) -> str:
+    def budget_invocation_id(
+        op: str, run_id: str, invocation_id: str, *, state_generation: str = ""
+    ) -> str:
         """Stable host-reconciliation id for every TextUnit budget request.
 
         The id is unique per ``(op, run_id, invocation_id)`` within the
-        RuntimeBudget account and stable across retries/resume. It is passed
-        as ``OperationEnvelope.budget_invocation_id``, so it never changes the
+        RuntimeBudget account and stable across retries/resume of the same
+        execution-state generation. When the boundary exposes a non-empty
+        ``state_generation``, the effective id is scoped to it so a new/lost
+        workspace instance reserves under a new identity. It is passed as
+        ``OperationEnvelope.budget_invocation_id``, so it never changes the
         envelope idempotency key or the graph-operation journal/replay key.
         """
 
-        return f"{op}:{run_id}:{invocation_id}"
+        return scoped_identity(
+            f"{op}:{run_id}:{invocation_id}",
+            purpose="textunit_budget",
+            state_generation=state_generation,
+        )
 
     async def map_units(self, unit_ids: Sequence[str], *, run_id: str, invocation_id: str):
         """Use the existing graph.map_candidates.v1 envelope for unit-id mapping."""
@@ -667,11 +677,22 @@ class TextUnitStore:
                 found.append(self._from_node(node))
         return found
 
+    def _state_generation(self) -> str:
+        value = getattr(self.boundary, "state_generation", "")
+        return value if isinstance(value, str) else ""
+
+    def _journal_key(self, run_id: str, invocation_id: str) -> str:
+        return scoped_identity(
+            f"{run_id}:{invocation_id}",
+            purpose="textunit_journal",
+            state_generation=self._state_generation(),
+        )
+
     def _journal_for_ledger(self) -> RunStoreOperationJournal:
         return RunStoreOperationJournal(self._run_store, _LEDGER_RUN_ID, namespace=_LEDGER_NAMESPACE)
 
     async def _saved(self, run_id: str, invocation_id: str, op: str, digest: str) -> dict[str, Any] | None:
-        events = await self._journal_for_ledger().read(f"{run_id}:{invocation_id}")
+        events = await self._journal_for_ledger().read(self._journal_key(run_id, invocation_id))
         if not events:
             return None
         event = events[-1]
@@ -693,7 +714,7 @@ class TextUnitStore:
         trace: TextUnitOperationTrace,
         memory_event: Mapping[str, Any] | None = None,
     ) -> None:
-        await self._journal_for_ledger().append(f"{run_id}:{invocation_id}", {
+        await self._journal_for_ledger().append(self._journal_key(run_id, invocation_id), {
             "op": op,
             "run_id": run_id,
             "invocation_id": invocation_id,
@@ -738,7 +759,12 @@ class TextUnitStore:
     def _reserve(self, run_id: str, invocation_id: str, op: str):
         return self._runtime_budget.reserve(BudgetRequest(
             run_id=run_id,
-            invocation_id=self.budget_invocation_id(op, run_id, invocation_id),
+            invocation_id=self.budget_invocation_id(
+                op,
+                run_id,
+                invocation_id,
+                state_generation=self._state_generation(),
+            ),
             node_id=op,
             kind="textunit",
             name=op,

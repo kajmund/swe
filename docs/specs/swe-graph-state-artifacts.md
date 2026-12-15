@@ -162,6 +162,15 @@ behavior visible and the operation fails closed without retry.
   `auth_scope` exactly, so changed inputs never replay. A new restore
   invocation always reads and verifies the store; a new persist invocation
   always writes through `put_if_absent`.
+- When the open `GraphBoundary` exposes a non-empty
+  `state_generation` (see
+  [execution-state generation scoping](swe-execution-state-scope.md)), the
+  operation journal key and effective budget invocation identity are scoped to
+  that generation with `swe.state_scope.scoped_identity`. A historical
+  receipt from another execution-state instance therefore cannot replay as
+  this instance's restore/persist result; a new generation executes the real
+  operation and writes new journal/budget entries. An empty generation keeps
+  the legacy replay contract above.
 - Budget reserves before dispatch and settlement follows the existing
   `RuntimeBudget` contract, using raw identifier strings. An artifact store or
   stored-artifact failure after `started` records `artifact_store_failed`; an

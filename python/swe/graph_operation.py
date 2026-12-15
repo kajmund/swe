@@ -30,7 +30,10 @@ operation-qualified ``OperationEnvelope.graph_persist_state``,
 Each operation validates inputs, checks authorization and capability, meters a
 host budget, appends a durable mark before the adapter call, records the exact
 result and ordered execution events, and replays a recorded result without
-touching the adapter again.
+touching the adapter again. When the open boundary declares a non-empty
+``state_generation``, journal and budget identities are scoped to that
+execution-state instance (``swe.execution-state-scope.v1``) so a historical
+receipt cannot be reused against a new/lost state instance.
 
 ``graph.similar_text.v1`` is deterministic token-set (Jaccard) similarity over
 a stored node string property.  It is **not** vector search, embedding search,
@@ -108,6 +111,7 @@ from swe.graph_boundary import (
     PropertyFilter,
     UnsupportedCapabilityError,
 )
+from swe.state_scope import scoped_identity
 from swe.graph_state import (
     BACKEND_A1,
     BACKEND_A2,
@@ -3991,6 +3995,7 @@ class OperationResult:
     events: tuple[OperationEvent, ...]
     replayed: bool = False
     budget_spent_milli: int | None = None
+    state_generation: str = ""
     ok: bool = True
 
     @property
@@ -4106,7 +4111,12 @@ class GraphOperationRunner:
                     f"{self._active_run_id!r}",
                     path="run_id",
                 )
-        key = envelope.idempotency_key
+        state_generation = self._boundary.state_generation
+        key = scoped_identity(
+            envelope.idempotency_key,
+            purpose="graph_operation_journal",
+            state_generation=state_generation,
+        )
         recorded = await self._read(key)
         recorded_events = tuple(self._parse_event(event) for event in recorded)
 
@@ -4335,10 +4345,15 @@ class GraphOperationRunner:
                         path="budget.account",
                     )
                 budget_account = envelope.budget.account
+                base_budget_invocation_id = (
+                    envelope.budget_invocation_id or envelope.invocation_id
+                )
                 request = BudgetRequest(
                     run_id=envelope.run_id,
-                    invocation_id=(
-                        envelope.budget_invocation_id or envelope.invocation_id
+                    invocation_id=scoped_identity(
+                        base_budget_invocation_id,
+                        purpose="graph_operation_budget",
+                        state_generation=state_generation,
                     ),
                     node_id=envelope.operation,
                     kind="graph_operation",
@@ -4509,6 +4524,7 @@ class GraphOperationRunner:
                 events=tuple(events),
                 replayed=False,
                 budget_spent_milli=spent,
+                state_generation=state_generation,
             )
             if settlement_error is not None:
                 raise settlement_error
@@ -5574,6 +5590,7 @@ class GraphOperationRunner:
             events=recorded_events,
             replayed=True,
             budget_spent_milli=spent,
+            state_generation=self._boundary.state_generation,
         )
 
 

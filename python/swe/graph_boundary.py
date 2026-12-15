@@ -365,11 +365,26 @@ class Subgraph:
 
 @dataclass(frozen=True, slots=True)
 class GraphSession:
-    """Result of opening a graph."""
+    """Result of opening a graph.
+
+    ``state_generation`` optionally identifies the execution-state instance
+    behind the adapter.  A new generation means a new/lost state instance;
+    SWE operation journals and budgets scope to it.  An empty string keeps the
+    legacy unscoped replay contract.
+    """
 
     graph_id: str
     version: int
     capabilities: GraphCapabilities
+    state_generation: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.state_generation, str):
+            raise GraphBoundaryError("state_generation must be a string")
+        if self.state_generation and not self.state_generation.strip():
+            raise GraphBoundaryError(
+                "state_generation must be a non-empty string or empty"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -606,6 +621,17 @@ class GraphBoundary:
     @property
     def graph_id(self) -> str | None:
         return self._session.graph_id if self._session else None
+
+    @property
+    def state_generation(self) -> str:
+        """Execution-state generation from the session or adapter property."""
+
+        if self._session is not None:
+            return self._session.state_generation
+        value = getattr(self._adapter, "state_generation", "")
+        if not isinstance(value, str):
+            raise GraphBoundaryError("adapter state_generation must be a string")
+        return value
 
     async def open_graph(self, graph_id: str) -> GraphSession:
         try:
@@ -1099,11 +1125,19 @@ class InMemoryGraphAdapter:
         *,
         capabilities: GraphCapabilities | None = None,
         name: str = "memory",
+        state_generation: str = "",
     ) -> None:
+        if not isinstance(state_generation, str):
+            raise GraphBoundaryError("state_generation must be a string")
+        if state_generation and not state_generation.strip():
+            raise GraphBoundaryError(
+                "state_generation must be a non-empty string or empty"
+            )
         self._capabilities = capabilities or GraphCapabilities.full()
         self._name = name
         self._graphs: dict[str, _GraphState] = {}
         self._open_graph: str | None = None
+        self._state_generation = state_generation
         self.provenance_log: list[ProvenanceEnvelope] = []
 
     @property
@@ -1118,11 +1152,20 @@ class InMemoryGraphAdapter:
     def graph_id(self) -> str | None:
         return self._open_graph
 
+    @property
+    def state_generation(self) -> str:
+        return self._state_generation
+
     async def open(self, graph_id: str) -> GraphSession:
         _require_text(graph_id, "graph_id")
         state = self._graphs.setdefault(graph_id, _GraphState())
         self._open_graph = graph_id
-        return GraphSession(graph_id=graph_id, version=state.version, capabilities=self._capabilities)
+        return GraphSession(
+            graph_id=graph_id,
+            version=state.version,
+            capabilities=self._capabilities,
+            state_generation=self._state_generation,
+        )
 
     async def query_nodes(
         self, pattern: NodePattern, *, limit: int = 100, cursor: str | None = None
