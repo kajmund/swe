@@ -46,6 +46,9 @@ from typing import Any, Generic, Literal, Protocol, TypeVar, runtime_checkable
 MAX_LIMIT = 1_000
 MAX_DEPTH = 32
 MAX_DISCOVERED = 10_000
+#: Upper bound on total string payload accepted from a native fulltext search
+#: readback before the operation fails closed.
+MAX_FULLTEXT_READBACK_CHARS = 500_000
 CURSOR_VERSION = 1
 _CURSOR_MAX_LENGTH = 4_096
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -61,7 +64,9 @@ _CAPABILITY_FIELDS = (
     "restore",
     "private_run_backend",
     "publish_records",
+    "fulltext_index",
 )
+_INDEX_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FILTER_OPS = frozenset(
     {"eq", "ne", "in", "nin", "contains", "exists", "prefix", "suffix", "gt", "gte", "lt", "lte"}
 )
@@ -90,6 +95,10 @@ class GraphLimitError(GraphBoundaryError):
         self.field_name = field_name
         self.value = value
         self.maximum = maximum
+
+
+class GraphFulltextReadbackError(GraphBoundaryError):
+    """Native fulltext readback exceeded the bounded payload size."""
 
 
 class GraphCursorError(GraphBoundaryError):
@@ -146,6 +155,7 @@ class GraphCapabilities:
     restore: bool = False
     private_run_backend: bool = False
     publish_records: bool = False
+    fulltext_index: bool = False
 
     def supports(self, capability: str) -> bool:
         if capability not in _CAPABILITY_FIELDS:
@@ -160,12 +170,14 @@ class GraphCapabilities:
         the generic full descriptor; only a grant-bound managed backend
         advertises it.  ``publish_records`` is implemented by the reference
         in-memory adapter and by host bindings that provide the atomic
-        backend-transaction contract.
+        backend-transaction contract.  ``fulltext_index`` is a native backend
+        index capability; the reference in-memory adapter does not implement a
+        search engine and never claims it.
         """
 
         return cls(
             **{
-                name: name != "private_run_backend"
+                name: name not in {"private_run_backend", "fulltext_index"}
                 for name in _CAPABILITY_FIELDS
             }
         )
@@ -175,6 +187,16 @@ class GraphCapabilities:
         """Query and traversal without mutation or snapshots."""
 
         return cls(query=True, traverse=True, paths=True, subgraph=True, pagination=True)
+
+
+def _payload_chars(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, Mapping):
+        return sum(len(str(key)) + _payload_chars(item) for key, item in value.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return sum(_payload_chars(item) for item in value)
+    return 0
 
 
 def require_capability(adapter: GraphAdapter, capability: str) -> None:
@@ -545,6 +567,83 @@ class PublishRecordsReceipt:
                     f"{field_name} must be a non-negative integer",
                     cause="publish_readback_mismatch",
                 )
+
+
+@dataclass(frozen=True, slots=True)
+class FulltextIndexSpec:
+    """Native fulltext index definition requested from a backend adapter."""
+
+    index_name: str
+    label: str
+    property: str
+    analyzer: str
+
+    def __post_init__(self) -> None:
+        for field_name in ("index_name", "label", "property", "analyzer"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise GraphBoundaryError(f"{field_name} must be a non-empty string")
+            if not _INDEX_IDENTIFIER_RE.fullmatch(value):
+                raise GraphBoundaryError(
+                    f"{field_name}={value!r} must match [A-Za-z_][A-Za-z0-9_]*"
+                )
+
+
+@dataclass(frozen=True, slots=True)
+class FulltextIndexInfo:
+    """Observed native fulltext index definition reported by a backend."""
+
+    index_name: str
+    label: str
+    property: str
+    index_type: str = "FULLTEXT"
+
+    def __post_init__(self) -> None:
+        for field_name in ("index_name", "label", "property"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise GraphBoundaryError(f"{field_name} must be a non-empty string")
+            if not _INDEX_IDENTIFIER_RE.fullmatch(value):
+                raise GraphBoundaryError(
+                    f"{field_name}={value!r} must match [A-Za-z_][A-Za-z0-9_]*"
+                )
+        if not isinstance(self.index_type, str) or not self.index_type.strip():
+            raise GraphBoundaryError("index_type must be a non-empty string")
+
+
+@dataclass(frozen=True, slots=True)
+class FulltextHit:
+    """One native fulltext hit: node identity, score and raw properties."""
+
+    node_id: str
+    graph_id: str
+    score: float
+    properties: Mapping[str, Any] = field(default_factory=dict)
+    labels: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.node_id, str) or not self.node_id.strip():
+            raise GraphBoundaryError("fulltext hit node_id must be a non-empty string")
+        if not isinstance(self.graph_id, str) or not self.graph_id.strip():
+            raise GraphBoundaryError("fulltext hit graph_id must be a non-empty string")
+        if (
+            isinstance(self.score, bool)
+            or not isinstance(self.score, (int, float))
+            or not math.isfinite(self.score)
+        ):
+            raise GraphBoundaryError("fulltext hit score must be a finite number")
+        object.__setattr__(self, "score", float(self.score))
+        object.__setattr__(self, "properties", _freeze_mapping(self.properties))
+        raw_labels = self.labels
+        if isinstance(raw_labels, (str, bytes)):
+            raise GraphBoundaryError("fulltext hit labels must be a sequence")
+        labels = tuple(raw_labels)
+        for label in labels:
+            if not isinstance(label, str) or not label.strip():
+                raise GraphBoundaryError(
+                    "fulltext hit labels must be non-empty strings"
+                )
+        object.__setattr__(self, "labels", labels)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1248,6 +1347,188 @@ class GraphBoundary:
                     "reused_edges": receipt.reused_edge_count,
                 },
             )
+
+    async def inspect_fulltext_index(
+        self, index_name: str
+    ) -> FulltextIndexInfo | None:
+        """Read one native fulltext index definition, or ``None`` if absent."""
+
+        if not isinstance(index_name, str) or not _INDEX_IDENTIFIER_RE.fullmatch(
+            index_name
+        ):
+            raise GraphBoundaryError("index_name must be an identifier")
+        if self.graph_id is None:
+            raise GraphBoundaryError("no graph is open")
+
+        async def call() -> FulltextIndexInfo | None:
+            require_capability(self._adapter, "fulltext_index")
+            method = getattr(self._adapter, "inspect_fulltext_index", None)
+            if not callable(method):
+                raise UnsupportedCapabilityError(
+                    "fulltext_index", adapter=self._adapter.name
+                )
+            info = await method(index_name)
+            if info is not None and not isinstance(info, FulltextIndexInfo):
+                raise GraphBoundaryError(
+                    "adapter returned an invalid fulltext index descriptor"
+                )
+            return info
+
+        return await self._call(
+            "query",
+            "inspect_fulltext_index",
+            "fulltext_index",
+            call,
+            metadata={"index_name": index_name},
+            result_metadata=lambda info: {
+                "present": info is not None,
+                "index_type": info.index_type if info is not None else None,
+            },
+        )
+
+    async def create_fulltext_index(
+        self, spec: FulltextIndexSpec
+    ) -> FulltextIndexInfo:
+        """Create one native fulltext index and verify its bound definition."""
+
+        if not isinstance(spec, FulltextIndexSpec):
+            raise GraphBoundaryError("spec must be a FulltextIndexSpec")
+        if self.graph_id is None:
+            raise GraphBoundaryError("no graph is open")
+        async with self._private_write_guard_if_supported():
+
+            async def call() -> FulltextIndexInfo:
+                require_capability(self._adapter, "fulltext_index")
+                method = getattr(self._adapter, "create_fulltext_index", None)
+                if not callable(method):
+                    raise UnsupportedCapabilityError(
+                        "fulltext_index", adapter=self._adapter.name
+                    )
+                info = await method(spec)
+                if not isinstance(info, FulltextIndexInfo):
+                    raise GraphBoundaryError(
+                        "adapter returned an invalid fulltext index descriptor"
+                    )
+                if (
+                    info.index_name != spec.index_name
+                    or info.label != spec.label
+                    or info.property != spec.property
+                    or info.index_type != "FULLTEXT"
+                ):
+                    raise GraphBoundaryError(
+                        "created fulltext index does not match the declared definition"
+                    )
+                return info
+
+            return await self._call(
+                "mutation",
+                "create_fulltext_index",
+                "fulltext_index",
+                call,
+                metadata={
+                    "index_name": spec.index_name,
+                    "label": spec.label,
+                    "property": spec.property,
+                    "analyzer": spec.analyzer,
+                },
+                result_metadata=lambda info: {"index_type": info.index_type},
+            )
+
+    async def drop_fulltext_index(self, index_name: str) -> None:
+        """Drop one native fulltext index and verify it is gone."""
+
+        if not isinstance(index_name, str) or not _INDEX_IDENTIFIER_RE.fullmatch(
+            index_name
+        ):
+            raise GraphBoundaryError("index_name must be an identifier")
+        if self.graph_id is None:
+            raise GraphBoundaryError("no graph is open")
+        async with self._private_write_guard_if_supported():
+
+            async def call() -> None:
+                require_capability(self._adapter, "fulltext_index")
+                method = getattr(self._adapter, "drop_fulltext_index", None)
+                if not callable(method):
+                    raise UnsupportedCapabilityError(
+                        "fulltext_index", adapter=self._adapter.name
+                    )
+                await method(index_name)
+                inspect = getattr(self._adapter, "inspect_fulltext_index", None)
+                if not callable(inspect):
+                    raise UnsupportedCapabilityError(
+                        "fulltext_index", adapter=self._adapter.name
+                    )
+                remaining = await inspect(index_name)
+                if remaining is not None:
+                    raise GraphBoundaryError(
+                        "native fulltext index still exists after drop"
+                    )
+
+            return await self._call(
+                "mutation",
+                "drop_fulltext_index",
+                "fulltext_index",
+                call,
+                metadata={"index_name": index_name},
+            )
+
+    async def search_fulltext_index(
+        self,
+        index_name: str,
+        query: str,
+        *,
+        limit: int = 100,
+    ) -> tuple[FulltextHit, ...]:
+        """Run one bounded native fulltext query; no post-filter or ranking."""
+
+        if not isinstance(index_name, str) or not _INDEX_IDENTIFIER_RE.fullmatch(
+            index_name
+        ):
+            raise GraphBoundaryError("index_name must be an identifier")
+        if not isinstance(query, str) or not query.strip():
+            raise GraphBoundaryError("query must be a non-empty string")
+        self._check_limit(limit)
+        if self.graph_id is None:
+            raise GraphBoundaryError("no graph is open")
+
+        async def call() -> tuple[FulltextHit, ...]:
+            require_capability(self._adapter, "fulltext_index")
+            method = getattr(self._adapter, "search_fulltext_index", None)
+            if not callable(method):
+                raise UnsupportedCapabilityError(
+                    "fulltext_index", adapter=self._adapter.name
+                )
+            hits = await method(index_name, query, limit=limit)
+            if isinstance(hits, (str, bytes, Mapping)) or not isinstance(
+                hits, Sequence
+            ):
+                raise GraphBoundaryError(
+                    "adapter returned a non-sequence fulltext hit list"
+                )
+            result = tuple(hits)
+            if len(result) > limit:
+                raise GraphBoundaryError(
+                    "adapter returned more fulltext hits than the requested limit"
+                )
+            for hit in result:
+                if not isinstance(hit, FulltextHit):
+                    raise GraphBoundaryError(
+                        "adapter returned an invalid fulltext hit"
+                    )
+            if sum(_payload_chars(hit.properties) for hit in result) > MAX_FULLTEXT_READBACK_CHARS:
+                raise GraphFulltextReadbackError(
+                    "fulltext search readback exceeds the bounded payload size"
+                )
+            return result
+
+        return await self._call(
+            "query",
+            "search_fulltext_index",
+            "fulltext_index",
+            call,
+            metadata={"index_name": index_name, "limit": limit},
+            result_metadata=lambda hits: {"returned": len(hits)},
+        )
 
     async def mutate(
         self,

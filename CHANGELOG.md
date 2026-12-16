@@ -4,6 +4,27 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- Add generic native BM25 fulltext index operations
+  `graph.index_ensure.v1`, `graph.index_write.v1` and
+  `graph.index_search.v1` over `GraphBoundary`/`GraphOperationRunner`
+  (journal, budget, replay, lossless identity). Each scoped index is
+  partitioned by a deterministic internal scope label derived from graph,
+  scope, source version/hash, analyzer and property so native top-k is
+  computed before any scope check (no post-filter trap). Inputs/outputs bind
+  index definition/generation, searchable text, source version and
+  raw-byte locator/hash; explicit metadata/text/batch/readback bounds; hits
+  are bounded metadata-only (no text/snippet) with explicit
+  `bounded`/`truncated`/`empty_result_proves_absence=false` limitations;
+  changed/missing binding fields or node identity, non-UTF-8 input, wrong
+  version/scope/index and missing or differently defined native indexes fail
+  closed; lossless v2 graph state restore preserves bindings, rebuild persists
+  the generation bump before DDL so interrupted rebuilds cannot accept the old
+  generation. Adds the `fulltext_index` adapter capability (Traverse 0.9.2
+  binding; excluded from `GraphCapabilities.full()` so the in-memory adapter
+  never claims a search engine), validates identifiers/limits and holds the
+  owner-write guard in mutating native index methods, and creates new Traverse
+  nodes with labels at creation so native fulltext indexes observe them. Spec:
+  `docs/specs/swe-graph-bm25-index.md`.
 - `graph.read.v1` no longer requires the `subgraph` capability: node records
   are looked up with `query_nodes` and a new `NodePattern.ids` inclusion
   filter, so the operation runs on the Traverse host adapter (query, mutate,
