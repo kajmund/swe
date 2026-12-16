@@ -42,6 +42,17 @@ conflicts with existing destination records before mutation, and returns a
 bounded result with counts and the full-destination projection digest. It has
 no artifact-store dependency and never publishes permanent knowledge.
 
+``graph.index_ensure.v1``, ``graph.index_write.v1`` and
+``graph.index_search.v1`` expose a backend-native BM25 fulltext index and
+search (see ``docs/specs/swe-graph-bm25-index.md``). Each scoped index is
+partitioned by a deterministic internal scope label derived from graph, scope,
+source version/hash, analyzer and property, so native top-k is computed only
+over in-scope documents (scope before top-k, never post-filtered). The
+operations require a ``fulltext_index`` capability, use the existing
+envelope/journal/budget/replay contract, bind searchable text to source/version
+locator/hash identity, and return bounded metadata-only hits. SWE adds no
+search engine, ranking heuristic, vector or hybrid mode.
+
 Constructor names are kept unambiguous by owner decision F2.  The landed
 family's names from ``5b959d12``/``46ec527`` -- ``OperationEnvelope.persist_state``,
 ``restore_state`` and ``merge_collections`` -- remain aliases of the landed
@@ -119,12 +130,16 @@ from swe.budget import (
 )
 from swe.canonicalize import canonical_json_bytes, canonicalize, sha256_hex
 from swe.graph_boundary import (
+    MAX_FULLTEXT_READBACK_CHARS,
     MAX_LIMIT,
     EdgePattern,
     EdgeRecord,
+    FulltextIndexInfo,
+    FulltextIndexSpec,
     GraphBoundary,
     GraphBoundaryError,
     GraphCapabilities,
+    GraphFulltextReadbackError,
     GraphMutation,
     GraphMutationConflictError,
     GraphPublishConflictError,
@@ -227,6 +242,92 @@ MAX_READ_DEPTH = 5
 MAX_READ_STARTS = 100
 #: Edge directions ``graph.read.v1`` can expand along.
 READ_DIRECTIONS = ("out", "in", "both")
+INDEX_ENSURE_OPERATION_NAME = "graph.index_ensure"
+INDEX_ENSURE_OPERATION_VERSION = 1
+INDEX_ENSURE_OPERATION_ID = "graph.index_ensure.v1"
+INDEX_WRITE_OPERATION_NAME = "graph.index_write"
+INDEX_WRITE_OPERATION_VERSION = 1
+INDEX_WRITE_OPERATION_ID = "graph.index_write.v1"
+INDEX_SEARCH_OPERATION_NAME = "graph.index_search"
+INDEX_SEARCH_OPERATION_VERSION = 1
+INDEX_SEARCH_OPERATION_ID = "graph.index_search.v1"
+#: Versioned native BM25 index definition parameters.
+INDEX_DEFINITION_FORMAT = "swe.bm25_index"
+INDEX_DEFINITION_VERSION = 1
+INDEX_DOCUMENT_PROPERTY = "searchable_text"
+INDEX_DESCRIPTOR_KIND = "SweGraphIndex"
+#: Analyzer vocabulary of the pinned native Traverse 0.9.2 binding.
+INDEX_ANALYZERS = ("standard", "simple", "english", "keyword", "whitespace")
+#: Bounded search/document inputs and metadata.
+MAX_INDEX_DOCUMENTS = 1000
+MAX_INDEX_TEXT_CHARS = 100_000
+MAX_INDEX_BATCH_TEXT_CHARS = 1_000_000
+MAX_INDEX_QUERY_CHARS = 10_000
+MAX_INDEX_SEARCH_LIMIT = 100
+MAX_INDEX_GRAPH_ID_CHARS = 1_024
+MAX_INDEX_SCOPE_CHARS = 256
+MAX_INDEX_RECORD_ID_CHARS = 256
+MAX_INDEX_SOURCE_URI_CHARS = 2_048
+MAX_INDEX_DOCUMENT_VERSION_CHARS = 256
+MAX_INDEX_RAW_LOCATOR_CHARS = 128
+_INDEX_DOCUMENT_FIELDS = frozenset(
+    {
+        "record_id",
+        "text",
+        "source_uri",
+        "document_version",
+        "content_sha256",
+        "raw_locator",
+        "raw_text_sha256",
+        "text_sha256",
+    }
+)
+_INDEX_STORED_DOCUMENT_FIELDS = frozenset(
+    (_INDEX_DOCUMENT_FIELDS - {"text"})
+    | {INDEX_DOCUMENT_PROPERTY, "index_definition_digest"}
+)
+_INDEX_STORED_FIELD_BOUNDS = {
+    "record_id": MAX_INDEX_RECORD_ID_CHARS,
+    INDEX_DOCUMENT_PROPERTY: MAX_INDEX_TEXT_CHARS,
+    "source_uri": MAX_INDEX_SOURCE_URI_CHARS,
+    "document_version": MAX_INDEX_DOCUMENT_VERSION_CHARS,
+    "raw_locator": MAX_INDEX_RAW_LOCATOR_CHARS,
+    "content_sha256": 64,
+    "raw_text_sha256": 64,
+    "text_sha256": 64,
+    "index_definition_digest": 64,
+}
+_INDEX_DESCRIPTOR_FIELDS = frozenset(
+    {
+        "format",
+        "definition_version",
+        "graph_id",
+        "scope",
+        "source_uri",
+        "document_version",
+        "content_sha256",
+        "analyzer",
+        "property",
+        "definition_digest",
+        "index_name",
+        "scope_label",
+        "generation",
+    }
+)
+_INDEX_ENSURE_INPUT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "scope",
+        "source_uri",
+        "document_version",
+        "content_sha256",
+        "analyzer",
+    }
+)
+_INDEX_ENSURE_REQUIRED_FIELDS = frozenset(
+    {"graph_id", "scope", "source_uri", "document_version", "content_sha256"}
+)
+_CHARS_LOCATOR_RE = re.compile(r"^chars:(\d+)-(\d+)$")
 _IMPLEMENTED_VERSIONS = {
     OPERATION_NAME: OPERATION_VERSION,
     SIMILAR_OPERATION_NAME: SIMILAR_OPERATION_VERSION,
@@ -245,6 +346,9 @@ _IMPLEMENTED_VERSIONS = {
     PUBLISH_RECORDS_OPERATION_NAME: PUBLISH_RECORDS_OPERATION_VERSION,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
     READ_OPERATION_NAME: READ_OPERATION_VERSION,
+    INDEX_ENSURE_OPERATION_NAME: INDEX_ENSURE_OPERATION_VERSION,
+    INDEX_WRITE_OPERATION_NAME: INDEX_WRITE_OPERATION_VERSION,
+    INDEX_SEARCH_OPERATION_NAME: INDEX_SEARCH_OPERATION_VERSION,
 }
 #: Public operation id per registered operation name.  ``graph.similar_text.v2``
 #: already carries its version in the name, so the generic ``<name>.v<version>``
@@ -267,6 +371,9 @@ _OPERATION_IDS = {
     PUBLISH_RECORDS_OPERATION_NAME: PUBLISH_RECORDS_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_NAME: READ_OPERATION_ID,
+    INDEX_ENSURE_OPERATION_NAME: INDEX_ENSURE_OPERATION_ID,
+    INDEX_WRITE_OPERATION_NAME: INDEX_WRITE_OPERATION_ID,
+    INDEX_SEARCH_OPERATION_NAME: INDEX_SEARCH_OPERATION_ID,
 }
 _STATE_OPERATIONS = frozenset(
     {PERSIST_OPERATION_NAME, RESTORE_OPERATION_NAME, MERGE_OPERATION_NAME}
@@ -283,6 +390,9 @@ _CAPABILITY_STATE_OPERATION_NAMES = frozenset(
         APPLY_RECORDS_OPERATION_NAME,
         PUBLISH_RECORDS_OPERATION_NAME,
         MERGE_COLLECTIONS_OPERATION_NAME,
+        INDEX_ENSURE_OPERATION_NAME,
+        INDEX_WRITE_OPERATION_NAME,
+        INDEX_SEARCH_OPERATION_NAME,
     }
 )
 _CAPABILITY_STATE_OPERATION_IDS = frozenset(
@@ -316,6 +426,9 @@ _V2_LOSSLESS_IDENTITY_OPERATIONS = frozenset(
         IMPORT_STATE_V2_OPERATION_NAME,
         APPLY_RECORDS_OPERATION_NAME,
         PUBLISH_RECORDS_OPERATION_NAME,
+        INDEX_ENSURE_OPERATION_NAME,
+        INDEX_WRITE_OPERATION_NAME,
+        INDEX_SEARCH_OPERATION_NAME,
     }
 )
 
@@ -339,6 +452,9 @@ SUPPORTED_OPERATION_IDS = (
     PUBLISH_RECORDS_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_ID,
+    INDEX_ENSURE_OPERATION_ID,
+    INDEX_WRITE_OPERATION_ID,
+    INDEX_SEARCH_OPERATION_ID,
 )
 
 #: Versioned state-envelope format carried by persist/restore/merge artifacts.
@@ -692,6 +808,46 @@ class OperationApplyMutationError(OperationAdapterError):
         *,
         path: str = "adapter",
         cause: str = "apply_mutation_failed",
+    ) -> None:
+        super().__init__(message, path=path, cause=cause)
+
+
+class OperationIndexConflictError(OperationInputError):
+    """An index scope/document conflicts with an existing bound definition."""
+
+    def __init__(self, message: str, *, path: str = "index") -> None:
+        GraphOperationError.__init__(
+            self, message, kind="index_conflict", path=path
+        )
+
+
+class OperationIndexMismatchError(GraphOperationError):
+    """Missing or mismatched scope/index/version/generation binding."""
+
+    def __init__(self, message: str, *, path: str = "index") -> None:
+        super().__init__(message, kind="index_mismatch", path=path)
+
+
+class OperationIndexIntegrityError(GraphOperationError):
+    """A descriptor or stored searchable document failed binding checks."""
+
+    def __init__(self, message: str, *, path: str = "index") -> None:
+        super().__init__(message, kind="index_integrity", path=path)
+
+
+class OperationIndexMutationError(OperationAdapterError):
+    """Index DDL/mutation/readback failed after a possible backend change.
+
+    No rollback is claimed; the runner records no result marker and leaves the
+    budget hold pending for host reconciliation.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str = "adapter",
+        cause: str = "index_mutation_failed",
     ) -> None:
         super().__init__(message, path=path, cause=cause)
 
@@ -2026,6 +2182,1022 @@ class ApplyRecordsResult:
         )
 
 
+def _require_utf8_text(
+    value: object, field_name: str, max_chars: int | None = None
+) -> str:
+    text = _require_text(value, field_name)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise OperationInputError(
+            f"{field_name} must be valid UTF-8 text", path=field_name
+        ) from exc
+    if max_chars is not None and len(text) > max_chars:
+        raise OperationInputError(
+            f"{field_name} exceeds {max_chars} characters", path=field_name
+        )
+    return text
+
+
+def _require_index_analyzer(value: object, field_name: str = "analyzer") -> str:
+    text = _require_text(value, field_name)
+    if text not in INDEX_ANALYZERS:
+        raise OperationInputError(
+            f"{field_name} must be one of {list(INDEX_ANALYZERS)}", path=field_name
+        )
+    return text
+
+
+def _require_locator(value: object, field_name: str = "raw_locator") -> str:
+    text = _require_utf8_text(value, field_name, MAX_INDEX_RAW_LOCATOR_CHARS)
+    match = _CHARS_LOCATOR_RE.fullmatch(text)
+    if match is None:
+        raise OperationInputError(
+            f"{field_name} must be chars:START-END", path=field_name
+        )
+    start, end = int(match.group(1)), int(match.group(2))
+    if start < 0 or end <= start:
+        raise OperationInputError(
+            f"{field_name} must be a non-empty forward span", path=field_name
+        )
+    return text
+
+
+def _index_definition(
+    *,
+    graph_id: str,
+    scope: str,
+    source_uri: str,
+    document_version: str,
+    content_sha256: str,
+    analyzer: str,
+) -> dict[str, Any]:
+    return {
+        "format": INDEX_DEFINITION_FORMAT,
+        "definition_version": INDEX_DEFINITION_VERSION,
+        "graph_id": graph_id,
+        "scope": scope,
+        "source_uri": source_uri,
+        "document_version": document_version,
+        "content_sha256": content_sha256,
+        "analyzer": analyzer,
+        "property": INDEX_DOCUMENT_PROPERTY,
+    }
+
+
+def _index_definition_digest(definition: Mapping[str, Any]) -> str:
+    return _lossless_sha256_hex(definition, field_name="index_definition")
+
+
+def _index_derived_names(definition_digest: str) -> tuple[str, str]:
+    return (
+        f"swe_fts_{definition_digest}",
+        f"SweFts_{definition_digest}",
+    )
+
+
+def _index_meta_node_id(graph_id: str, scope: str) -> str:
+    return "swe_idx_meta_" + _lossless_sha256_hex(
+        {"kind": "meta", "graph_id": graph_id, "scope": scope},
+        field_name="index_meta",
+    )
+
+
+def _index_descriptor_properties(
+    *,
+    definition: Mapping[str, Any],
+    definition_digest: str,
+    generation: int,
+) -> dict[str, Any]:
+    index_name, scope_label = _index_derived_names(definition_digest)
+    return {
+        "format": INDEX_DEFINITION_FORMAT,
+        "definition_version": INDEX_DEFINITION_VERSION,
+        "graph_id": definition["graph_id"],
+        "scope": definition["scope"],
+        "source_uri": definition["source_uri"],
+        "document_version": definition["document_version"],
+        "content_sha256": definition["content_sha256"],
+        "analyzer": definition["analyzer"],
+        "property": INDEX_DOCUMENT_PROPERTY,
+        "definition_digest": definition_digest,
+        "index_name": index_name,
+        "scope_label": scope_label,
+        "generation": generation,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class IndexEnsureInputs:
+    """Inputs for ``graph.index_ensure.v1``: one scoped source-version BM25 index."""
+
+    graph_id: str
+    scope: str
+    source_uri: str
+    document_version: str
+    content_sha256: str
+    analyzer: str = "standard"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "graph_id",
+            _require_utf8_text(
+                self.graph_id, "graph_id", MAX_INDEX_GRAPH_ID_CHARS
+            ),
+        )
+        object.__setattr__(
+            self, "scope", _require_utf8_text(self.scope, "scope", MAX_INDEX_SCOPE_CHARS)
+        )
+        object.__setattr__(
+            self,
+            "source_uri",
+            _require_utf8_text(
+                self.source_uri, "source_uri", MAX_INDEX_SOURCE_URI_CHARS
+            ),
+        )
+        object.__setattr__(
+            self,
+            "document_version",
+            _require_utf8_text(
+                self.document_version,
+                "document_version",
+                MAX_INDEX_DOCUMENT_VERSION_CHARS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "content_sha256",
+            _require_digest(self.content_sha256, "content_sha256"),
+        )
+        object.__setattr__(
+            self,
+            "analyzer",
+            _require_index_analyzer(self.analyzer, "analyzer"),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "scope": self.scope,
+            "source_uri": self.source_uri,
+            "document_version": self.document_version,
+            "content_sha256": self.content_sha256,
+            "analyzer": self.analyzer,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> IndexEnsureInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _INDEX_ENSURE_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = _INDEX_ENSURE_REQUIRED_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            scope=value["scope"],  # type: ignore[arg-type]
+            source_uri=value["source_uri"],  # type: ignore[arg-type]
+            document_version=value["document_version"],  # type: ignore[arg-type]
+            content_sha256=value["content_sha256"],  # type: ignore[arg-type]
+            analyzer=value.get("analyzer", "standard"),  # type: ignore[arg-type]
+        )
+
+
+_INDEX_ENSURE_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "scope",
+        "source_uri",
+        "document_version",
+        "content_sha256",
+        "analyzer",
+        "property",
+        "index_name",
+        "scope_label",
+        "definition_version",
+        "definition_digest",
+        "generation",
+        "status",
+    }
+)
+_INDEX_ENSURE_STATUSES = frozenset({"created", "existing", "rebuilt"})
+
+
+@dataclass(frozen=True, slots=True)
+class IndexEnsureResult:
+    """Bounded receipt of one scoped native BM25 index ensure."""
+
+    graph_id: str
+    scope: str
+    source_uri: str
+    document_version: str
+    content_sha256: str
+    analyzer: str
+    property: str
+    index_name: str
+    scope_label: str
+    definition_version: int
+    definition_digest: str
+    generation: int
+    status: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "graph_id",
+            _require_utf8_text(
+                self.graph_id, "graph_id", MAX_INDEX_GRAPH_ID_CHARS
+            ),
+        )
+        object.__setattr__(
+            self, "scope", _require_utf8_text(self.scope, "scope", MAX_INDEX_SCOPE_CHARS)
+        )
+        object.__setattr__(
+            self,
+            "source_uri",
+            _require_utf8_text(
+                self.source_uri, "source_uri", MAX_INDEX_SOURCE_URI_CHARS
+            ),
+        )
+        object.__setattr__(
+            self,
+            "document_version",
+            _require_utf8_text(
+                self.document_version,
+                "document_version",
+                MAX_INDEX_DOCUMENT_VERSION_CHARS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "content_sha256",
+            _require_digest(self.content_sha256, "content_sha256"),
+        )
+        object.__setattr__(
+            self, "analyzer", _require_index_analyzer(self.analyzer, "analyzer")
+        )
+        if self.property != INDEX_DOCUMENT_PROPERTY:
+            raise OperationInputError(
+                f"property must be {INDEX_DOCUMENT_PROPERTY!r}", path="property"
+            )
+        for field_name in ("index_name", "scope_label"):
+            text = _require_text(getattr(self, field_name), field_name)
+            if not re.fullmatch(r"^[A-Za-z_][A-Za-z0-9_]*$", text):
+                raise OperationInputError(
+                    f"{field_name} must be an identifier", path=field_name
+                )
+        if self.definition_version != INDEX_DEFINITION_VERSION:
+            raise OperationInputError(
+                f"definition_version must be {INDEX_DEFINITION_VERSION}",
+                path="definition_version",
+            )
+        object.__setattr__(
+            self,
+            "definition_digest",
+            _require_digest(self.definition_digest, "definition_digest"),
+        )
+        _require_int(self.generation, "generation", minimum=1)
+        if self.status not in _INDEX_ENSURE_STATUSES:
+            raise OperationInputError(
+                f"status must be one of {sorted(_INDEX_ENSURE_STATUSES)}",
+                path="status",
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "scope": self.scope,
+            "source_uri": self.source_uri,
+            "document_version": self.document_version,
+            "content_sha256": self.content_sha256,
+            "analyzer": self.analyzer,
+            "property": self.property,
+            "index_name": self.index_name,
+            "scope_label": self.scope_label,
+            "definition_version": self.definition_version,
+            "definition_digest": self.definition_digest,
+            "generation": self.generation,
+            "status": self.status,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> IndexEnsureResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - _INDEX_ENSURE_RESULT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = _INDEX_ENSURE_RESULT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        return cls(
+            **{
+                field_name: value[field_name]
+                for field_name in _INDEX_ENSURE_RESULT_FIELDS
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IndexDocument:
+    """One bound searchable document for ``graph.index_write.v1``."""
+
+    record_id: str
+    text: str
+    source_uri: str
+    document_version: str
+    content_sha256: str
+    raw_locator: str
+    raw_text_sha256: str
+    text_sha256: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "record_id",
+            _require_utf8_text(
+                self.record_id, "record_id", MAX_INDEX_RECORD_ID_CHARS
+            ),
+        )
+        text = _require_utf8_text(self.text, "text", MAX_INDEX_TEXT_CHARS)
+        object.__setattr__(self, "text", text)
+        object.__setattr__(
+            self,
+            "source_uri",
+            _require_utf8_text(
+                self.source_uri, "source_uri", MAX_INDEX_SOURCE_URI_CHARS
+            ),
+        )
+        object.__setattr__(
+            self,
+            "document_version",
+            _require_utf8_text(
+                self.document_version,
+                "document_version",
+                MAX_INDEX_DOCUMENT_VERSION_CHARS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "content_sha256",
+            _require_digest(self.content_sha256, "content_sha256"),
+        )
+        object.__setattr__(
+            self, "raw_locator", _require_locator(self.raw_locator, "raw_locator")
+        )
+        object.__setattr__(
+            self,
+            "raw_text_sha256",
+            _require_digest(self.raw_text_sha256, "raw_text_sha256"),
+        )
+        object.__setattr__(
+            self, "text_sha256", _require_digest(self.text_sha256, "text_sha256")
+        )
+        actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if actual != self.text_sha256:
+            raise OperationInputError(
+                "text does not match bound text_sha256", path="text_sha256"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "record_id": self.record_id,
+            "text": self.text,
+            "source_uri": self.source_uri,
+            "document_version": self.document_version,
+            "content_sha256": self.content_sha256,
+            "raw_locator": self.raw_locator,
+            "raw_text_sha256": self.raw_text_sha256,
+            "text_sha256": self.text_sha256,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> IndexDocument:
+        if isinstance(value, IndexDocument):
+            return value
+        if not isinstance(value, Mapping) or set(value) != _INDEX_DOCUMENT_FIELDS:
+            raise OperationInputError(
+                f"a document must have exactly {sorted(_INDEX_DOCUMENT_FIELDS)}",
+                path="documents",
+            )
+        return cls(
+            **{field_name: value[field_name] for field_name in _INDEX_DOCUMENT_FIELDS}
+        )
+
+
+_INDEX_WRITE_INPUT_FIELDS = frozenset(
+    {"graph_id", "scope", "definition_digest", "generation", "documents"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexWriteInputs:
+    """Inputs for ``graph.index_write.v1``: one bound append-only document batch."""
+
+    graph_id: str
+    scope: str
+    definition_digest: str
+    generation: int
+    documents: tuple[IndexDocument, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "graph_id",
+            _require_utf8_text(
+                self.graph_id, "graph_id", MAX_INDEX_GRAPH_ID_CHARS
+            ),
+        )
+        object.__setattr__(
+            self, "scope", _require_utf8_text(self.scope, "scope", MAX_INDEX_SCOPE_CHARS)
+        )
+        object.__setattr__(
+            self,
+            "definition_digest",
+            _require_digest(self.definition_digest, "definition_digest"),
+        )
+        _require_int(self.generation, "generation", minimum=1)
+        raw = self.documents
+        if isinstance(raw, (str, bytes, Mapping)) or not isinstance(raw, Sequence):
+            raise OperationInputError("documents must be a sequence", path="documents")
+        if not raw:
+            raise OperationInputError(
+                "at least one document is required", path="documents"
+            )
+        if len(raw) > MAX_INDEX_DOCUMENTS:
+            raise OperationInputError(
+                f"documents exceed {MAX_INDEX_DOCUMENTS} per batch",
+                path="documents",
+            )
+        documents: list[IndexDocument] = []
+        seen: set[str] = set()
+        for item in raw:
+            document = IndexDocument.from_json(item)
+            if document.record_id in seen:
+                raise OperationInputError(
+                    f"duplicate record_id {document.record_id!r}", path="documents"
+                )
+            seen.add(document.record_id)
+            documents.append(document)
+        if sum(len(document.text) for document in documents) > MAX_INDEX_BATCH_TEXT_CHARS:
+            raise OperationInputError(
+                f"documents total text exceeds {MAX_INDEX_BATCH_TEXT_CHARS} characters",
+                path="documents",
+            )
+        object.__setattr__(self, "documents", tuple(documents))
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "scope": self.scope,
+            "definition_digest": self.definition_digest,
+            "generation": self.generation,
+            "documents": [document.to_json() for document in self.documents],
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> IndexWriteInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _INDEX_WRITE_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = _INDEX_WRITE_INPUT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        raw_documents = value["documents"]
+        if isinstance(raw_documents, (str, bytes, Mapping)) or not isinstance(
+            raw_documents, Sequence
+        ):
+            raise OperationInputError("documents must be a list", path="documents")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            scope=value["scope"],  # type: ignore[arg-type]
+            definition_digest=value["definition_digest"],  # type: ignore[arg-type]
+            generation=value["generation"],  # type: ignore[arg-type]
+            documents=tuple(
+                IndexDocument.from_json(item) for item in raw_documents
+            ),
+        )
+
+
+_INDEX_WRITE_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "scope",
+        "definition_digest",
+        "generation",
+        "document_count",
+        "inserted_count",
+        "existing_count",
+        "applied",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexWriteResult:
+    """Bounded receipt of one append-only bound document write."""
+
+    graph_id: str
+    scope: str
+    definition_digest: str
+    generation: int
+    document_count: int
+    inserted_count: int
+    existing_count: int
+    applied: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "graph_id",
+            _require_utf8_text(
+                self.graph_id, "graph_id", MAX_INDEX_GRAPH_ID_CHARS
+            ),
+        )
+        object.__setattr__(
+            self, "scope", _require_utf8_text(self.scope, "scope", MAX_INDEX_SCOPE_CHARS)
+        )
+        object.__setattr__(
+            self,
+            "definition_digest",
+            _require_digest(self.definition_digest, "definition_digest"),
+        )
+        _require_int(self.generation, "generation", minimum=1)
+        for name in (
+            "document_count",
+            "inserted_count",
+            "existing_count",
+            "applied",
+        ):
+            _require_int(getattr(self, name), name, minimum=0)
+        if self.document_count != self.inserted_count + self.existing_count:
+            raise OperationInputError(
+                "document counts are inconsistent", path="document_count"
+            )
+        if self.applied != self.inserted_count:
+            raise OperationInputError("applied count is inconsistent", path="applied")
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "scope": self.scope,
+            "definition_digest": self.definition_digest,
+            "generation": self.generation,
+            "document_count": self.document_count,
+            "inserted_count": self.inserted_count,
+            "existing_count": self.existing_count,
+            "applied": self.applied,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> IndexWriteResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - _INDEX_WRITE_RESULT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = _INDEX_WRITE_RESULT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        return cls(
+            **{
+                field_name: value[field_name]
+                for field_name in _INDEX_WRITE_RESULT_FIELDS
+            }
+        )
+
+
+_INDEX_SEARCH_INPUT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "scope",
+        "source_uri",
+        "document_version",
+        "content_sha256",
+        "definition_digest",
+        "generation",
+        "query",
+        "limit",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexSearchInputs:
+    """Inputs for ``graph.index_search.v1``: one bounded scoped BM25 query."""
+
+    graph_id: str
+    scope: str
+    source_uri: str
+    document_version: str
+    content_sha256: str
+    definition_digest: str
+    generation: int
+    query: str
+    limit: int = 10
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "graph_id",
+            _require_utf8_text(
+                self.graph_id, "graph_id", MAX_INDEX_GRAPH_ID_CHARS
+            ),
+        )
+        object.__setattr__(
+            self, "scope", _require_utf8_text(self.scope, "scope", MAX_INDEX_SCOPE_CHARS)
+        )
+        object.__setattr__(
+            self,
+            "source_uri",
+            _require_utf8_text(
+                self.source_uri, "source_uri", MAX_INDEX_SOURCE_URI_CHARS
+            ),
+        )
+        object.__setattr__(
+            self,
+            "document_version",
+            _require_utf8_text(
+                self.document_version,
+                "document_version",
+                MAX_INDEX_DOCUMENT_VERSION_CHARS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "content_sha256",
+            _require_digest(self.content_sha256, "content_sha256"),
+        )
+        object.__setattr__(
+            self,
+            "definition_digest",
+            _require_digest(self.definition_digest, "definition_digest"),
+        )
+        _require_int(self.generation, "generation", minimum=1)
+        query = _require_utf8_text(self.query, "query", MAX_INDEX_QUERY_CHARS)
+        object.__setattr__(self, "query", query)
+        _require_int(self.limit, "limit", minimum=1)
+        if self.limit > MAX_INDEX_SEARCH_LIMIT:
+            raise OperationInputError(
+                f"limit exceeds {MAX_INDEX_SEARCH_LIMIT}", path="limit"
+            )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "scope": self.scope,
+            "source_uri": self.source_uri,
+            "document_version": self.document_version,
+            "content_sha256": self.content_sha256,
+            "definition_digest": self.definition_digest,
+            "generation": self.generation,
+            "query": self.query,
+            "limit": self.limit,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> IndexSearchInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _INDEX_SEARCH_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {
+            "graph_id",
+            "scope",
+            "source_uri",
+            "document_version",
+            "content_sha256",
+            "definition_digest",
+            "generation",
+            "query",
+        } - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            scope=value["scope"],  # type: ignore[arg-type]
+            source_uri=value["source_uri"],  # type: ignore[arg-type]
+            document_version=value["document_version"],  # type: ignore[arg-type]
+            content_sha256=value["content_sha256"],  # type: ignore[arg-type]
+            definition_digest=value["definition_digest"],  # type: ignore[arg-type]
+            generation=value["generation"],  # type: ignore[arg-type]
+            query=value["query"],  # type: ignore[arg-type]
+            limit=value.get("limit", 10),  # type: ignore[arg-type]
+        )
+
+
+_INDEX_SEARCH_HIT_FIELDS = frozenset(
+    {
+        "record_id",
+        "score",
+        "source_uri",
+        "document_version",
+        "content_sha256",
+        "raw_locator",
+        "raw_text_sha256",
+        "text_sha256",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexSearchHit:
+    """Bounded metadata-only BM25 hit; never contains document text."""
+
+    record_id: str
+    score: float
+    source_uri: str
+    document_version: str
+    content_sha256: str
+    raw_locator: str
+    raw_text_sha256: str
+    text_sha256: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "record_id",
+            _require_utf8_text(
+                self.record_id, "record_id", MAX_INDEX_RECORD_ID_CHARS
+            ),
+        )
+        if (
+            isinstance(self.score, bool)
+            or not isinstance(self.score, (int, float))
+            or not math.isfinite(self.score)
+        ):
+            raise OperationInputError("score must be finite", path="score")
+        object.__setattr__(self, "score", float(self.score))
+        object.__setattr__(
+            self,
+            "source_uri",
+            _require_utf8_text(
+                self.source_uri, "source_uri", MAX_INDEX_SOURCE_URI_CHARS
+            ),
+        )
+        object.__setattr__(
+            self,
+            "document_version",
+            _require_utf8_text(
+                self.document_version,
+                "document_version",
+                MAX_INDEX_DOCUMENT_VERSION_CHARS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "content_sha256",
+            _require_digest(self.content_sha256, "content_sha256"),
+        )
+        object.__setattr__(
+            self, "raw_locator", _require_locator(self.raw_locator, "raw_locator")
+        )
+        object.__setattr__(
+            self,
+            "raw_text_sha256",
+            _require_digest(self.raw_text_sha256, "raw_text_sha256"),
+        )
+        object.__setattr__(
+            self, "text_sha256", _require_digest(self.text_sha256, "text_sha256")
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "record_id": self.record_id,
+            "score": self.score,
+            "source_uri": self.source_uri,
+            "document_version": self.document_version,
+            "content_sha256": self.content_sha256,
+            "raw_locator": self.raw_locator,
+            "raw_text_sha256": self.raw_text_sha256,
+            "text_sha256": self.text_sha256,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> IndexSearchHit:
+        if isinstance(value, IndexSearchHit):
+            return value
+        if not isinstance(value, Mapping) or set(value) != _INDEX_SEARCH_HIT_FIELDS:
+            raise OperationInputError(
+                f"a hit must have exactly {sorted(_INDEX_SEARCH_HIT_FIELDS)}",
+                path="hits",
+            )
+        return cls(
+            **{
+                field_name: value[field_name]
+                for field_name in _INDEX_SEARCH_HIT_FIELDS
+            }
+        )
+
+
+_INDEX_SEARCH_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "scope",
+        "source_uri",
+        "document_version",
+        "content_sha256",
+        "definition_digest",
+        "generation",
+        "query_sha256",
+        "limit",
+        "returned",
+        "bounded",
+        "truncated",
+        "empty_result_proves_absence",
+        "hits",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class IndexSearchResult:
+    """Bounded BM25 hit list with explicit, non-exhaustive limitations."""
+
+    graph_id: str
+    scope: str
+    source_uri: str
+    document_version: str
+    content_sha256: str
+    definition_digest: str
+    generation: int
+    query_sha256: str
+    limit: int
+    returned: int
+    bounded: bool
+    truncated: bool
+    empty_result_proves_absence: bool
+    hits: tuple[IndexSearchHit, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "graph_id",
+            _require_utf8_text(
+                self.graph_id, "graph_id", MAX_INDEX_GRAPH_ID_CHARS
+            ),
+        )
+        object.__setattr__(
+            self, "scope", _require_utf8_text(self.scope, "scope", MAX_INDEX_SCOPE_CHARS)
+        )
+        object.__setattr__(
+            self,
+            "source_uri",
+            _require_utf8_text(
+                self.source_uri, "source_uri", MAX_INDEX_SOURCE_URI_CHARS
+            ),
+        )
+        object.__setattr__(
+            self,
+            "document_version",
+            _require_utf8_text(
+                self.document_version,
+                "document_version",
+                MAX_INDEX_DOCUMENT_VERSION_CHARS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "content_sha256",
+            _require_digest(self.content_sha256, "content_sha256"),
+        )
+        object.__setattr__(
+            self,
+            "definition_digest",
+            _require_digest(self.definition_digest, "definition_digest"),
+        )
+        _require_int(self.generation, "generation", minimum=1)
+        object.__setattr__(
+            self, "query_sha256", _require_digest(self.query_sha256, "query_sha256")
+        )
+        _require_int(self.limit, "limit", minimum=1)
+        if self.limit > MAX_INDEX_SEARCH_LIMIT:
+            raise OperationInputError(
+                f"limit exceeds {MAX_INDEX_SEARCH_LIMIT}", path="limit"
+            )
+        _require_int(self.returned, "returned", minimum=0)
+        if self.returned > self.limit:
+            raise OperationInputError(
+                "returned exceeds limit", path="returned"
+            )
+        if self.bounded is not True:
+            raise OperationInputError("bounded must be true", path="bounded")
+        if not isinstance(self.truncated, bool):
+            raise OperationInputError("truncated must be a boolean", path="truncated")
+        if self.empty_result_proves_absence is not False:
+            raise OperationInputError(
+                "empty_result_proves_absence must be false",
+                path="empty_result_proves_absence",
+            )
+        raw_hits = self.hits
+        if isinstance(raw_hits, (str, bytes, Mapping)) or not isinstance(
+            raw_hits, Sequence
+        ):
+            raise OperationInputError("hits must be a sequence", path="hits")
+        hits = tuple(IndexSearchHit.from_json(item) for item in raw_hits)
+        if len(hits) != self.returned:
+            raise OperationInputError(
+                "returned does not match the hit count", path="returned"
+            )
+        if list(hits) != sorted(hits, key=lambda item: (-item.score, item.record_id)):
+            raise OperationInputError(
+                "hits must be ordered by (-score, record_id)", path="hits"
+            )
+        record_ids = [hit.record_id for hit in hits]
+        if len(set(record_ids)) != len(record_ids):
+            raise OperationInputError("hits have duplicate record ids", path="hits")
+        for hit in hits:
+            if (
+                hit.source_uri != self.source_uri
+                or hit.document_version != self.document_version
+                or hit.content_sha256 != self.content_sha256
+            ):
+                raise OperationInputError(
+                    "hit source binding differs from the result binding", path="hits"
+                )
+        object.__setattr__(self, "hits", hits)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "scope": self.scope,
+            "source_uri": self.source_uri,
+            "document_version": self.document_version,
+            "content_sha256": self.content_sha256,
+            "definition_digest": self.definition_digest,
+            "generation": self.generation,
+            "query_sha256": self.query_sha256,
+            "limit": self.limit,
+            "returned": self.returned,
+            "bounded": self.bounded,
+            "truncated": self.truncated,
+            "empty_result_proves_absence": self.empty_result_proves_absence,
+            "hits": [hit.to_json() for hit in self.hits],
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> IndexSearchResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        unknown = set(value) - _INDEX_SEARCH_RESULT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"result has unknown fields: {sorted(unknown)}", path="result"
+            )
+        missing = _INDEX_SEARCH_RESULT_FIELDS - set(value)
+        if missing:
+            raise OperationInputError(
+                f"result is missing fields: {sorted(missing)}", path="result"
+            )
+        raw_hits = value["hits"]
+        if isinstance(raw_hits, (str, bytes, Mapping)) or not isinstance(
+            raw_hits, Sequence
+        ):
+            raise OperationInputError("hits must be a list", path="hits")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            scope=value["scope"],  # type: ignore[arg-type]
+            source_uri=value["source_uri"],  # type: ignore[arg-type]
+            document_version=value["document_version"],  # type: ignore[arg-type]
+            content_sha256=value["content_sha256"],  # type: ignore[arg-type]
+            definition_digest=value["definition_digest"],  # type: ignore[arg-type]
+            generation=value["generation"],  # type: ignore[arg-type]
+            query_sha256=value["query_sha256"],  # type: ignore[arg-type]
+            limit=value["limit"],  # type: ignore[arg-type]
+            returned=value["returned"],  # type: ignore[arg-type]
+            bounded=value["bounded"],  # type: ignore[arg-type]
+            truncated=value["truncated"],  # type: ignore[arg-type]
+            empty_result_proves_absence=value["empty_result_proves_absence"],  # type: ignore[arg-type]
+            hits=tuple(IndexSearchHit.from_json(item) for item in raw_hits),
+        )
+
+
 _PUBLISH_INPUT_FIELDS = frozenset({"graph_id", "nodes", "edges"})
 _PUBLISH_NODE_FIELDS = frozenset({"label", "key", "properties"})
 _PUBLISH_EDGE_FIELDS = frozenset(
@@ -3196,6 +4368,21 @@ _OPERATION_SPECS: dict[str, _OperationSpec] = {
     OPERATION_ID: _OperationSpec(
         MapCandidatesInputs, MapCandidatesResult, ("query", "pagination")
     ),
+    INDEX_ENSURE_OPERATION_ID: _OperationSpec(
+        IndexEnsureInputs,
+        IndexEnsureResult,
+        ("fulltext_index", "query", "pagination", "mutate"),
+    ),
+    INDEX_WRITE_OPERATION_ID: _OperationSpec(
+        IndexWriteInputs,
+        IndexWriteResult,
+        ("fulltext_index", "query", "pagination", "mutate"),
+    ),
+    INDEX_SEARCH_OPERATION_ID: _OperationSpec(
+        IndexSearchInputs,
+        IndexSearchResult,
+        ("fulltext_index", "query", "pagination"),
+    ),
     PERSIST_STATE_OPERATION_ID: _OperationSpec(
         PersistStateInputs, PersistStateResult, ("query", "pagination")
     ),
@@ -3243,6 +4430,12 @@ _ADAPTER_METHODS = {
         "release_private_write",
     ),
     "publish_records": ("publish_records",),
+    "fulltext_index": (
+        "inspect_fulltext_index",
+        "create_fulltext_index",
+        "drop_fulltext_index",
+        "search_fulltext_index",
+    ),
 }
 
 
@@ -4314,6 +5507,9 @@ class OperationEnvelope:
         | ApplyRecordsInputs
         | PublishRecordsInputs
         | MergeCollectionsInputs
+        | IndexEnsureInputs
+        | IndexWriteInputs
+        | IndexSearchInputs
     )
     auth_scope: str
     run_id: str
@@ -4436,6 +5632,21 @@ class OperationEnvelope:
             if isinstance(inputs, MergeCollectionsInputs):
                 return inputs.to_json()
             return MergeCollectionsInputs.from_json(inputs).to_json()
+        if self.name == INDEX_ENSURE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, IndexEnsureInputs):
+                return inputs.to_json()
+            return IndexEnsureInputs.from_json(inputs).to_json()
+        if self.name == INDEX_WRITE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, IndexWriteInputs):
+                return inputs.to_json()
+            return IndexWriteInputs.from_json(inputs).to_json()
+        if self.name == INDEX_SEARCH_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, IndexSearchInputs):
+                return inputs.to_json()
+            return IndexSearchInputs.from_json(inputs).to_json()
         raw: object = self.inputs
         if isinstance(raw, StateOperationInputs):
             raw = raw.body
@@ -4461,6 +5672,9 @@ class OperationEnvelope:
         | ApplyRecordsInputs
         | PublishRecordsInputs
         | MergeCollectionsInputs
+        | IndexEnsureInputs
+        | IndexWriteInputs
+        | IndexSearchInputs
     ):
         if self.name == OPERATION_NAME:
             inputs = self.inputs
@@ -4525,6 +5739,21 @@ class OperationEnvelope:
             if isinstance(inputs, MergeCollectionsInputs):
                 return inputs
             return MergeCollectionsInputs.from_json(thaw_json(inputs))
+        if self.name == INDEX_ENSURE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, IndexEnsureInputs):
+                return inputs
+            return IndexEnsureInputs.from_json(thaw_json(inputs))
+        if self.name == INDEX_WRITE_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, IndexWriteInputs):
+                return inputs
+            return IndexWriteInputs.from_json(thaw_json(inputs))
+        if self.name == INDEX_SEARCH_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, IndexSearchInputs):
+                return inputs
+            return IndexSearchInputs.from_json(thaw_json(inputs))
         body = parse_state_inputs(self.name, thaw_json(self.inputs))
         return StateOperationInputs(graph_id=str(body["graph_id"]), body=body)
 
@@ -4993,6 +6222,72 @@ class OperationEnvelope:
             budget=budget,
         )
 
+    @classmethod
+    def graph_index_ensure(
+        cls,
+        inputs: IndexEnsureInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=INDEX_ENSURE_OPERATION_NAME,
+            version=INDEX_ENSURE_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
+    @classmethod
+    def graph_index_write(
+        cls,
+        inputs: IndexWriteInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=INDEX_WRITE_OPERATION_NAME,
+            version=INDEX_WRITE_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
+    @classmethod
+    def graph_index_search(
+        cls,
+        inputs: IndexSearchInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+        budget_invocation_id: str | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            name=INDEX_SEARCH_OPERATION_NAME,
+            version=INDEX_SEARCH_OPERATION_VERSION,
+            budget=budget,
+            budget_invocation_id=budget_invocation_id,
+        )
+
     def to_json(self) -> dict[str, Any]:
         budget = (
             self.budget.to_json()
@@ -5221,6 +6516,9 @@ class OperationResult:
         | ApplyRecordsResult
         | PublishRecordsResult
         | MergeCollectionsResult
+        | IndexEnsureResult
+        | IndexWriteResult
+        | IndexSearchResult
     )
     events: tuple[OperationEvent, ...]
     replayed: bool = False
@@ -5542,6 +6840,11 @@ class GraphOperationRunner:
         if (
             envelope.name in _IMPORT_OPERATION_NAMES
             or envelope.name == APPLY_RECORDS_OPERATION_NAME
+            or (
+                envelope.name
+                in {INDEX_ENSURE_OPERATION_NAME, INDEX_WRITE_OPERATION_NAME}
+                and self._boundary.capabilities.supports("private_run_backend")
+            )
         ):
             try:
                 await self._boundary.verify_private_backend()
@@ -5752,6 +7055,7 @@ class GraphOperationRunner:
                 OperationImportMutationError,
                 OperationApplyMutationError,
                 OperationPublishMutationError,
+                OperationIndexMutationError,
             ) as exc:
                 await record(
                     EVENT_ADAPTER_FAILED,
@@ -6019,6 +7323,9 @@ class GraphOperationRunner:
         | ApplyRecordsResult
         | PublishRecordsResult
         | MergeCollectionsResult
+        | IndexEnsureResult
+        | IndexWriteResult
+        | IndexSearchResult
     ):
         parsed = envelope.parsed_inputs
         if envelope.name == OPERATION_NAME:
@@ -6075,6 +7382,18 @@ class GraphOperationRunner:
             if not isinstance(parsed, MergeCollectionsInputs):
                 raise OperationInputError("format", path="inputs")
             return await self._merge_collections(parsed)
+        if envelope.name == INDEX_ENSURE_OPERATION_NAME:
+            if not isinstance(parsed, IndexEnsureInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._index_ensure(parsed)
+        if envelope.name == INDEX_WRITE_OPERATION_NAME:
+            if not isinstance(parsed, IndexWriteInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._index_write(parsed)
+        if envelope.name == INDEX_SEARCH_OPERATION_NAME:
+            if not isinstance(parsed, IndexSearchInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._index_search(parsed)
         if envelope.name == PERSIST_OPERATION_NAME:
             if not isinstance(parsed, StateOperationInputs):
                 raise OperationInputError("format", path="inputs")
@@ -6180,6 +7499,26 @@ class GraphOperationRunner:
                 "returned_edges": len(value.edges),
                 "truncated": value.truncated,
                 "pages": value.pages,
+            }
+        if isinstance(value, IndexEnsureResult):
+            return {
+                "scope": value.scope,
+                "generation": value.generation,
+                "status": value.status,
+            }
+        if isinstance(value, IndexWriteResult):
+            return {
+                "scope": value.scope,
+                "generation": value.generation,
+                "inserted": value.inserted_count,
+                "existing": value.existing_count,
+            }
+        if isinstance(value, IndexSearchResult):
+            return {
+                "scope": value.scope,
+                "generation": value.generation,
+                "returned": value.returned,
+                "truncated": value.truncated,
             }
         return {"nodes": value.node_count, "edges": value.edge_count}
 
@@ -6722,6 +8061,713 @@ class GraphOperationRunner:
             projection_digest=graph_state_projection_digest(snapshot_after),
         )
 
+    async def _acquire_index_owner(self) -> str | None:
+        if not self._boundary.capabilities.supports("private_run_backend"):
+            return None
+        await self._boundary.verify_private_backend()
+        try:
+            return await self._boundary.acquire_private_write()
+        except GraphMutationConflictError as exc:
+            raise OperationIndexConflictError(
+                "scope index has an active private-backend writer",
+                path="destination",
+            ) from exc
+
+    async def _run_under_index_owner(self, operation: Any) -> Any:
+        token = await self._acquire_index_owner()
+        try:
+            result = await operation()
+        except BaseException as exc:
+            if token is not None:
+                try:
+                    await self._boundary.release_private_write(token)
+                except Exception as release_exc:  # noqa: BLE001
+                    exc.add_note(
+                        f"private owner write release failed: {release_exc}"
+                    )
+            raise
+        if token is not None:
+            try:
+                await self._boundary.release_private_write(token)
+            except Exception as exc:  # noqa: BLE001
+                raise OperationIndexMutationError(
+                    "index operation completed but private owner write release "
+                    "failed; destination may be changed",
+                    path="adapter",
+                    cause="index_mutation_failed",
+                ) from exc
+        return result
+
+    async def _read_index_descriptor(
+        self, meta_id: str
+    ) -> dict[str, Any] | None:
+        nodes, _pages = await self._nodes_by_id([meta_id])
+        node = nodes.get(meta_id)
+        if node is None:
+            return None
+        if node.kinds != (INDEX_DESCRIPTOR_KIND,):
+            raise OperationIndexIntegrityError(
+                "index descriptor node has unexpected kinds", path="descriptor"
+            )
+        props = dict(node.properties)
+        if set(props) != _INDEX_DESCRIPTOR_FIELDS:
+            raise OperationIndexIntegrityError(
+                "index descriptor has missing or unknown fields", path="descriptor"
+            )
+        text_fields = {
+            "graph_id": MAX_INDEX_GRAPH_ID_CHARS,
+            "scope": MAX_INDEX_SCOPE_CHARS,
+            "source_uri": MAX_INDEX_SOURCE_URI_CHARS,
+            "document_version": MAX_INDEX_DOCUMENT_VERSION_CHARS,
+            "content_sha256": 64,
+            "analyzer": 32,
+            "property": len(INDEX_DOCUMENT_PROPERTY) + 1,
+            "definition_digest": 64,
+            "index_name": 80,
+            "scope_label": 80,
+        }
+        for field_name, max_chars in text_fields.items():
+            value = props.get(field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise OperationIndexIntegrityError(
+                    f"index descriptor field {field_name!r} is malformed",
+                    path="descriptor",
+                )
+            if len(value) > max_chars:
+                raise OperationIndexIntegrityError(
+                    f"index descriptor field {field_name!r} is too long",
+                    path="descriptor",
+                )
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise OperationIndexIntegrityError(
+                    f"index descriptor field {field_name!r} is not valid UTF-8",
+                    path="descriptor",
+                ) from exc
+        if props.get("format") != INDEX_DEFINITION_FORMAT:
+            raise OperationIndexIntegrityError(
+                "index descriptor format is unsupported", path="descriptor"
+            )
+        if (
+            isinstance(props.get("definition_version"), bool)
+            or props.get("definition_version") != INDEX_DEFINITION_VERSION
+        ):
+            raise OperationIndexIntegrityError(
+                "index descriptor definition_version is unsupported",
+                path="descriptor",
+            )
+        if props.get("property") != INDEX_DOCUMENT_PROPERTY:
+            raise OperationIndexIntegrityError(
+                "index descriptor property is inconsistent", path="descriptor"
+            )
+        if props.get("analyzer") not in INDEX_ANALYZERS:
+            raise OperationIndexIntegrityError(
+                "index descriptor analyzer is unsupported", path="descriptor"
+            )
+        if not _SHA256_RE.fullmatch(props["content_sha256"]):
+            raise OperationIndexIntegrityError(
+                "index descriptor content_sha256 is malformed", path="descriptor"
+            )
+        generation = props.get("generation")
+        if (
+            isinstance(generation, bool)
+            or not isinstance(generation, int)
+            or generation < 1
+        ):
+            raise OperationIndexIntegrityError(
+                "index descriptor generation is malformed", path="descriptor"
+            )
+        definition = _index_definition(
+            graph_id=props["graph_id"],
+            scope=props["scope"],
+            source_uri=props["source_uri"],
+            document_version=props["document_version"],
+            content_sha256=props["content_sha256"],
+            analyzer=props["analyzer"],
+        )
+        digest = _index_definition_digest(definition)
+        index_name, scope_label = _index_derived_names(digest)
+        if (
+            props["definition_digest"] != digest
+            or props["index_name"] != index_name
+            or props["scope_label"] != scope_label
+        ):
+            raise OperationIndexIntegrityError(
+                "index descriptor digest/derived names are inconsistent",
+                path="descriptor",
+            )
+        return {
+            "node": node,
+            "properties": props,
+            "definition": definition,
+            "definition_digest": digest,
+            "index_name": index_name,
+            "scope_label": scope_label,
+            "generation": generation,
+            "graph_id": props["graph_id"],
+            "scope": props["scope"],
+            "source_uri": props["source_uri"],
+            "document_version": props["document_version"],
+            "content_sha256": props["content_sha256"],
+            "analyzer": props["analyzer"],
+        }
+
+    @staticmethod
+    def _native_index_matches(
+        info: FulltextIndexInfo | None, spec: FulltextIndexSpec
+    ) -> bool:
+        return (
+            info is not None
+            and info.index_type == "FULLTEXT"
+            and info.index_name == spec.index_name
+            and info.label == spec.label
+            and info.property == spec.property
+        )
+
+    async def _write_index_descriptor_node(
+        self,
+        meta_id: str,
+        properties: Mapping[str, Any],
+    ) -> None:
+        node = NodeRecord(
+            node_id=meta_id,
+            kinds=(INDEX_DESCRIPTOR_KIND,),
+            properties=dict(properties),
+        )
+        try:
+            mutation = await self._boundary.mutate(
+                GraphMutation.upsert_node(node)
+            )
+        except OperationIndexMutationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - destination may be partial
+            raise OperationIndexMutationError(
+                "index descriptor mutation failed; destination may be partially changed",
+                path="adapter",
+                cause="index_mutation_failed",
+            ) from exc
+        if mutation.applied != 1:
+            raise OperationIndexMutationError(
+                f"index descriptor mutation applied {mutation.applied} of 1 records; "
+                "destination may be partially changed",
+                path="adapter",
+                cause="index_mutation_failed",
+            )
+        try:
+            if self._boundary.capabilities.supports("private_run_backend"):
+                await self._boundary.verify_private_backend()
+            readback, _pages = await self._nodes_by_id([meta_id])
+        except OperationIndexMutationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - readback fails closed
+            raise OperationIndexMutationError(
+                "index descriptor readback failed; destination state may be unknown",
+                path="adapter",
+                cause="index_readback_mismatch",
+            ) from exc
+        stored = readback.get(meta_id)
+        if stored is None or _raw_state_node_key(stored) != _raw_state_node_key(node):
+            raise OperationIndexMutationError(
+                "index descriptor readback mismatch",
+                path="destination",
+                cause="index_readback_mismatch",
+            )
+
+    @staticmethod
+    def _index_ensure_result(
+        inputs: IndexEnsureInputs,
+        digest: str,
+        spec: FulltextIndexSpec,
+        generation: int,
+        status: str,
+    ) -> IndexEnsureResult:
+        return IndexEnsureResult(
+            graph_id=inputs.graph_id,
+            scope=inputs.scope,
+            source_uri=inputs.source_uri,
+            document_version=inputs.document_version,
+            content_sha256=inputs.content_sha256,
+            analyzer=inputs.analyzer,
+            property=INDEX_DOCUMENT_PROPERTY,
+            index_name=spec.index_name,
+            scope_label=spec.label,
+            definition_version=INDEX_DEFINITION_VERSION,
+            definition_digest=digest,
+            generation=generation,
+            status=status,
+        )
+
+    async def _index_ensure(self, inputs: IndexEnsureInputs) -> IndexEnsureResult:
+        return await self._run_under_index_owner(
+            lambda: self._index_ensure_under_owner(inputs)
+        )
+
+    async def _index_ensure_under_owner(
+        self, inputs: IndexEnsureInputs
+    ) -> IndexEnsureResult:
+        if self._boundary.capabilities.supports("private_run_backend"):
+            await self._boundary.verify_private_backend()
+        definition = _index_definition(
+            graph_id=inputs.graph_id,
+            scope=inputs.scope,
+            source_uri=inputs.source_uri,
+            document_version=inputs.document_version,
+            content_sha256=inputs.content_sha256,
+            analyzer=inputs.analyzer,
+        )
+        digest = _index_definition_digest(definition)
+        index_name, scope_label = _index_derived_names(digest)
+        spec = FulltextIndexSpec(
+            index_name=index_name,
+            label=scope_label,
+            property=INDEX_DOCUMENT_PROPERTY,
+            analyzer=inputs.analyzer,
+        )
+        meta_id = _index_meta_node_id(inputs.graph_id, inputs.scope)
+        descriptor = await self._read_index_descriptor(meta_id)
+        if descriptor is not None:
+            if (
+                descriptor["definition_digest"] != digest
+                or descriptor["definition"] != definition
+            ):
+                raise OperationIndexConflictError(
+                    "scope already has a different index definition", path="scope"
+                )
+            info = await self._boundary.inspect_fulltext_index(spec.index_name)
+            if info is not None:
+                if not self._native_index_matches(info, spec):
+                    raise OperationIndexMismatchError(
+                        "native fulltext index differs from the declared definition",
+                        path="index",
+                    )
+                return self._index_ensure_result(
+                    inputs, digest, spec, descriptor["generation"], "existing"
+                )
+            # Persist the incremented generation before DDL so an interrupted
+            # rebuild cannot later be mistaken for the old generation.
+            generation = descriptor["generation"] + 1
+            properties = _index_descriptor_properties(
+                definition=definition,
+                definition_digest=digest,
+                generation=generation,
+            )
+            await self._write_index_descriptor_node(meta_id, properties)
+            try:
+                created = await self._boundary.create_fulltext_index(spec)
+            except UnsupportedCapabilityError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - backend DDL failure
+                raise OperationIndexMutationError(
+                    "native fulltext index rebuild failed", cause="index_backend_failed"
+                ) from exc
+            if not self._native_index_matches(created, spec):
+                raise OperationIndexMutationError(
+                    "rebuilt native fulltext index does not match the declared definition",
+                    cause="index_backend_failed",
+                )
+            return self._index_ensure_result(
+                inputs, digest, spec, generation, "rebuilt"
+            )
+        info = await self._boundary.inspect_fulltext_index(spec.index_name)
+        status = "created"
+        if info is not None:
+            if not self._native_index_matches(info, spec):
+                raise OperationIndexConflictError(
+                    "native index name exists with a different definition",
+                    path="index",
+                )
+            try:
+                await self._boundary.drop_fulltext_index(spec.index_name)
+            except UnsupportedCapabilityError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - backend DDL failure
+                raise OperationIndexMutationError(
+                    "orphan native fulltext index could not be dropped",
+                    cause="index_backend_failed",
+                ) from exc
+            status = "rebuilt"
+        generation = 1
+        properties = _index_descriptor_properties(
+            definition=definition,
+            definition_digest=digest,
+            generation=generation,
+        )
+        await self._write_index_descriptor_node(meta_id, properties)
+        try:
+            created = await self._boundary.create_fulltext_index(spec)
+        except UnsupportedCapabilityError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - backend DDL failure
+            raise OperationIndexMutationError(
+                "native fulltext index creation failed", cause="index_backend_failed"
+            ) from exc
+        if not self._native_index_matches(created, spec):
+            raise OperationIndexMutationError(
+                "created native fulltext index does not match the declared definition",
+                cause="index_backend_failed",
+            )
+        return self._index_ensure_result(inputs, digest, spec, generation, status)
+
+    async def _resolve_index_descriptor(
+        self, graph_id: str, scope: str
+    ) -> dict[str, Any]:
+        meta_id = _index_meta_node_id(graph_id, scope)
+        descriptor = await self._read_index_descriptor(meta_id)
+        if descriptor is None:
+            raise OperationIndexMismatchError(
+                f"index descriptor is missing for scope {scope!r}", path="scope"
+            )
+        if descriptor["graph_id"] != graph_id or descriptor["scope"] != scope:
+            raise OperationIndexIntegrityError(
+                "index descriptor graph/scope binding is inconsistent",
+                path="descriptor",
+            )
+        return descriptor
+
+    @staticmethod
+    def _index_spec(descriptor: Mapping[str, Any]) -> FulltextIndexSpec:
+        return FulltextIndexSpec(
+            index_name=descriptor["index_name"],
+            label=descriptor["scope_label"],
+            property=INDEX_DOCUMENT_PROPERTY,
+            analyzer=descriptor["analyzer"],
+        )
+
+    async def _verify_index_backend(
+        self, descriptor: Mapping[str, Any], spec: FulltextIndexSpec
+    ) -> None:
+        info = await self._boundary.inspect_fulltext_index(spec.index_name)
+        if not self._native_index_matches(info, spec):
+            raise OperationIndexMismatchError(
+                "native fulltext index is missing or differs from the declared definition",
+                path="index",
+            )
+
+    @staticmethod
+    def _index_doc_node_id(
+        graph_id: str, definition_digest: str, record_id: str
+    ) -> str:
+        return "swe_ftdoc_" + _lossless_sha256_hex(
+            {
+                "kind": "doc",
+                "graph_id": graph_id,
+                "definition_digest": definition_digest,
+                "record_id": record_id,
+            },
+            field_name="index_document",
+        )
+
+    @staticmethod
+    def _index_doc_properties(
+        document: IndexDocument, definition_digest: str
+    ) -> dict[str, Any]:
+        return {
+            "record_id": document.record_id,
+            INDEX_DOCUMENT_PROPERTY: document.text,
+            "text_sha256": document.text_sha256,
+            "source_uri": document.source_uri,
+            "document_version": document.document_version,
+            "content_sha256": document.content_sha256,
+            "raw_locator": document.raw_locator,
+            "raw_text_sha256": document.raw_text_sha256,
+            "index_definition_digest": definition_digest,
+        }
+
+    async def _index_write(self, inputs: IndexWriteInputs) -> IndexWriteResult:
+        return await self._run_under_index_owner(
+            lambda: self._index_write_under_owner(inputs)
+        )
+
+    async def _index_write_under_owner(
+        self, inputs: IndexWriteInputs
+    ) -> IndexWriteResult:
+        if self._boundary.capabilities.supports("private_run_backend"):
+            await self._boundary.verify_private_backend()
+        descriptor = await self._resolve_index_descriptor(
+            inputs.graph_id, inputs.scope
+        )
+        if descriptor["definition_digest"] != inputs.definition_digest:
+            raise OperationIndexMismatchError(
+                "definition_digest does not match the scope index",
+                path="definition_digest",
+            )
+        if descriptor["generation"] != inputs.generation:
+            raise OperationIndexMismatchError(
+                "generation does not match the scope index", path="generation"
+            )
+        spec = self._index_spec(descriptor)
+        await self._verify_index_backend(descriptor, spec)
+        digest = descriptor["definition_digest"]
+        scope_label = descriptor["scope_label"]
+        expected: list[tuple[IndexDocument, NodeRecord]] = []
+        for document in inputs.documents:
+            if (
+                document.source_uri != descriptor["source_uri"]
+                or document.document_version != descriptor["document_version"]
+                or document.content_sha256 != descriptor["content_sha256"]
+            ):
+                raise OperationIndexMismatchError(
+                    f"document {document.record_id!r} source version/hash does not "
+                    "match the scope index binding",
+                    path="documents",
+                )
+            node = NodeRecord(
+                node_id=self._index_doc_node_id(
+                    inputs.graph_id, digest, document.record_id
+                ),
+                kinds=(scope_label,),
+                properties=self._index_doc_properties(document, digest),
+            )
+            expected.append((document, node))
+        node_ids = [node.node_id for _doc, node in expected]
+        existing_nodes, _pages = await self._nodes_by_id(node_ids)
+        missing: list[NodeRecord] = []
+        existing_count = 0
+        for document, node in expected:
+            existing = existing_nodes.get(node.node_id)
+            if existing is not None:
+                if _raw_state_node_key(existing) != _raw_state_node_key(node):
+                    raise OperationIndexConflictError(
+                        f"index document {document.record_id!r} already exists "
+                        "with different content or binding",
+                        path="documents",
+                    )
+                existing_count += 1
+            else:
+                missing.append(node)
+        applied = 0
+        if missing:
+            try:
+                mutation = await self._boundary.mutate(
+                    *[
+                        GraphMutation.upsert_node(node)
+                        for node in sorted(missing, key=lambda item: item.node_id)
+                    ]
+                )
+            except UnsupportedCapabilityError:
+                raise
+            except OperationIndexMutationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - destination may be partial
+                raise OperationIndexMutationError(
+                    "index document mutation failed; destination may be partially changed",
+                    path="adapter",
+                    cause="index_mutation_failed",
+                ) from exc
+            if mutation.applied != len(missing):
+                raise OperationIndexMutationError(
+                    f"index document mutation applied {mutation.applied} of "
+                    f"{len(missing)} records; destination may be partially changed",
+                    path="adapter",
+                    cause="index_mutation_failed",
+                )
+            applied = mutation.applied
+            try:
+                if self._boundary.capabilities.supports("private_run_backend"):
+                    await self._boundary.verify_private_backend()
+                readback, _pages = await self._nodes_by_id(node_ids)
+                info = await self._boundary.inspect_fulltext_index(spec.index_name)
+            except UnsupportedCapabilityError:
+                raise
+            except OperationIndexMutationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - readback fails closed
+                raise OperationIndexMutationError(
+                    "index document readback failed; destination state may be unknown",
+                    path="adapter",
+                    cause="index_readback_mismatch",
+                ) from exc
+            if not self._native_index_matches(info, spec):
+                raise OperationIndexMutationError(
+                    "native fulltext index is missing or changed after document write",
+                    path="destination",
+                    cause="index_readback_mismatch",
+                )
+            for _document, node in expected:
+                stored = readback.get(node.node_id)
+                if stored is None or _raw_state_node_key(stored) != _raw_state_node_key(node):
+                    raise OperationIndexMutationError(
+                        "index document readback mismatch",
+                        path="destination",
+                        cause="index_readback_mismatch",
+                    )
+        return IndexWriteResult(
+            graph_id=inputs.graph_id,
+            scope=inputs.scope,
+            definition_digest=digest,
+            generation=descriptor["generation"],
+            document_count=len(expected),
+            inserted_count=len(missing),
+            existing_count=existing_count,
+            applied=applied,
+        )
+
+    async def _index_search(self, inputs: IndexSearchInputs) -> IndexSearchResult:
+        descriptor = await self._resolve_index_descriptor(
+            inputs.graph_id, inputs.scope
+        )
+        if descriptor["definition_digest"] != inputs.definition_digest:
+            raise OperationIndexMismatchError(
+                "definition_digest does not match the scope index",
+                path="definition_digest",
+            )
+        if descriptor["generation"] != inputs.generation:
+            raise OperationIndexMismatchError(
+                "generation does not match the scope index", path="generation"
+            )
+        if (
+            descriptor["source_uri"] != inputs.source_uri
+            or descriptor["document_version"] != inputs.document_version
+            or descriptor["content_sha256"] != inputs.content_sha256
+        ):
+            raise OperationIndexMismatchError(
+                "source version/hash does not match the scope index binding",
+                path="source",
+            )
+        spec = self._index_spec(descriptor)
+        await self._verify_index_backend(descriptor, spec)
+        try:
+            raw_hits = await self._boundary.search_fulltext_index(
+                spec.index_name, inputs.query, limit=inputs.limit
+            )
+        except GraphFulltextReadbackError as exc:
+            raise OperationLimitError(
+                "fulltext search readback exceeds the bounded payload size",
+                path="limit",
+            ) from exc
+        readback_total = 0
+        for raw in raw_hits:
+            stored_text = raw.properties.get(INDEX_DOCUMENT_PROPERTY)
+            if isinstance(stored_text, str):
+                readback_total += len(stored_text)
+        if readback_total > MAX_FULLTEXT_READBACK_CHARS:
+            raise OperationLimitError(
+                "fulltext search readback exceeds the bounded payload size",
+                path="limit",
+            )
+        expected_props = _INDEX_STORED_DOCUMENT_FIELDS
+        hits: list[IndexSearchHit] = []
+        seen: set[str] = set()
+        for raw in raw_hits:
+            if raw.graph_id != inputs.graph_id:
+                raise OperationIndexIntegrityError(
+                    "fulltext hit belongs to a different graph scope", path="hits"
+                )
+            if descriptor["scope_label"] not in raw.labels:
+                raise OperationIndexIntegrityError(
+                    "fulltext hit lacks the bound scope label", path="hits"
+                )
+            props = dict(raw.properties)
+            if set(props) != expected_props:
+                raise OperationIndexIntegrityError(
+                    "stored searchable document has missing or unexpected fields",
+                    path="hits",
+                )
+            for field_name, max_chars in _INDEX_STORED_FIELD_BOUNDS.items():
+                value = props.get(field_name)
+                if not isinstance(value, str) or not value.strip():
+                    raise OperationIndexIntegrityError(
+                        f"stored searchable document field {field_name!r} is malformed",
+                        path="hits",
+                    )
+                if len(value) > max_chars:
+                    raise OperationIndexIntegrityError(
+                        f"stored searchable document field {field_name!r} is too long",
+                        path="hits",
+                    )
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise OperationIndexIntegrityError(
+                        f"stored searchable document field {field_name!r} is not valid UTF-8",
+                        path="hits",
+                    ) from exc
+            if props["index_definition_digest"] != descriptor["definition_digest"]:
+                raise OperationIndexIntegrityError(
+                    "stored searchable document belongs to a different index definition",
+                    path="hits",
+                )
+            if (
+                props["source_uri"] != descriptor["source_uri"]
+                or props["document_version"] != descriptor["document_version"]
+                or props["content_sha256"] != descriptor["content_sha256"]
+            ):
+                raise OperationIndexIntegrityError(
+                    "stored searchable document source version/hash differs from the scope",
+                    path="hits",
+                )
+            if not _SHA256_RE.fullmatch(props["text_sha256"]) or not _SHA256_RE.fullmatch(
+                props["raw_text_sha256"]
+            ):
+                raise OperationIndexIntegrityError(
+                    "stored searchable document hash is malformed", path="hits"
+                )
+            match = _CHARS_LOCATOR_RE.fullmatch(props["raw_locator"])
+            if match is None or int(match.group(2)) <= int(match.group(1)):
+                raise OperationIndexIntegrityError(
+                    "stored searchable document locator is malformed", path="hits"
+                )
+            try:
+                actual = hashlib.sha256(
+                    props[INDEX_DOCUMENT_PROPERTY].encode("utf-8")
+                ).hexdigest()
+            except UnicodeEncodeError as exc:
+                raise OperationIndexIntegrityError(
+                    "stored searchable text is not valid UTF-8", path="hits"
+                ) from exc
+            if actual != props["text_sha256"]:
+                raise OperationIndexIntegrityError(
+                    "stored searchable text does not match its bound text_sha256",
+                    path="hits",
+                )
+            record_id = props["record_id"]
+            expected_node_id = self._index_doc_node_id(
+                inputs.graph_id, descriptor["definition_digest"], record_id
+            )
+            if raw.node_id != expected_node_id:
+                raise OperationIndexIntegrityError(
+                    "fulltext hit node id does not match its bound record identity",
+                    path="hits",
+                )
+            if record_id in seen:
+                raise OperationIndexIntegrityError(
+                    "duplicate record_id among fulltext hits", path="hits"
+                )
+            seen.add(record_id)
+            hits.append(
+                IndexSearchHit(
+                    record_id=record_id,
+                    score=raw.score,
+                    source_uri=props["source_uri"],
+                    document_version=props["document_version"],
+                    content_sha256=props["content_sha256"],
+                    raw_locator=props["raw_locator"],
+                    raw_text_sha256=props["raw_text_sha256"],
+                    text_sha256=props["text_sha256"],
+                )
+            )
+        hits.sort(key=lambda item: (-item.score, item.record_id))
+        if len(hits) > inputs.limit:
+            hits = hits[: inputs.limit]
+        returned = len(hits)
+        return IndexSearchResult(
+            graph_id=inputs.graph_id,
+            scope=inputs.scope,
+            source_uri=inputs.source_uri,
+            document_version=inputs.document_version,
+            content_sha256=inputs.content_sha256,
+            definition_digest=descriptor["definition_digest"],
+            generation=descriptor["generation"],
+            query_sha256=hashlib.sha256(inputs.query.encode("utf-8")).hexdigest(),
+            limit=inputs.limit,
+            returned=returned,
+            bounded=True,
+            truncated=returned >= inputs.limit,
+            empty_result_proves_absence=False,
+            hits=tuple(hits),
+        )
+
     async def _publish_records(
         self, inputs: PublishRecordsInputs
     ) -> PublishRecordsResult:
@@ -7239,6 +9285,9 @@ class GraphOperationRunner:
                     | ImportStateV2Result
                     | ApplyRecordsResult
                     | MergeCollectionsResult
+                    | IndexEnsureResult
+                    | IndexWriteResult
+                    | IndexSearchResult
                 ) = MapCandidatesResult.from_json(recorded_value)
             elif envelope.name == SIMILAR_OPERATION_NAME:
                 value = SimilarTextResult.from_json(recorded_value)
@@ -7266,6 +9315,12 @@ class GraphOperationRunner:
                 value = PublishRecordsResult.from_json(recorded_value)
             elif envelope.name == MERGE_COLLECTIONS_OPERATION_NAME:
                 value = MergeCollectionsResult.from_json(recorded_value)
+            elif envelope.name == INDEX_ENSURE_OPERATION_NAME:
+                value = IndexEnsureResult.from_json(recorded_value)
+            elif envelope.name == INDEX_WRITE_OPERATION_NAME:
+                value = IndexWriteResult.from_json(recorded_value)
+            elif envelope.name == INDEX_SEARCH_OPERATION_NAME:
+                value = IndexSearchResult.from_json(recorded_value)
             else:
                 value = StateOperationValue.from_json(recorded_value)
         except (GraphOperationError, GraphStateRejected) as exc:
@@ -7357,6 +9412,12 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         return ("snapshot", "mutate", "private_run_backend")
     if name == PUBLISH_RECORDS_OPERATION_NAME:
         return ("publish_records",)
+    if name == INDEX_ENSURE_OPERATION_NAME:
+        return ("fulltext_index", "query", "pagination", "mutate")
+    if name == INDEX_WRITE_OPERATION_NAME:
+        return ("fulltext_index", "query", "pagination", "mutate")
+    if name == INDEX_SEARCH_OPERATION_NAME:
+        return ("fulltext_index", "query", "pagination")
     if name in (
         RESTORE_STATE_OPERATION_NAME,
         RESTORE_STATE_V2_OPERATION_NAME,
@@ -7391,6 +9452,28 @@ __all__ = [
     "IMPORT_STATE_OPERATION_ID",
     "IMPORT_STATE_OPERATION_NAME",
     "IMPORT_STATE_OPERATION_VERSION",
+    "INDEX_ANALYZERS",
+    "INDEX_DEFINITION_FORMAT",
+    "INDEX_DEFINITION_VERSION",
+    "INDEX_DESCRIPTOR_KIND",
+    "INDEX_DOCUMENT_PROPERTY",
+    "INDEX_ENSURE_OPERATION_ID",
+    "INDEX_ENSURE_OPERATION_NAME",
+    "INDEX_ENSURE_OPERATION_VERSION",
+    "INDEX_SEARCH_OPERATION_ID",
+    "INDEX_SEARCH_OPERATION_NAME",
+    "INDEX_SEARCH_OPERATION_VERSION",
+    "INDEX_WRITE_OPERATION_ID",
+    "INDEX_WRITE_OPERATION_NAME",
+    "INDEX_WRITE_OPERATION_VERSION",
+    "IndexDocument",
+    "IndexEnsureInputs",
+    "IndexEnsureResult",
+    "IndexSearchHit",
+    "IndexSearchInputs",
+    "IndexSearchResult",
+    "IndexWriteInputs",
+    "IndexWriteResult",
     "IMPORT_STATE_V2_OPERATION_ID",
     "IMPORT_STATE_V2_OPERATION_NAME",
     "IMPORT_STATE_V2_OPERATION_VERSION",
@@ -7405,6 +9488,17 @@ __all__ = [
     "OPERATION_ID",
     "OPERATION_NAME",
     "OPERATION_VERSION",
+    "MAX_INDEX_BATCH_TEXT_CHARS",
+    "MAX_INDEX_DOCUMENTS",
+    "MAX_INDEX_DOCUMENT_VERSION_CHARS",
+    "MAX_INDEX_GRAPH_ID_CHARS",
+    "MAX_INDEX_QUERY_CHARS",
+    "MAX_INDEX_RAW_LOCATOR_CHARS",
+    "MAX_INDEX_RECORD_ID_CHARS",
+    "MAX_INDEX_SCOPE_CHARS",
+    "MAX_INDEX_SEARCH_LIMIT",
+    "MAX_INDEX_SOURCE_URI_CHARS",
+    "MAX_INDEX_TEXT_CHARS",
     "MAX_READ_DEPTH",
     "MAX_READ_STARTS",
     "PERSIST_OPERATION_ID",
@@ -7471,6 +9565,10 @@ __all__ = [
     "OperationAuthorizationError",
     "OperationImportConflictError",
     "OperationImportMutationError",
+    "OperationIndexConflictError",
+    "OperationIndexIntegrityError",
+    "OperationIndexMismatchError",
+    "OperationIndexMutationError",
     "OperationPublishConflictError",
     "OperationPublishMutationError",
     "OperationBudget",

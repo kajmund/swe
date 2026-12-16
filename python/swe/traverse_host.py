@@ -8,10 +8,14 @@ Cypher.  No Research schema, OverGraph client, database directory, or paid
 service is involved.
 
 The adapter advertises only the capabilities it maps: query, mutation,
-pagination, and snapshots.  Traversal/path/subgraph planning and provenance
-storage are absent and fail closed through the boundary's capability gate.
-Graphs are namespaced inside one server with reserved node/edge properties, so
-an ephemeral server can hold more than one working graph without a directory.
+pagination, snapshots, and native fulltext index ensure/inspect/search
+(``fulltext_index``).  Traversal/path/subgraph planning and provenance storage
+are absent and fail closed through the boundary's capability gate. Graphs are
+namespaced inside one server with reserved node/edge properties, so an ephemeral
+server can hold more than one working graph without a directory. Traverse 0.9.2
+fulltext indexes are per database + label + property and do not index labels
+added after node creation, so new nodes are created with their labels in the
+MERGE pattern.
 """
 
 from __future__ import annotations
@@ -43,10 +47,15 @@ from swe.private_backend import (
 )
 from swe.state_session import StateSession, StateSessionError
 from swe.graph_boundary import (
+    MAX_FULLTEXT_READBACK_CHARS,
     MAX_LIMIT,
     EdgePattern,
     EdgeRecord,
+    FulltextHit,
+    FulltextIndexInfo,
+    FulltextIndexSpec,
     GraphBoundaryError,
+    GraphFulltextReadbackError,
     GraphCapabilities,
     GraphCursorError,
     GraphLimitError,
@@ -271,6 +280,18 @@ def _validate_edge_record(edge: EdgeRecord) -> None:
 
 def _strip_properties(raw: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in raw.items() if key not in _RESERVED_KEYS}
+
+
+def _readback_chars(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, Mapping):
+        return sum(
+            len(str(key)) + _readback_chars(item) for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return sum(_readback_chars(item) for item in value)
+    return 0
 
 
 def _canonical(value: Any) -> Any:
@@ -785,12 +806,25 @@ class TraverseClient:
         remove_labels = "".join(
             f" REMOVE n:{_identifier(label)}" for label in sorted(old - set(wanted))
         )
-        query = (
-            f"MERGE (n {{{_GRAPH_KEY}: $graph, {_ID_KEY}: $id}})"
-            " SET n = $properties"
-            f" SET {_property('n', _GRAPH_KEY)} = $graph, {_property('n', _ID_KEY)} = $id"
-            f"{set_labels}{remove_labels}"
-        )
+        if node.node_id in existing:
+            query = (
+                f"MATCH (n {{{_GRAPH_KEY}: $graph, {_ID_KEY}: $id}})"
+                " SET n = $properties"
+                f" SET {_property('n', _GRAPH_KEY)} = $graph, {_property('n', _ID_KEY)} = $id"
+                f"{set_labels}{remove_labels}"
+            )
+        else:
+            # Create new nodes with their labels in the MERGE pattern: Traverse
+            # 0.9.2 native fulltext indexes do not index labels that are added
+            # after node creation in the same statement.
+            label_expr = "".join(
+                f":{_identifier(label)}" for label in wanted
+            )
+            query = (
+                f"MERGE (n{label_expr} {{{_GRAPH_KEY}: $graph, {_ID_KEY}: $id}})"
+                " SET n = $properties"
+                f" SET {_property('n', _GRAPH_KEY)} = $graph, {_property('n', _ID_KEY)} = $id"
+            )
         self.query(
             query,
             {"graph": graph_id, "id": node.node_id, "properties": properties},
@@ -934,6 +968,7 @@ class TraverseGraphAdapter:
             mutate=True,
             snapshot=True,
             pagination=True,
+            fulltext_index=True,
         )
         # The descriptor is always truthful: this thin adapter has no generic
         # traversal planner and stores no provenance. A managed private client
@@ -944,6 +979,7 @@ class TraverseGraphAdapter:
             mutate=advertised.mutate,
             snapshot=advertised.snapshot,
             pagination=advertised.pagination,
+            fulltext_index=advertised.fulltext_index,
             private_run_backend=(
                 advertised.private_run_backend or self._private_backend is not None
             ),
@@ -1376,6 +1412,194 @@ class TraverseGraphAdapter:
         self._require("query")
         self._require_private_grant_if_claimed()
         return self._client.edge_counts(graph_id=self._open_graph())
+
+    def _inspect_fulltext_index_sync(self, index_name: str) -> FulltextIndexInfo | None:
+        rows = self._client.rows("SHOW INDEXES")
+        matches = [row for row in rows if row.get("name") == index_name]
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise TraverseAdapterError(
+                f"duplicate index definitions for {index_name!r} in SHOW INDEXES"
+            )
+        row = matches[0]
+        index_type = row.get("type")
+        label = row.get("labelsOrTypes")
+        properties = row.get("properties")
+        if isinstance(label, list):
+            if len(label) != 1:
+                raise TraverseAdapterError(
+                    f"fulltext index {index_name!r} has an unexpected label list"
+                )
+            label = label[0]
+        if isinstance(properties, list):
+            if len(properties) != 1:
+                raise TraverseAdapterError(
+                    f"fulltext index {index_name!r} has an unexpected property list"
+                )
+            properties = properties[0]
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (index_type, label, properties)
+        ):
+            raise TraverseAdapterError(
+                f"malformed SHOW INDEXES metadata for {index_name!r}"
+            )
+        try:
+            return FulltextIndexInfo(
+                index_name=str(index_name),
+                label=str(label),
+                property=str(properties),
+                index_type=str(index_type).upper(),
+            )
+        except GraphBoundaryError as exc:
+            raise TraverseAdapterError(
+                f"malformed SHOW INDEXES row for {index_name!r}: {exc}"
+            ) from exc
+
+    async def _acquire_fulltext_write(self) -> str | None:
+        self._require_private_grant_if_claimed()
+        if self._private_backend is None:
+            return None
+        if self._private_grant is None:
+            raise PrivateBackendGrantError(
+                "adapter is not bound to a managed private run backend"
+            )
+        return await self._private_backend.acquire_private_write(
+            self._private_grant
+        )
+
+    async def _release_fulltext_write(self, token: str | None) -> None:
+        if (
+            token is None
+            or self._private_backend is None
+            or self._private_grant is None
+        ):
+            return
+        await self._private_backend.release_private_write(
+            self._private_grant, token
+        )
+
+    async def inspect_fulltext_index(self, index_name: str) -> FulltextIndexInfo | None:
+        self._require("fulltext_index")
+        self._require_private_grant_if_claimed()
+        self._open_graph()
+        _require_identifier(index_name, "index_name")
+        return self._inspect_fulltext_index_sync(index_name)
+
+    async def create_fulltext_index(
+        self, spec: FulltextIndexSpec
+    ) -> FulltextIndexInfo:
+        self._require("fulltext_index")
+        self._require_private_grant_if_claimed()
+        self._open_graph()
+        if not isinstance(spec, FulltextIndexSpec):
+            raise TraverseAdapterError("spec must be a FulltextIndexSpec")
+        _require_identifier(spec.index_name, "index_name")
+        _require_identifier(spec.label, "label")
+        _require_identifier(spec.property, "property")
+        _require_identifier(spec.analyzer, "analyzer")
+        token = await self._acquire_fulltext_write()
+        try:
+            cypher = (
+                f"CREATE FULLTEXT INDEX {spec.index_name} FOR (n:{spec.label}) "
+                f"ON EACH [n.{spec.property}] OPTIONS "
+                "{ indexConfig: {`fulltext.analyzer`: '" + spec.analyzer + "'} }"
+            )
+            self._client.query(cypher)
+            self._client.query("CALL db.awaitIndexes()")
+            info = self._inspect_fulltext_index_sync(spec.index_name)
+            if info is None:
+                raise TraverseAdapterError(
+                    f"native fulltext index {spec.index_name!r} was not created"
+                )
+            if (
+                info.index_type != "FULLTEXT"
+                or info.label != spec.label
+                or info.property != spec.property
+            ):
+                raise TraverseAdapterError(
+                    f"native fulltext index {spec.index_name!r} does not match the declared definition"
+                )
+            return info
+        finally:
+            await self._release_fulltext_write(token)
+
+    async def drop_fulltext_index(self, index_name: str) -> None:
+        self._require("fulltext_index")
+        self._require_private_grant_if_claimed()
+        self._open_graph()
+        _require_identifier(index_name, "index_name")
+        token = await self._acquire_fulltext_write()
+        try:
+            self._client.query(f"DROP INDEX {index_name}")
+            self._client.query("CALL db.awaitIndexes()")
+            if self._inspect_fulltext_index_sync(index_name) is not None:
+                raise TraverseAdapterError(
+                    f"native fulltext index {index_name!r} still exists after drop"
+                )
+        finally:
+            await self._release_fulltext_write(token)
+
+    async def search_fulltext_index(
+        self, index_name: str, query: str, *, limit: int = 100
+    ) -> tuple[FulltextHit, ...]:
+        self._require("fulltext_index")
+        self._require_private_grant_if_claimed()
+        self._open_graph()
+        _require_identifier(index_name, "index_name")
+        if not isinstance(query, str) or not query.strip():
+            raise TraverseAdapterError("query must be a non-empty string")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_LIMIT
+        ):
+            raise TraverseAdapterError("fulltext search limit is out of bounds")
+        rows = self._client.rows(
+            "CALL db.index.fulltext.queryNodes($index_name, $query, $limit) "
+            "YIELD node, score RETURN node.__swe_id AS node_id, "
+            "node.__swe_graph AS graph_id, labels(node) AS labels, "
+            "properties(node) AS properties, score",
+            {"index_name": index_name, "query": query, "limit": limit},
+        )
+        hits: list[FulltextHit] = []
+        readback_chars = 0
+        for row in rows:
+            node_id = row.get("node_id")
+            graph_id = row.get("graph_id")
+            if not isinstance(node_id, str) or not node_id.strip():
+                raise TraverseAdapterError(
+                    "fulltext hit node has no SWE node identity"
+                )
+            if not isinstance(graph_id, str) or not graph_id.strip():
+                raise TraverseAdapterError(
+                    "fulltext hit node has no SWE graph scope"
+                )
+            raw_labels = row.get("labels") or ()
+            if isinstance(raw_labels, str) or not isinstance(raw_labels, Sequence):
+                raise TraverseAdapterError("fulltext hit labels are malformed")
+            properties = row.get("properties")
+            if not isinstance(properties, Mapping):
+                raise TraverseAdapterError(
+                    "fulltext hit properties are malformed"
+                )
+            stripped = _strip_properties(properties)
+            readback_chars += _readback_chars(stripped)
+            if readback_chars > MAX_FULLTEXT_READBACK_CHARS:
+                raise GraphFulltextReadbackError(
+                    "fulltext search readback exceeds the bounded payload size"
+                )
+            hits.append(
+                FulltextHit(
+                    node_id=node_id,
+                    graph_id=graph_id,
+                    score=row.get("score"),
+                    properties=stripped,
+                    labels=tuple(str(label) for label in raw_labels),
+                )
+            )
+        return tuple(hits)
 
     def _open_graph(self) -> str:
         if self._graph_id is None:
