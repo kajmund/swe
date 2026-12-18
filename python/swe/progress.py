@@ -500,7 +500,7 @@ def _reduce_events(
                 and lineage.branch_path
             ):
                 group = groups.get(("map", lineage.map_instance_id))
-                if group is not None:
+                if group is not None and lineage.branch_path in group["spawned_jobs"]:
                     branch_key = (lineage.map_instance_id, lineage.branch_path)
                     if event_type == "NodeFailed":
                         group["failed_jobs"].add(lineage.branch_path)
@@ -581,33 +581,137 @@ def _scope_terminal_task(node_def: Mapping[str, Any]) -> bool:
 def _map_child_has_terminal_task(child_id: Any, nodes: Mapping[str, Any]) -> bool:
     if not isinstance(child_id, str) or not child_id:
         return False
-    pending = [child_id]
-    seen: set[str] = set()
-    while pending:
-        node_id = pending.pop()
-        if node_id in seen:
-            continue
-        seen.add(node_id)
-        node_def = _node_definition(nodes, node_id)
-        node_type = _node_type(node_def)
-        if node_type == "task":
-            if not node_def.get("next"):
-                return True
+    return _job_terminal_observable(child_id, nodes, frozenset(), in_fork_branch=False)
+
+
+def _job_terminal_observable(
+    node_id: str,
+    nodes: Mapping[str, Any],
+    seen: frozenset[str],
+    *,
+    in_fork_branch: bool,
+) -> bool:
+    """Whether every path completes the job via an own-branch terminal task.
+
+    Fork branch terminal tasks complete branches, not the outer job; their
+    join's ``next`` continues the outer job scope (where a terminal task is
+    observable). A join with no ``next`` completes the scope without a terminal
+    task event and is therefore not observable by this projection.
+    """
+
+    if node_id in seen:
+        return False
+    node_def = _node_definition(nodes, node_id)
+    node_type = _node_type(node_def)
+    next_seen = seen | {node_id}
+    if node_type == "task":
+        next_node = node_def.get("next")
+        if not isinstance(next_node, str) or not next_node:
+            return not in_fork_branch
+        return _job_terminal_observable(
+            next_node, nodes, next_seen, in_fork_branch=in_fork_branch
+        )
+    if node_type == "decision":
+        routes = node_def.get("routes")
+        if not isinstance(routes, Mapping) or not routes:
+            return False
+        targets = [target for target in routes.values() if isinstance(target, str) and target]
+        if len(targets) != len(routes):
+            return False
+        return all(
+            _job_terminal_observable(
+                target, nodes, next_seen, in_fork_branch=in_fork_branch
+            )
+            for target in targets
+        )
+    if node_type == "fork":
+        branches = node_def.get("branches")
+        if not isinstance(branches, Mapping) or not branches:
+            return False
+        starts = [start for start in branches.values() if isinstance(start, str) and start]
+        if len(starts) != len(branches):
+            return False
+        if not all(_branch_completes(start, nodes, frozenset()) for start in starts):
+            return False
+        join_node = node_def.get("join")
+        join_def = _node_definition(nodes, join_node)
+        if not join_def:
+            return False
+        next_node = join_def.get("next")
+        if not isinstance(next_node, str) or not next_node:
+            return False
+        return _job_terminal_observable(
+            next_node, nodes, next_seen, in_fork_branch=False
+        )
+    if node_type == "map":
+        join_node = node_def.get("join")
+        join_def = _node_definition(nodes, join_node)
+        next_node = join_def.get("next") if join_def else None
+        if not isinstance(next_node, str) or not next_node:
             next_node = node_def.get("next")
-            if isinstance(next_node, str) and next_node:
-                pending.append(next_node)
-        elif node_type == "decision":
-            routes = node_def.get("routes")
-            if isinstance(routes, Mapping):
-                for target in routes.values():
-                    if isinstance(target, str) and target:
-                        pending.append(target)
-        elif node_type in _CONTAINER_TYPES:
-            next_node = node_def.get("next")
-            if isinstance(next_node, str) and next_node:
-                pending.append(next_node)
+        if not isinstance(next_node, str) or not next_node:
+            return False
+        return _job_terminal_observable(
+            next_node, nodes, next_seen, in_fork_branch=in_fork_branch
+        )
     return False
 
+
+def _branch_completes(
+    node_id: str,
+    nodes: Mapping[str, Any],
+    seen: frozenset[str],
+) -> bool:
+    """Whether one fork branch reaches a completion inside that branch."""
+
+    if node_id in seen:
+        return False
+    node_def = _node_definition(nodes, node_id)
+    node_type = _node_type(node_def)
+    next_seen = seen | {node_id}
+    if node_type == "task":
+        next_node = node_def.get("next")
+        if not isinstance(next_node, str) or not next_node:
+            return True
+        return _branch_completes(next_node, nodes, next_seen)
+    if node_type == "decision":
+        routes = node_def.get("routes")
+        if not isinstance(routes, Mapping) or not routes:
+            return False
+        targets = [target for target in routes.values() if isinstance(target, str) and target]
+        if len(targets) != len(routes):
+            return False
+        return all(_branch_completes(target, nodes, next_seen) for target in targets)
+    if node_type == "fork":
+        branches = node_def.get("branches")
+        if not isinstance(branches, Mapping) or not branches:
+            return False
+        starts = [start for start in branches.values() if isinstance(start, str) and start]
+        if len(starts) != len(branches):
+            return False
+        if not all(_branch_completes(start, nodes, frozenset()) for start in starts):
+            return False
+        join_node = node_def.get("join")
+        join_def = _node_definition(nodes, join_node)
+        next_node = join_def.get("next") if join_def else None
+        if isinstance(next_node, str) and next_node:
+            return _branch_completes(next_node, nodes, next_seen)
+        return True
+    if node_type == "map":
+        join_node = node_def.get("join")
+        join_def = _node_definition(nodes, join_node)
+        next_node = join_def.get("next") if join_def else None
+        if not isinstance(next_node, str) or not next_node:
+            next_node = node_def.get("next")
+        if isinstance(next_node, str) and next_node:
+            return _branch_completes(next_node, nodes, next_seen)
+        return True
+    if node_type == "join":
+        next_node = node_def.get("next")
+        if isinstance(next_node, str) and next_node:
+            return _branch_completes(next_node, nodes, next_seen)
+        return True
+    return False
 
 def _note_branch_active(
     branch_active: dict[tuple[str, str], set[str]],

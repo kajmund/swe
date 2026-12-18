@@ -129,14 +129,19 @@ a previously unknown total). A fork without a usable branch map reports
 Counts never guess:
 
 - `spawned` is the number of distinct observed `BranchSpawned` jobs.
-- For a map whose child reachable graph contains a terminal task (a task with
-  no `next`), a job completes when its terminal task emits `NodeCompleted` and
-  no other invocation remains active in that `(map_instance_id, branch_path)`
-  job; `NodeFailed` counts the job as failed. `completed`, `failed`, `active`
-  and `remaining` are then actual integers.
-- For a fork, or a map child graph with no terminal task, branch completion is
-  not part of the public event vocabulary. Those fields are `null` with the
-  explicit reason `fork_branch_completion_not_observable` or
+- For a map whose child graph has an observable completion path (every
+  decision route and fork branch completes, fork branches resume through
+  `join.next`, and the job's own branch path reaches a terminal task — a task
+  with no `next`), a job completes when its own-branch terminal task emits
+  `NodeCompleted` and no other invocation remains active in that
+  `(map_instance_id, branch_path)` job; `NodeFailed` in the job's own branch
+  path counts the job as failed. Terminal tasks inside a nested fork branch
+  have nested `branch_path` values and are never counted as extra outer jobs.
+  `completed`, `failed`, `active` and `remaining` are then actual integers.
+- For a fork, or a map child graph whose completion requires a join without a
+  terminal task (or another path with no observable own-branch terminal task),
+  completion is not part of the public event vocabulary. Those fields are
+  `null` with the explicit reason `fork_branch_completion_not_observable` or
   `map_child_completion_not_observable`; `spawned` and a known `total` remain
   available.
 - `active = max(spawned - completed - failed, 0)`;
@@ -152,11 +157,12 @@ Counts never guess:
     sticky: a later event never repopulates `total`;
   - `fork_branches_unknown`: the definition has no fork branch map.
   When `total` is `null`, `remaining` is also `null` with the same reason.
-- `state` is `completed` only for a map whose known total has every job
-  completed and none failed. A non-completed group on a terminal run is not
-  `running`: it reports the terminal status (`failed`, `cancelled`,
-  `incomplete`, or `completed` as applicable). Otherwise `state` is `running`
-  or `unknown` as applicable.
+- `state` precedence: `completed` when a map's known total has every job
+  completed and none failed; otherwise on a terminal run `state` is the
+  terminal `RunRecord.status` (`failed`, `cancelled`, `incomplete`, or
+  `completed`) — so a terminal unobservable, conflicted or zero-item group can
+  carry the terminal status while its counts remain `null`; otherwise `state`
+  is `running` or `unknown` as applicable.
 
 No derived percentage, phase name or domain label is produced by SWE.
 

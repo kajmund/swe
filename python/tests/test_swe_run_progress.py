@@ -12,7 +12,8 @@ pytest.importorskip("swe_native")
 
 from swe.effect_journal import begin_external_effect
 from swe.progress import RUN_PROGRESS_SCHEMA, project_run_progress
-from swe.run_store import MemoryRunStore, RunRecord, WorkflowResources
+from swe.run_store import InvocationRecord, MemoryRunStore, RunRecord, WorkflowResources
+from swe.state_session import StatefulNodePolicy
 from swe.runtime import WorkflowRunner, run_workflow
 from swe.runtime_clock import FrozenClock
 from swe_runtime_helpers import compile_runtime
@@ -510,6 +511,34 @@ def test_older_branch_stream_without_total_reports_unknown_or_definition_total()
     assert fork_group.unknown_reasons["remaining"] == "fork_branch_completion_not_observable"
 
 
+def test_zero_item_map_on_terminal_run_is_not_running() -> None:
+    compiled = _map_flow()
+    instance = "map-empty"
+    events = [
+        _event(
+            1,
+            "NodeScheduled",
+            node_id="fanout",
+            instance_id=instance,
+            lineage={
+                "branch_path": "",
+                "fork_instance_id": None,
+                "map_instance_id": instance,
+                "loop_epoch": 0,
+            },
+        )
+    ]
+    record = _synthetic_record(compiled, status="completed")
+    progress = project_run_progress(compiled, record, events)
+    assert progress.active_steps == ()
+    group = progress.job_groups[0]
+    assert group.spawned == 0
+    assert group.total is None
+    assert group.unknown_reasons["total"] == "map_total_not_recorded"
+    assert group.state == "completed"
+    assert group.active == 0
+
+
 def test_terminal_progress_keeps_elapsed_when_observation_clock_mismatches() -> None:
     compiled = _task_flow()
     record = RunRecord(
@@ -816,3 +845,150 @@ async def test_multi_node_map_child_completion_is_counted() -> None:
     assert group.active == 0
     assert group.remaining == 0
     assert group.state == "completed"
+
+
+def _nested_fork_flow(*, join_next: bool = True, direct_fork: bool = False) -> Any:
+    join_node: dict[str, Any] = {"type": "join", "mode": "all"}
+    if join_next:
+        join_node["next"] = "after"
+    nodes: dict[str, Any] = {
+        "fanout": {
+            "type": "map",
+            "items": "$.needs",
+            "child": "fork" if direct_fork else "gate",
+            "concurrency": 1,
+            "next": "done",
+        },
+        "fork": {
+            "type": "fork",
+            "branches": {"left": "left", "right": "right"},
+            "join": "j",
+        },
+        "left": {"type": "task", "handler": "demo.ok"},
+        "right": {"type": "task", "handler": "demo.ok"},
+        "j": join_node,
+        "done": {"type": "end", "status": "completed"},
+    }
+    if join_next:
+        nodes["after"] = {"type": "task", "handler": "demo.ok"}
+    if not direct_fork:
+        nodes["gate"] = {
+            "type": "decision",
+            "evaluator": "expression",
+            "condition": {"eq": [{"var": "$.input.flag"}, {"const": True}]},
+            "routes": {"true": "fork", "false": "last"},
+        }
+        nodes["last"] = {"type": "task", "handler": "demo.ok"}
+    return compile_runtime(
+        nodes,
+        name="nested_fork_map_child",
+        entrypoint="fanout",
+        limits={"max_steps": 80, "max_depth": 4, "timeout_seconds": 30},
+        handlers=frozenset({"demo.ok"}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "join_next", "direct_fork", "expected_completed"),
+    [
+        ("decision_to_fork_join_next", True, False, 1),
+        ("decision_to_fork_terminal_join", False, False, None),
+        ("direct_fork_join_next", True, True, 1),
+    ],
+)
+async def test_nested_fork_map_child_counts_do_not_overcount(
+    label: str, join_next: bool, direct_fork: bool, expected_completed: int | None
+) -> None:
+    compiled = _nested_fork_flow(join_next=join_next, direct_fork=direct_fork)
+
+    async def ok(_payload: dict[str, object]) -> dict[str, object]:
+        return {}
+
+    store = MemoryRunStore()
+    result = await WorkflowRunner(
+        compiled,
+        {"demo.ok": ok},
+        run_store=store,
+        clock=FrozenClock(0),
+    ).run({"needs": [1], "flag": True}, run_id=f"nested-{label}")
+    assert result.status == "completed"
+    record = await store.load_run(f"nested-{label}")
+    assert record is not None
+    progress = project_run_progress(compiled, record, await store.events(f"nested-{label}"))
+    outer = next(
+        group for group in progress.job_groups if group.container_node_id == "fanout"
+    )
+    assert outer.total == 1
+    assert outer.spawned == 1
+    if expected_completed is None:
+        assert outer.completed is None
+        assert outer.unknown_reasons["completed"] == "map_child_completion_not_observable"
+        assert outer.state == "completed"
+    else:
+        assert outer.completed == expected_completed
+        assert outer.completed <= outer.spawned
+        assert outer.failed == 0
+        assert outer.remaining == 0
+        assert outer.state == "completed"
+
+
+async def test_fail_closed_stateful_resume_notifies_progress_sink() -> None:
+    compiled = compile_runtime(
+        {
+            "materialize": {
+                "type": "task",
+                "handler": "demo.materialize",
+                "next": "done",
+            },
+            "done": {"type": "end", "status": "completed"},
+        },
+        name="stateful_fail_closed",
+        entrypoint="materialize",
+        limits={"max_steps": 8, "max_depth": 2, "timeout_seconds": 30},
+        handlers=frozenset({"demo.materialize"}),
+    )
+    store = MemoryRunStore()
+    await store.record(
+        RunRecord(
+            run_id="stateful-fail-closed",
+            definition_sha256=compiled.sha256,
+            status="running",
+            input={},
+            output={},
+            error=None,
+            started_at_ms=0,
+            updated_at_ms=0,
+            finished_at_ms=None,
+            last_seq=0,
+        ),
+        invocation=InvocationRecord(
+            "inv-1", "materialize", True, {"ok": True}, None
+        ),
+    )
+    snapshots: list[Any] = []
+
+    async def rehydrate(_payload: dict[str, object]) -> dict[str, object]:
+        return {"ok": True}
+
+    async def must_not_run(_payload: dict[str, object]) -> dict[str, object]:
+        raise AssertionError("stateful fail-closed resume must not dispatch")
+
+    resumed = await WorkflowRunner(
+        compiled,
+        {"demo.materialize": must_not_run},
+        resources=WorkflowResources(
+            state_session=lambda run_id: f"session-{run_id}",
+            stateful_nodes={
+                "materialize": StatefulNodePolicy(rehydrate=rehydrate)
+            },
+            progress_sink=snapshots.append,
+        ),
+        run_store=store,
+        clock=FrozenClock(0),
+    ).resume("stateful-fail-closed")
+    assert resumed.status == "failed"
+    assert resumed.error is not None
+    assert resumed.error["kind"] == "state_session"
+    assert snapshots
+    assert snapshots[-1].status == "failed"
+    assert snapshots[-1].active_steps == ()
