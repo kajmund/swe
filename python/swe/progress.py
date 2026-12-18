@@ -208,6 +208,8 @@ def project_run_progress(
 
     active, groups, latest = _reduce_events(nodes, ordered)
     status = str(record.status)
+    if status in _TERMINAL_STATUSES:
+        active = {}
     timeout_seconds = _timeout_seconds(document)
     (
         deadline_at_ms,
@@ -254,15 +256,17 @@ def project_run_progress(
 
 
 def _ordered_events(events: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    indexed: list[tuple[int, int, Mapping[str, Any]]] = []
+    indexed: list[tuple[int, int, int, Mapping[str, Any]]] = []
     for position, event in enumerate(events):
         if not isinstance(event, Mapping):
             raise TypeError("events must contain mappings")
         seq = event.get("seq")
-        key = seq if isinstance(seq, int) and not isinstance(seq, bool) else position
-        indexed.append((key, position, event))
-    indexed.sort(key=lambda item: (item[0], item[1]))
-    return [item[2] for item in indexed]
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            indexed.append((0, seq, position, event))
+        else:
+            indexed.append((1, 0, position, event))
+    indexed.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in indexed]
 
 
 def _timeout_seconds(document: Mapping[str, Any]) -> int | None:
@@ -322,6 +326,21 @@ def _timing(
         unknown["remaining_ms"] = "timeout_unknown"
 
     observed = _int_or_none(now_ms)
+    if terminal:
+        elapsed = finished - started if finished is not None else None
+        if elapsed is None:
+            unknown["elapsed_ms"] = "invalid_run_timestamps"
+        unknown["remaining_ms"] = "run_terminal"
+        unknown["inactivity_ms"] = "run_terminal"
+        if now_ms is not None:
+            if observed is None:
+                unknown["observed_at_ms"] = "invalid_observation_clock"
+                observed = None
+            elif observed < started or observed < updated:
+                unknown["observed_at_ms"] = "clock_domain_mismatch"
+                observed = None
+        return deadline, elapsed, None, None, observed, unknown
+
     if now_ms is not None and observed is None:
         for field_name in _TIMING_FIELDS:
             unknown.setdefault(field_name, "invalid_observation_clock")
@@ -331,14 +350,6 @@ def _timing(
         for field_name in _TIMING_FIELDS:
             unknown[field_name] = "clock_domain_mismatch"
         return deadline, None, None, None, None, unknown
-
-    if terminal:
-        elapsed = finished - started if finished is not None else None
-        if elapsed is None:
-            unknown["elapsed_ms"] = "invalid_run_timestamps"
-        unknown["remaining_ms"] = "run_terminal"
-        unknown["inactivity_ms"] = "run_terminal"
-        return deadline, elapsed, None, None, observed, unknown
 
     if observed is None:
         for field_name in _TIMING_FIELDS:
@@ -360,7 +371,7 @@ def _lineage_from_event(event: Mapping[str, Any]) -> ProgressLineage | None:
     if not isinstance(raw, Mapping):
         return None
     branch_path = raw.get("branch_path")
-    if not isinstance(branch_path, str) or not branch_path:
+    if not isinstance(branch_path, str):
         return None
     fork_id = raw.get("fork_instance_id")
     map_id = raw.get("map_instance_id")
@@ -417,6 +428,7 @@ def _reduce_events(
 ]:
     active: dict[str, dict[str, Any]] = {}
     groups: dict[tuple[str, str], dict[str, Any]] = {}
+    branch_active: dict[tuple[str, str], set[str]] = {}
     latest: ProgressLatestActivity | None = None
     for event in events:
         event_type = event.get("type")
@@ -452,12 +464,14 @@ def _reduce_events(
                         "state": "scheduled",
                         "lineage": lineage,
                     }
+                _note_branch_active(branch_active, lineage, instance_id)
         elif event_type in {"NodeStarted", "ProviderInvoked"}:
             if instance_id is not None and node_id is not None:
                 node_def = _node_definition(nodes, node_id)
                 node_type = _node_type(node_def)
                 if node_type in _CONTAINER_TYPES:
                     continue
+                _note_branch_active(branch_active, lineage, instance_id)
                 step = active.get(instance_id)
                 if step is None:
                     step = {
@@ -478,19 +492,24 @@ def _reduce_events(
         elif event_type in {"NodeCompleted", "NodeFailed"}:
             if instance_id is not None:
                 active.pop(instance_id, None)
+                _discard_branch_active(branch_active, lineage, instance_id)
             if (
                 node_id is not None
                 and lineage is not None
                 and lineage.map_instance_id is not None
+                and lineage.branch_path
             ):
                 group = groups.get(("map", lineage.map_instance_id))
                 if group is not None:
-                    _count_map_job_outcome(
-                        group,
-                        node_id,
-                        lineage,
-                        completed=event_type == "NodeCompleted",
-                    )
+                    branch_key = (lineage.map_instance_id, lineage.branch_path)
+                    if event_type == "NodeFailed":
+                        group["failed_jobs"].add(lineage.branch_path)
+                    else:
+                        node_def = _node_definition(nodes, node_id)
+                        if _scope_terminal_task(node_def) and not branch_active.get(
+                            branch_key
+                        ):
+                            group["completed_jobs"].add(lineage.branch_path)
         elif event_type == "BranchSpawned":
             _record_branch_spawn(groups, nodes, node_id, lineage, event)
     return active, groups, latest
@@ -547,12 +566,78 @@ def _annotate_group_completability(
         group["unknown"]["completed"] = "fork_branch_completion_not_observable"
         return
     child_id = group.get("child_node_id")
-    child_def = _node_definition(nodes, child_id)
-    child_type = _node_type(child_def)
-    if child_id and child_type == "task" and not child_def.get("next"):
+    if _map_child_has_terminal_task(child_id, nodes):
         return
     for field_name in ("completed", "failed", "active", "remaining"):
         group["unknown"][field_name] = "map_child_completion_not_observable"
+
+
+def _scope_terminal_task(node_def: Mapping[str, Any]) -> bool:
+    """A task with no next completes its scope (and therefore a map child)."""
+
+    return _node_type(node_def) == "task" and not node_def.get("next")
+
+
+def _map_child_has_terminal_task(child_id: Any, nodes: Mapping[str, Any]) -> bool:
+    if not isinstance(child_id, str) or not child_id:
+        return False
+    pending = [child_id]
+    seen: set[str] = set()
+    while pending:
+        node_id = pending.pop()
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        node_def = _node_definition(nodes, node_id)
+        node_type = _node_type(node_def)
+        if node_type == "task":
+            if not node_def.get("next"):
+                return True
+            next_node = node_def.get("next")
+            if isinstance(next_node, str) and next_node:
+                pending.append(next_node)
+        elif node_type == "decision":
+            routes = node_def.get("routes")
+            if isinstance(routes, Mapping):
+                for target in routes.values():
+                    if isinstance(target, str) and target:
+                        pending.append(target)
+        elif node_type in _CONTAINER_TYPES:
+            next_node = node_def.get("next")
+            if isinstance(next_node, str) and next_node:
+                pending.append(next_node)
+    return False
+
+
+def _note_branch_active(
+    branch_active: dict[tuple[str, str], set[str]],
+    lineage: ProgressLineage | None,
+    instance_id: str | None,
+) -> None:
+    if lineage is None or not lineage.map_instance_id or not lineage.branch_path:
+        return
+    if instance_id is None:
+        return
+    branch_active.setdefault(
+        (lineage.map_instance_id, lineage.branch_path), set()
+    ).add(instance_id)
+
+
+def _discard_branch_active(
+    branch_active: dict[tuple[str, str], set[str]],
+    lineage: ProgressLineage | None,
+    instance_id: str | None,
+) -> None:
+    if lineage is None or not lineage.map_instance_id or not lineage.branch_path:
+        return
+    key = (lineage.map_instance_id, lineage.branch_path)
+    entries = branch_active.get(key)
+    if entries is None:
+        return
+    if instance_id is not None:
+        entries.discard(instance_id)
+    if not entries:
+        branch_active.pop(key, None)
 
 
 def _payload_total(event: Mapping[str, Any] | None) -> int | None:
@@ -605,43 +690,23 @@ def _record_branch_spawn(
             job_key = f"{job_key}:{branch}"
     group["spawned_jobs"].add(job_key)
     total = _payload_total(event)
-    if (
-        total is not None
-        and group["container_type"] == "map"
-        and total != group["total"]
-    ):
-        if group["total"] is None:
-            group["total"] = total
-            group["unknown"].pop("total", None)
-        else:
-            group["map_total_conflict"] = True
-            group["unknown"]["total"] = "conflicting_map_total"
+    if group["container_type"] == "map":
+        if group["map_total_conflict"]:
             group["total"] = None
-
-
-def _count_map_job_outcome(
-    group: dict[str, Any],
-    node_id: str,
-    lineage: ProgressLineage,
-    *,
-    completed: bool,
-) -> None:
-    if group["container_type"] != "map":
-        return
-    if group.get("child_node_id") != node_id:
-        return
-    if any(
-        reason == "map_child_completion_not_observable"
-        for reason in group["unknown"].values()
-    ):
-        return
-    key = lineage.branch_path
-    if key in group["completed_jobs"] or key in group["failed_jobs"]:
-        return
-    if completed:
-        group["completed_jobs"].add(key)
-    else:
-        group["failed_jobs"].add(key)
+            group["unknown"]["total"] = "conflicting_map_total"
+        elif total is not None:
+            if group["total"] is None:
+                group["total"] = total
+                group["unknown"].pop("total", None)
+            elif total != group["total"]:
+                group["map_total_conflict"] = True
+                group["total"] = None
+                group["unknown"]["total"] = "conflicting_map_total"
+        elif group["total"] is None:
+            group["unknown"]["total"] = "total_not_recorded"
+    elif total is not None and group["total"] is None:
+        group["total"] = total
+        group["unknown"].pop("total", None)
 
 
 def _finish_group(group: dict[str, Any], *, status: str) -> ProgressJobGroup:
@@ -649,6 +714,7 @@ def _finish_group(group: dict[str, Any], *, status: str) -> ProgressJobGroup:
     spawned = len(group["spawned_jobs"])
     total = group["total"]
     container_type = group["container_type"]
+    terminal = status in _TERMINAL_STATUSES
     completed: int | None
     failed: int | None
     active: int | None
@@ -664,30 +730,44 @@ def _finish_group(group: dict[str, Any], *, status: str) -> ProgressJobGroup:
             unknown.pop("remaining", None)
         else:
             remaining = None
-            unknown.setdefault("remaining", "total_unknown")
+            total_reason = unknown.get("total", "total_unknown")
+            unknown.setdefault("total", total_reason)
+            unknown.setdefault("remaining", total_reason)
     else:
         completed = None
         failed = None
         active = None
         remaining = None
-        unknown.setdefault("completed", "completion_not_observable")
-        unknown.setdefault("failed", "completion_not_observable")
-        unknown.setdefault("active", "completion_not_observable")
-        unknown.setdefault("remaining", "completion_not_observable")
+        reason = (
+            "fork_branch_completion_not_observable"
+            if container_type == "fork"
+            else "map_child_completion_not_observable"
+        )
+        for field_name in ("completed", "failed", "active", "remaining"):
+            unknown.setdefault(field_name, reason)
     if total is None:
-        unknown.setdefault("total", "total_unknown")
-        unknown.setdefault("remaining", "total_unknown")
+        total_reason = unknown.get("total", "total_unknown")
+        unknown.setdefault("total", total_reason)
+        unknown.setdefault("remaining", total_reason)
+    if terminal:
+        # A terminal run has no active execution, even when the native machine
+        # cancelled pending siblings without a per-node terminal event.
+        if active is not None:
+            active = 0
     if (
         container_type == "map"
         and total is not None
         and completed is not None
         and failed is not None
-        and completed + failed >= total
+        and completed == total
+        and failed == 0
     ):
         state = "completed"
     elif container_type == "map" and total is not None and spawned > total:
         state = "unknown"
         unknown["spawned"] = "spawned_exceeds_total"
+    elif terminal:
+        state = status
     elif container_type == "map" and completed is not None:
         state = "running"
     else:

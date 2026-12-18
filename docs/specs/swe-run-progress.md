@@ -109,6 +109,9 @@ A step is an SWD node invocation currently scheduled or started, derived from
 (`state: started`). `NodeCompleted` and `NodeFailed` remove that instance.
 Map and fork container nodes are represented as `job_groups`, not active
 steps. `node_type` and `handler`/`provider` come from the compiled definition.
+For any terminal `RunRecord.status` (`completed`, `incomplete`, `failed`,
+`cancelled`) `active_steps` is empty: a terminal run has no active execution,
+including cancelled sibling invocations that never emitted a per-node event.
 Unknown event kinds are ignored for structural fields; the latest event is
 still reported.
 
@@ -117,40 +120,55 @@ still reported.
 A group represents one observed `map` or `fork` container instance. It is
 created from the container's `NodeScheduled` event or its first
 `BranchSpawned` event. Runtime `BranchSpawned` events include the generic
-`total` count (`items.len()` for maps, `branches.len()` for forks); older
-event streams without `total` yield `total: null` and
-`unknown_reasons.total = "total_not_recorded"` (or `"map_total_not_recorded"`
-when no branch was observed).
+`total` count (`items.len()` for maps, `branches.len()` for forks). For maps
+the recorded event total is used; for forks `total` is derived from the
+compiled definition's branch map (and the event total is used only if it fills
+a previously unknown total). A fork without a usable branch map reports
+`total: null` with `unknown_reasons.total = "fork_branches_unknown"`.
 
 Counts never guess:
 
 - `spawned` is the number of distinct observed `BranchSpawned` jobs.
-- For a map whose `child` is a terminal `task` (no `next`), job completion and
-  failure are counted from child `NodeCompleted` / `NodeFailed` events carrying
-  the container's `map_instance_id`; `completed`, `failed`, `active` and
-  `remaining` are then actual integers.
-- For a map child that can execute more than one node, or for fork branches,
-  branch-completion events are not part of the public event vocabulary. Those
-  fields are `null` with an explicit reason such as
-  `map_child_completion_not_observable` or
-  `fork_branch_completion_not_observable`; `spawned` and known `total` remain
+- For a map whose child reachable graph contains a terminal task (a task with
+  no `next`), a job completes when its terminal task emits `NodeCompleted` and
+  no other invocation remains active in that `(map_instance_id, branch_path)`
+  job; `NodeFailed` counts the job as failed. `completed`, `failed`, `active`
+  and `remaining` are then actual integers.
+- For a fork, or a map child graph with no terminal task, branch completion is
+  not part of the public event vocabulary. Those fields are `null` with the
+  explicit reason `fork_branch_completion_not_observable` or
+  `map_child_completion_not_observable`; `spawned` and a known `total` remain
   available.
 - `active = max(spawned - completed - failed, 0)`;
-  `remaining = max(total - completed - failed, 0)` when total is known.
-- Conflicting recorded totals yield `total: null` and
-  `unknown_reasons.total = "conflicting_map_total"`.
-- `state` is `completed` only when a map's known total has all jobs
-  completed/failed; otherwise it is `running` or `unknown` as applicable.
+  `remaining = max(total - completed - failed, 0)` when total is known. For a
+  terminal run `active` is `0` whenever the field is known (no active work),
+  including cancelled siblings that have no per-node terminal event.
+- `total` is `null` in these cases, with the stated reason:
+  - `map_total_not_recorded`: the map group was created from `NodeScheduled`
+    and no branch has yet been observed (including a zero-item map);
+  - `total_not_recorded`: a map `BranchSpawned` event was observed without a
+    `total` field (older event stream);
+  - `conflicting_map_total`: recorded map totals disagree. This state is
+    sticky: a later event never repopulates `total`;
+  - `fork_branches_unknown`: the definition has no fork branch map.
+  When `total` is `null`, `remaining` is also `null` with the same reason.
+- `state` is `completed` only for a map whose known total has every job
+  completed and none failed. A non-completed group on a terminal run is not
+  `running`: it reports the terminal status (`failed`, `cancelled`,
+  `incomplete`, or `completed` as applicable). Otherwise `state` is `running`
+  or `unknown` as applicable.
 
 No derived percentage, phase name or domain label is produced by SWE.
 
 ### Latest activity and error
 
-`latest_activity` is the event with the greatest `seq` (or last event when
-`seq` is missing): `seq`, `type`, `node_id`, `node_instance_id`, optional
-lineage. Per-event wall-clock timestamps do not exist in the runtime event
-stream, so no timestamp is invented for an event. `error` is the persisted
-`RunRecord.error` mapping (or `None`); it is not derived from prose.
+`latest_activity` is the event with the greatest `seq`; events missing `seq`
+are ordered after all sequenced events in their input order, so an unsequenced
+tail is not moved before earlier numbered events. It carries `seq`, `type`,
+`node_id`, `node_instance_id`, and optional lineage (root lineage is preserved
+with `branch_path: ""`). Per-event wall-clock timestamps do not exist in the
+runtime event stream, so no timestamp is invented for an event. `error` is the
+persisted `RunRecord.error` mapping (or `None`); it is not derived from prose.
 
 ### Time and clock domain
 
@@ -176,9 +194,15 @@ domain as the stored run timestamps.
   `elapsed_ms = finished_at_ms - started_at_ms` when the persisted timestamps
   are valid; `remaining_ms` and `inactivity_ms` are `null` with reason
   `run_terminal` (not applicable after termination). Terminal elapsed does not
-  require `now_ms`.
+  require `now_ms` and is preserved even if a supplied `now_ms` is invalid or
+  belongs to another clock domain; in that case `observed_at_ms` is `null` with
+  `unknown_reasons.observed_at_ms` (`clock_domain_mismatch` or
+  `invalid_observation_clock`).
 - Malformed/inconsistent persisted timestamps yield `null` timing fields with
   `invalid_run_timestamps`.
+- `timeout_seconds` missing/invalid yields `deadline_at_ms: null` and
+  `remaining_ms: null` with reason `timeout_unknown` (unless terminal, where
+  `run_terminal` applies).
 
 `unknown_reasons` maps each unknown/unavailable timing field name to a stable
 machine-readable reason. A `null` value in the schema is never silently
@@ -190,7 +214,8 @@ The runtime computes the projection after every transition (the same boundary
 where `RunStore.record` persists the new `RunRecord` and events), invokes
 `progress_sink` when configured, and keeps the live snapshot available through
 `WorkflowRunner.progress(run_id)`. It does not poll or create a background
-task.
+task. Fail-closed resume paths that persist a terminal failed record also
+notify `progress_sink` with that record and the stored events.
 
 For a persisted run, or after a process restart, a host loads `RunRecord` and
 events through its existing `RunStore` public methods and calls

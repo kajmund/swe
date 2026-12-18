@@ -616,12 +616,27 @@ async def _notify_progress(
     events: Sequence[Mapping[str, Any]],
     now_ms: int,
 ) -> None:
-    sink = driver.progress_sink
+    await _notify_progress_sink(
+        driver.progress_sink,
+        driver.compiled,
+        record,
+        events,
+        now_ms,
+    )
+
+
+async def _notify_progress_sink(
+    sink: Callable[[RunProgress], Any] | None,
+    compiled: CompiledDefinition,
+    record: RunRecord,
+    events: Sequence[Mapping[str, Any]],
+    now_ms: int,
+) -> None:
     if sink is None:
         return
     try:
         snapshot = project_run_progress(
-            driver.compiled,
+            compiled,
             record,
             events,
             now_ms=now_ms,
@@ -766,25 +781,32 @@ async def _fail_closed_stateful_resume(
         ),
         "path": f"nodes.{node_id}",
     }
-    await store.record(
-        RunRecord(
-            run_id=stored.run_id,
-            definition_sha256=stored.definition_sha256,
-            status="failed",
-            input=stored.input,
-            output=stored.output,
-            error=error,
-            started_at_ms=stored.started_at_ms,
-            updated_at_ms=now,
-            finished_at_ms=now,
-            last_seq=stored.last_seq,
-        )
+    failed = RunRecord(
+        run_id=stored.run_id,
+        definition_sha256=stored.definition_sha256,
+        status="failed",
+        input=stored.input,
+        output=stored.output,
+        error=error,
+        started_at_ms=stored.started_at_ms,
+        updated_at_ms=now,
+        finished_at_ms=now,
+        last_seq=stored.last_seq,
+    )
+    await store.record(failed)
+    events = await store.events(stored.run_id)
+    await _notify_progress_sink(
+        runner.resources.progress_sink,
+        runner.compiled,
+        failed,
+        events,
+        now,
     )
     return RunResult(
         run_id=stored.run_id,
         status="failed",
         output=stored.output,
-        events=await store.events(stored.run_id),
+        events=events,
         error=error,
     )
 
@@ -1238,25 +1260,32 @@ async def _fail_closed_resume(
         "message": "unknown external effect pending reconciliation",
         "path": "journal",
     }
-    await store.record(
-        RunRecord(
-            run_id=stored.run_id,
-            definition_sha256=stored.definition_sha256,
-            status="failed",
-            input=stored.input,
-            output=stored.output,
-            error=error,
-            started_at_ms=stored.started_at_ms,
-            updated_at_ms=now,
-            finished_at_ms=now,
-            last_seq=stored.last_seq,
-        )
+    failed = RunRecord(
+        run_id=stored.run_id,
+        definition_sha256=stored.definition_sha256,
+        status="failed",
+        input=stored.input,
+        output=stored.output,
+        error=error,
+        started_at_ms=stored.started_at_ms,
+        updated_at_ms=now,
+        finished_at_ms=now,
+        last_seq=stored.last_seq,
+    )
+    await store.record(failed)
+    events = await store.events(stored.run_id)
+    await _notify_progress_sink(
+        runner.resources.progress_sink,
+        runner.compiled,
+        failed,
+        events,
+        now,
     )
     return RunResult(
         run_id=stored.run_id,
         status="failed",
         output=stored.output,
-        events=await store.events(stored.run_id),
+        events=events,
         error=error,
     )
 

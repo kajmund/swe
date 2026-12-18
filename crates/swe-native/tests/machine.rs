@@ -80,6 +80,19 @@ fn fork_join_waits_for_both_branches() {
     let (mut machine, outcome) =
         start_run(document, &sha, "run-fork".into(), Json::empty_object(), 0).unwrap();
     assert_eq!(outcome.status, RunStatus::Running);
+    let fork_spawned: Vec<u64> = machine
+        .events()
+        .iter()
+        .filter(|event| event.kind == EventKind::BranchSpawned)
+        .filter_map(|event| {
+            event
+                .payload
+                .get("total")
+                .and_then(|value| value.as_number())
+                .and_then(|number| number.as_u64())
+        })
+        .collect();
+    assert_eq!(fork_spawned, vec![2, 2]);
     let ids = invoke_ids(&outcome.effects);
     assert_eq!(ids.len(), 2);
     let left = outcome
@@ -148,6 +161,16 @@ fn map_zero_one_and_many_preserve_order() {
     let one = Json::object([("needs".into(), Json::Array(vec![Json::from(7)]))]);
     let (mut machine, outcome) = start_run(document.clone(), &sha, "map-1".into(), one, 0).unwrap();
     assert_eq!(invoke_ids(&outcome.effects).len(), 1);
+    assert!(machine
+        .events()
+        .iter()
+        .filter(|event| event.kind == EventKind::BranchSpawned)
+        .all(|event| event
+            .payload
+            .get("total")
+            .and_then(|value| value.as_number())
+            .and_then(|number| number.as_u64())
+            == Some(1)));
     let id = invoke_ids(&outcome.effects)[0].clone();
     let done = machine.complete(&id, Json::object([("n".into(), Json::from(7))]), 1);
     assert_eq!(done.status, RunStatus::Completed);
@@ -156,6 +179,16 @@ fn map_zero_one_and_many_preserve_order() {
     let many = Json::object([("needs".into(), Json::Array(items))]);
     let (mut machine, outcome) = start_run(document, &sha, "map-100".into(), many, 0).unwrap();
     assert_eq!(invoke_ids(&outcome.effects).len(), 8);
+    assert!(machine
+        .events()
+        .iter()
+        .filter(|event| event.kind == EventKind::BranchSpawned)
+        .all(|event| event
+            .payload
+            .get("total")
+            .and_then(|value| value.as_number())
+            .and_then(|number| number.as_u64())
+            == Some(100)));
     let mut pending = invoke_ids(&outcome.effects);
     let mut now = 1;
     let mut seen = 0u32;
@@ -565,6 +598,16 @@ fn ready_map_admits_a_dependent_while_a_straggler_is_open() {
         task_item("after_fast", &["fast"]),
     ]);
     let (mut machine, outcome) = start_run(document, &sha, "straggler".into(), input, 0).unwrap();
+    assert!(machine
+        .events()
+        .iter()
+        .filter(|event| event.kind == EventKind::BranchSpawned)
+        .all(|event| event
+            .payload
+            .get("total")
+            .and_then(|value| value.as_number())
+            .and_then(|number| number.as_u64())
+            == Some(3)));
     let open = admitted(&outcome.effects);
     assert_eq!(
         open.iter()
