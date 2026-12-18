@@ -574,6 +574,8 @@ async def _cancel_run(driver: _Driver) -> None:
 
 
 async def _persist(driver: _Driver, invocation: InvocationRecord | None = None) -> None:
+    if driver.run_store is None and driver.progress_sink is None:
+        return
     machine = driver.machine
     events = list(machine.events())
     if driver.run_store is not None:
