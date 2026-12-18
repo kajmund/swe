@@ -15,11 +15,14 @@ import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from swe.budget import RuntimeBudget
 from swe.cache import DecisionCache
 from swe.state_session import StatefulNodePolicy
+
+if TYPE_CHECKING:
+    from swe.progress import RunProgress
 
 
 @dataclass(frozen=True)
@@ -174,6 +177,14 @@ class WorkflowResources:
     decisions and external-delivery nodes cannot be stateful. ``state_session``
     resolves the current verified session id read-only before replay/dispatch
     and budget; missing markers fail closed.
+
+    ``progress_sink`` is an optional host observer for the generic
+    ``RunProgress`` contract (``swe.run-progress.v1``). The runtime computes
+    the snapshot and calls it after every persisted/observed transition, plus
+    once at the initial transition. A sync or async callback is accepted. It
+    is observational: an exception from the callback is ignored so progress
+    reporting can never change run status, routing or replay. It is not a
+    storage interface and requires no RunStore extension.
     """
 
     providers: Mapping[str, Callable[..., Awaitable[Any]]] = field(
@@ -188,3 +199,4 @@ class WorkflowResources:
     effect_deliveries: Mapping[str, str] = field(default_factory=dict)
     state_session: Callable[[str], Any] | None = None
     stateful_nodes: Mapping[str, StatefulNodePolicy] = field(default_factory=dict)
+    progress_sink: Callable[["RunProgress"], Awaitable[None] | None] | None = None

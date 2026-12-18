@@ -61,7 +61,7 @@ import inspect
 import json
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -86,6 +86,7 @@ from swe.invocation_handle import (
     make_invocation_handle,
     request_cancel,
 )
+from swe.progress import RunProgress, project_run_progress
 from swe.run_store import (
     InvocationRecord,
     RunRecord,
@@ -142,6 +143,7 @@ class _Driver:
     last_seq: int
     action_timeouts: Mapping[str, int]
     abandoned: AbandonedWorkRegistry
+    compiled: CompiledDefinition
     budget: RuntimeBudget | None = None
     journal: EffectJournal | None = None
     effect_deliveries: Mapping[str, str] = field(default_factory=dict)
@@ -158,6 +160,8 @@ class _Driver:
     invocation_deadlines: dict[str, int] = field(default_factory=dict)
     action_expired: set[str] = field(default_factory=set)
     interrupt_reason: CancelReason | None = None
+    progress_sink: Callable[[RunProgress], Any] | None = None
+    last_record: RunRecord | None = None
 
 
 try:
@@ -219,6 +223,14 @@ class WorkflowRunner:
         self.compiled = compiled
         self.handlers = handlers
         self.resources = resources or WorkflowResources()
+        if self.resources.progress_sink is not None and not callable(
+            self.resources.progress_sink
+        ):
+            raise SwePreflightError(
+                "progress_sink must be callable",
+                path="progress_sink",
+            )
+        self._active_drivers: dict[str, list[_Driver]] = {}
         self.action_timeouts = _validate_action_timeouts(self.resources.action_timeouts)
         self.effect_deliveries = _validate_effect_deliveries(
             self.resources.effect_deliveries
@@ -243,6 +255,55 @@ class WorkflowRunner:
     @property
     def abandoned_count(self) -> int:
         return self.abandoned.abandoned_count
+
+    def progress(self, run_id: str) -> RunProgress | None:
+        """Return the live generic progress snapshot for one active run.
+
+        Returns ``None`` when the run is not active in this runner. Persisted
+        or restarted runs use :func:`swe.progress.project_run_progress` with
+        the stored ``RunRecord`` and events instead.
+        """
+        drivers = self._active_drivers.get(run_id)
+        if not drivers:
+            return None
+        driver = drivers[-1]
+        now_ms = driver.clock.now_ms()
+        events = list(driver.machine.events())
+        record = driver.last_record
+        if record is None:
+            status = str(driver.machine.status())
+            record = RunRecord(
+                run_id=driver.run_id,
+                definition_sha256=driver.definition_sha256,
+                status=status,
+                input=driver.input_data,
+                output=driver.machine.output(),
+                error=driver.machine.error(),
+                started_at_ms=driver.started_at_ms,
+                updated_at_ms=now_ms,
+                finished_at_ms=now_ms if status != "running" else None,
+                last_seq=int(events[-1]["seq"]) if events else 0,
+            )
+        return project_run_progress(
+            driver.compiled,
+            record,
+            events,
+            now_ms=now_ms,
+        )
+
+    def _register_driver(self, driver: _Driver) -> None:
+        self._active_drivers.setdefault(driver.run_id, []).append(driver)
+
+    def _unregister_driver(self, driver: _Driver) -> None:
+        drivers = self._active_drivers.get(driver.run_id)
+        if drivers is None:
+            return
+        for index, active in enumerate(drivers):
+            if active is driver:
+                del drivers[index]
+                break
+        if not drivers:
+            self._active_drivers.pop(driver.run_id, None)
 
     async def run(
         self,
@@ -285,6 +346,7 @@ class WorkflowRunner:
             state_session_id=state_session_id,
             stateful_nodes=stateful_nodes,
         ))
+        self._register_driver(driver)
         try:
             await _persist(driver)
             return await self._execute(driver, outcome)
@@ -292,6 +354,7 @@ class WorkflowRunner:
             await _seal_task_cancel(driver)
             raise
         finally:
+            self._unregister_driver(driver)
             await reap_owned(
                 driver.pending,
                 driver.cancel_task,
@@ -379,12 +442,14 @@ class WorkflowRunner:
             state_session_id=state_session_id,
             stateful_nodes=stateful_nodes,
         ))
+        self._register_driver(driver)
         try:
             return await self._execute(driver, outcome)
         except asyncio.CancelledError:
             await _seal_task_cancel(driver)
             raise
         finally:
+            self._unregister_driver(driver)
             await reap_owned(
                 driver.pending,
                 driver.cancel_task,
@@ -433,6 +498,8 @@ def _build_driver(runner: WorkflowRunner, start: _RunStart) -> _Driver:
         state_session_id=start.state_session_id,
         stateful_nodes=start.stateful_nodes,
         state_session_provider=runner.resources.state_session,
+        compiled=runner.compiled,
+        progress_sink=runner.resources.progress_sink,
     )
 
 
@@ -507,33 +574,80 @@ async def _cancel_run(driver: _Driver) -> None:
 
 
 async def _persist(driver: _Driver, invocation: InvocationRecord | None = None) -> None:
-    if driver.run_store is None:
+    if driver.run_store is None and driver.progress_sink is None:
         return
     machine = driver.machine
     events = list(machine.events())
-    new_events = events[driver.persisted_events:]
-    driver.persisted_events = len(events)
-    if new_events:
-        driver.last_seq = int(new_events[-1]["seq"])
+    if driver.run_store is not None:
+        new_events = events[driver.persisted_events:]
+        driver.persisted_events = len(events)
+        if new_events:
+            driver.last_seq = int(new_events[-1]["seq"])
+    else:
+        new_events = []
+        if events:
+            driver.last_seq = int(events[-1]["seq"])
     status = machine.status()
     now = driver.clock.now_ms()
-    await _persist_journal(driver)
-    await driver.run_store.record(
-        RunRecord(
-            run_id=driver.run_id,
-            definition_sha256=driver.definition_sha256,
-            status=status,
-            input=driver.input_data,
-            output=machine.output(),
-            error=machine.error(),
-            started_at_ms=driver.started_at_ms,
-            updated_at_ms=now,
-            finished_at_ms=now if status != "running" else None,
-            last_seq=driver.last_seq,
-        ),
-        events=new_events,
-        invocation=invocation,
+    record = RunRecord(
+        run_id=driver.run_id,
+        definition_sha256=driver.definition_sha256,
+        status=status,
+        input=driver.input_data,
+        output=machine.output(),
+        error=machine.error(),
+        started_at_ms=driver.started_at_ms,
+        updated_at_ms=now,
+        finished_at_ms=now if status != "running" else None,
+        last_seq=driver.last_seq,
     )
+    if driver.run_store is not None:
+        await _persist_journal(driver)
+        await driver.run_store.record(
+            record,
+            events=new_events,
+            invocation=invocation,
+        )
+    driver.last_record = record
+    await _notify_progress(driver, record, events, now)
+
+
+async def _notify_progress(
+    driver: _Driver,
+    record: RunRecord,
+    events: Sequence[Mapping[str, Any]],
+    now_ms: int,
+) -> None:
+    await _notify_progress_sink(
+        driver.progress_sink,
+        driver.compiled,
+        record,
+        events,
+        now_ms,
+    )
+
+
+async def _notify_progress_sink(
+    sink: Callable[[RunProgress], Any] | None,
+    compiled: CompiledDefinition,
+    record: RunRecord,
+    events: Sequence[Mapping[str, Any]],
+    now_ms: int,
+) -> None:
+    if sink is None:
+        return
+    try:
+        snapshot = project_run_progress(
+            compiled,
+            record,
+            events,
+            now_ms=now_ms,
+        )
+        result = sink(snapshot)
+        if inspect.isawaitable(result):
+            await result
+    except Exception:  # noqa: BLE001 - progress is observational only
+        return
 
 
 def _begin_rehydration(
@@ -669,25 +783,32 @@ async def _fail_closed_stateful_resume(
         ),
         "path": f"nodes.{node_id}",
     }
-    await store.record(
-        RunRecord(
-            run_id=stored.run_id,
-            definition_sha256=stored.definition_sha256,
-            status="failed",
-            input=stored.input,
-            output=stored.output,
-            error=error,
-            started_at_ms=stored.started_at_ms,
-            updated_at_ms=now,
-            finished_at_ms=now,
-            last_seq=stored.last_seq,
-        )
+    failed = RunRecord(
+        run_id=stored.run_id,
+        definition_sha256=stored.definition_sha256,
+        status="failed",
+        input=stored.input,
+        output=stored.output,
+        error=error,
+        started_at_ms=stored.started_at_ms,
+        updated_at_ms=now,
+        finished_at_ms=now,
+        last_seq=stored.last_seq,
+    )
+    await store.record(failed)
+    events = await store.events(stored.run_id)
+    await _notify_progress_sink(
+        runner.resources.progress_sink,
+        runner.compiled,
+        failed,
+        events,
+        now,
     )
     return RunResult(
         run_id=stored.run_id,
         status="failed",
         output=stored.output,
-        events=await store.events(stored.run_id),
+        events=events,
         error=error,
     )
 
@@ -1141,25 +1262,32 @@ async def _fail_closed_resume(
         "message": "unknown external effect pending reconciliation",
         "path": "journal",
     }
-    await store.record(
-        RunRecord(
-            run_id=stored.run_id,
-            definition_sha256=stored.definition_sha256,
-            status="failed",
-            input=stored.input,
-            output=stored.output,
-            error=error,
-            started_at_ms=stored.started_at_ms,
-            updated_at_ms=now,
-            finished_at_ms=now,
-            last_seq=stored.last_seq,
-        )
+    failed = RunRecord(
+        run_id=stored.run_id,
+        definition_sha256=stored.definition_sha256,
+        status="failed",
+        input=stored.input,
+        output=stored.output,
+        error=error,
+        started_at_ms=stored.started_at_ms,
+        updated_at_ms=now,
+        finished_at_ms=now,
+        last_seq=stored.last_seq,
+    )
+    await store.record(failed)
+    events = await store.events(stored.run_id)
+    await _notify_progress_sink(
+        runner.resources.progress_sink,
+        runner.compiled,
+        failed,
+        events,
+        now,
     )
     return RunResult(
         run_id=stored.run_id,
         status="failed",
         output=stored.output,
-        events=await store.events(stored.run_id),
+        events=events,
         error=error,
     )
 

@@ -14,6 +14,15 @@ from swe.effect_journal import begin_external_effect
 from swe.errors import SwdError, SwdExpressionError, SwdParseError, SwdValidationError
 from swe.expression import evaluate_expression
 from swe.invocation_handle import InvocationHandle, current_invocation
+from swe.progress import (
+    RUN_PROGRESS_SCHEMA,
+    ProgressJobGroup,
+    ProgressLatestActivity,
+    ProgressLineage,
+    ProgressStep,
+    RunProgress,
+    project_run_progress,
+)
 from swe.schema import NODE_TYPES, SWD_VERSION, load_schema
 from swe.yaml_load import load_swd_json, load_swd_text, load_swd_yaml
 
@@ -22,6 +31,12 @@ __all__ = [
     "SWD_VERSION",
     "CompiledDefinition",
     "InvocationHandle",
+    "ProgressJobGroup",
+    "ProgressLatestActivity",
+    "ProgressLineage",
+    "ProgressStep",
+    "RUN_PROGRESS_SCHEMA",
+    "RunProgress",
     "BudgetError",
     "BudgetOutcome",
     "BudgetPolicy",
@@ -42,5 +57,6 @@ __all__ = [
     "load_swd_json",
     "load_swd_text",
     "load_swd_yaml",
+    "project_run_progress",
     "sha256_hex",
 ]
