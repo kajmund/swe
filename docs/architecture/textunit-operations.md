@@ -125,9 +125,14 @@ and a page/cursor bound.
 
 Behavior: verify the original bytes hash; run the declared segmenter (pure, no
 I/O, Research/OverGraph-owned) or accept the precomputed stream; run the
-mechanical checks and coverage check for each page; journal; persist through the
-host adapter; return unit ids and the coverage report. A failed check is a typed
-operation error; nothing partial is written as if complete.
+mechanical checks and coverage check for each page; journal a compact receipt;
+write units through the injected `GraphBoundary` (a run-local working graph
+such as Traverse — not a host `ArtifactStore` and not OverGraph; SWE core
+does not import OverGraph). The host publishes authoritative TextUnits with
+`graph.publish_records.v1` and, on resume, refills the working graph with
+`graph.read.v1` plus `graph.apply_records.v1` **before** TextUnitStore
+replay/query/assess. Return unit ids and the coverage report. A failed check
+is a typed operation error; nothing partial is written as if complete.
 
 ### 3.2 `textunit.query.v1`
 
@@ -252,16 +257,34 @@ Trace checks (run artifact):
 - Reuse `RunStoreOperationJournal` under a `textunit_operation` namespace, as
   `graph.map_candidates.v1` uses `graph_operation`; never mix with the runtime
   journal v1 vocabulary.
-- Record: operation id/version, input hash, auth scope, budget
-  reserve/settle, unit ids / document version + content hash, provider identity
-  for assess, result hash, cancellation.
-- Replay returns the recorded result and ordered events; no adapter or provider
-  call. For stateful backends with `state_session_required`, `TextUnitStore`
+- Record compact operational metadata only: operation id/version, input hash,
+  auth scope, budget reserve/settle, unit ids, document version + content
+  hash, locators, property/path digests, counts, receipt kind
+  `swe.textunit.receipt.v1`, provider identity for assess, cancellation.
+  The host journal MUST NOT contain TextUnit properties, assess task bodies,
+  quotes, or unit bytes. Those remain in the graph store.
+- The TextUnitStore ledger key is the shared namespace `textunit:graph_operation`
+  (`RunStoreOperationJournal` with run id `textunit`). It is **not** scoped to
+  the caller's workflow `run_id`. A host SQLite `effect_journal` that stores
+  many runs in one file therefore has one TextUnit ledger row for the process;
+  hygiene MUST scan every `effect_journal.run_id`, not only the current run.
+- Replay does not redispatch mutate, reserve, settle, or provider calls.
+  When the recorded receipt names units or paths, replay rehydrates from the
+  already-open injected `GraphBoundary` working graph, verifies identity hashes
+  and property/path digests, and fail-closes if the graph is unopened,
+  missing, or mismatched. It MUST NOT reconstruct TextUnit content from the
+  journal payload. TextUnitStore does not talk to OverGraph; the host MUST
+  refill the working graph from the authoritative graph store before
+  replay/query/assess. An empty materialization (no units,
+  `document_length == 0`) may replay from the compact receipt without opening
+  a graph. For stateful backends with `state_session_required`, `TextUnitStore`
   resolves the backend session marker before journal/budget/effect, scopes its
   journal and budget identities to the verified session, detects session
   changes during an effect as pending/unknown, and refuses new-session work
   while an old-session unresolved hold exists (see
   [execution sessions](../specs/swe-execution-session.md)).
+- See the host [state and knowledge boundary](../specs/swe-state-and-knowledge-boundary.md)
+  for the invariant that TextUnits are persistent only in the graph store.
 
 ## 7. Non-goals
 

@@ -66,10 +66,17 @@ are not a model.
 operation and append the call to one RunStore journal,
 `textunit:graph_operation`. The caller's `run_id` and `invocation_id` are the
 event key `{run_id}:{invocation_id}` and fields in that journal, not a second
-journal id. The emitted trace's `ledgers` value is that one id. Replay of a
-recorded call returns the saved result before reserve, settle, open, mutate,
-a node query, or traverse, including from a new `TextUnitStore` over the same
-RunStore.
+journal id. The emitted trace's `ledgers` value is that one id. The durable
+journal event is a compact receipt (`swe.textunit.receipt.v1`): ids, locators,
+hashes, counts, digests. It MUST NOT carry TextUnit properties, assess tasks,
+quotes, or unit bytes. Replay of a recorded call returns before reserve,
+settle, mutate, or a second journal append. When the receipt names units or
+paths, replay reads the already-open `GraphBoundary` graph and fail-closes on
+an unopened, missing, or digest-mismatched graph; it does not reconstruct
+TextUnit content from the journal. A new `TextUnitStore` over the same
+RunStore but a different empty graph therefore fail-closes. An empty
+materialization (no units) may replay from the compact receipt without
+opening a graph.
 
 `map_units` is not one of those four operations, and none of them calls it.
 It builds `RunStoreOperationJournal` with the caller `run_id` and the
@@ -79,8 +86,8 @@ RunStore key. A caller `run_id` other than `textunit` is a second
 `materialize`, `query`, `traverse`, or `assess` does not open it.
 
 `materialize` with no units and `document_length == 0` reads `run_id` and
-`invocation_id` and appends one event to `textunit:graph_operation`. It does
-not open or mutate. Replay of that event returns the recorded empty
+`invocation_id` and appends one compact receipt to `textunit:graph_operation`.
+It does not open or mutate. Replay of that event returns the recorded empty
 materialization before reserve, settle, open, mutate, a node query, or
 traverse, including from a new `TextUnitStore` over the same RunStore. A
 non-zero `document_length` with no units, or preserved bytes whose decoded

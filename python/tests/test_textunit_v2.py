@@ -4,9 +4,16 @@ from dataclasses import replace
 
 import pytest
 
-from swe.graph_boundary import GraphBoundary, GraphCapabilities, InMemoryGraphAdapter, UnsupportedCapabilityError
+from swe.graph_boundary import (
+    GraphBoundary,
+    GraphCapabilities,
+    GraphMutation,
+    InMemoryGraphAdapter,
+    NodeRecord,
+    UnsupportedCapabilityError,
+)
 from swe.graph_operation import RunStoreOperationJournal
-from swe.textunit import TextUnitRecord, TextUnitStore, textunit_pipeline_check
+from swe.textunit import TextUnitRecord, TextUnitReplayError, TextUnitStore, textunit_pipeline_check
 from swe.textunit.model import TextUnitCoverageError, TextUnitNotFoundError, TextUnitRelationError
 
 
@@ -306,6 +313,39 @@ async def _ledger_events(store):
     return await store._run_store.load_journal("textunit:graph_operation")
 
 
+def _assert_journal_has_no_textunit_payload(events):
+    """Host-journal events may carry ids/hashes/digests, never quote/tasks/properties."""
+
+    def walk(obj, path=""):
+        if isinstance(obj, dict):
+            assert "quote" not in obj, path
+            assert "tasks" not in obj, path
+            if "properties" in obj:
+                raise AssertionError(f"journal node properties at {path}")
+            for key, value in obj.items():
+                walk(value, f"{path}.{key}" if path else key)
+        elif isinstance(obj, list):
+            for index, item in enumerate(obj):
+                walk(item, f"{path}[{index}]")
+
+    for event in events:
+        walk(event)
+    blob = repr(events)
+    assert "alpha" not in blob
+    assert "betas" not in blob
+
+
+def _assert_all_runstore_journals_hygienic(run_store):
+    """Scan every journal run_id, including the shared textunit:graph_operation key."""
+
+    assert run_store.journals, "expected at least one journal key"
+    for journal_id, events in run_store.journals.items():
+        try:
+            _assert_journal_has_no_textunit_payload(events)
+        except AssertionError as exc:
+            raise AssertionError(f"TextUnit payload in journal {journal_id!r}: {exc}") from exc
+
+
 def test_rejected_materialize_leaves_boundary_and_runstore():
     async def run():
         store = TextUnitStore()
@@ -381,6 +421,9 @@ def test_ops_replay_from_one_ledger_without_new_reserve_settle_or_mutation():
             ("caller-run", "t-1"),
             ("caller-run", "a-1"),
         }
+        _assert_all_runstore_journals_hygienic(store._run_store)
+        _assert_journal_has_no_textunit_payload(recorded)
+        assert all(event["result"]["kind"] == "swe.textunit.receipt.v1" for event in recorded)
 
         spent = store._ledger.spent
         await store.query(["u1"], run_id="caller-run", invocation_id="q-1")
@@ -390,20 +433,34 @@ def test_ops_replay_from_one_ledger_without_new_reserve_settle_or_mutation():
         assert (await store.boundary.snapshot()).version == version
         assert await _ledger_events(store) == recorded
 
-        store2 = TextUnitStore(run_store=store._run_store)
-        assert store2.boundary.graph_id is None
-        assert store2._ledger.spent == 0
-        replayed = await store2.materialize(
+        same = TextUnitStore(
+            boundary=store.boundary,
+            graph_id=store.graph_id,
+            run_store=store._run_store,
+        )
+        replayed = await same.materialize(
             units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
         )
         assert replayed.replayed is True
         assert [u.unit_id for u in replayed.units] == ["u1"]
-        again = await store2.query(["u1"], run_id="caller-run", invocation_id="q-1")
-        paths = await store2.traverse(["u1"], run_id="caller-run", invocation_id="t-1")
-        tasks = await store2.assess(["u1"], run_id="caller-run", invocation_id="a-1")
-        assert again.replayed is True and again[0].unit_id == "u1"
+        assert replayed.units[0].quote == "alpha"
+        again = await same.query(["u1"], run_id="caller-run", invocation_id="q-1")
+        paths = await same.traverse(["u1"], run_id="caller-run", invocation_id="t-1")
+        tasks = await same.assess(["u1"], run_id="caller-run", invocation_id="a-1")
+        assert again.replayed is True and again[0].unit_id == "u1" and again[0].quote == "alpha"
         assert paths.replayed is True and paths.items
-        assert tasks.replayed is True and tasks[0].unit_id == "u1"
+        assert tasks.replayed is True and tasks[0].unit_id == "u1" and tasks[0].quote == "alpha"
+        assert same._ledger.spent == 0
+        assert await _ledger_events(same) == recorded
+        assert (await store.boundary.snapshot()).version == version
+
+        store2 = TextUnitStore(run_store=store._run_store)
+        assert store2.boundary.graph_id is None
+        assert store2._ledger.spent == 0
+        with pytest.raises(TextUnitReplayError, match="authoritative graph is not open"):
+            await store2.materialize(
+                units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
+            )
         assert store2.boundary.graph_id is None
         assert _adapter_graphs(store2)["ids"] == []
         assert store2._ledger.spent == 0
@@ -658,3 +715,151 @@ def test_trace_derives_reader_chunking_and_traverse_bypass_from_the_result():
     assert covered.reader_chunking is False
     assert covered.truncation_without_receipt is False
     assert covered.coverage_gaps == ()
+
+
+def test_empty_materialize_journal_is_compact_receipt():
+    async def run():
+        store = TextUnitStore()
+        await store.materialize([], document_length=0, run_id="caller-run", invocation_id="empty-1")
+        events = await _ledger_events(store)
+        _assert_all_runstore_journals_hygienic(store._run_store)
+        _assert_journal_has_no_textunit_payload(events)
+        assert events[0]["result"]["kind"] == "swe.textunit.receipt.v1"
+        assert events[0]["result"]["unit_ids"] == []
+        assert events[0]["trace"]["result"]["kind"] == "swe.textunit.receipt.v1"
+    asyncio.run(run())
+
+
+def test_replay_fail_closes_when_graph_node_missing():
+    async def run():
+        store = TextUnitStore()
+        units, raw, length = pack([("u1", "alpha")])
+        first = await store.materialize(
+            units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
+        )
+        assert first.replayed is False
+        await store.boundary.mutate(GraphMutation.delete_node("u1"))
+        with pytest.raises(TextUnitReplayError, match="missing TextUnit"):
+            await store.materialize(
+                units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
+            )
+        assert store._ledger.spent > 0
+        events = await _ledger_events(store)
+        assert len(events) == 1
+        _assert_all_runstore_journals_hygienic(store._run_store)
+        _assert_journal_has_no_textunit_payload(events)
+    asyncio.run(run())
+
+
+def test_replay_fail_closes_on_graph_digest_mismatch():
+    async def run():
+        store = TextUnitStore()
+        units, raw, length = pack([("u1", "alpha")])
+        await store.materialize(
+            units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
+        )
+        tampered = dict(units[0].properties())
+        tampered["quote"] = "omega"
+        tampered["raw_text_sha256"] = hashlib.sha256(b"omega").hexdigest()
+        await store.boundary.mutate(
+            GraphMutation.upsert_node(NodeRecord("u1", ("TextUnit",), tampered))
+        )
+        with pytest.raises(TextUnitReplayError, match="mismatch"):
+            await store.materialize(
+                units, document_length=length, source_bytes=raw, run_id="caller-run", invocation_id="mat-1",
+            )
+        events = await _ledger_events(store)
+        assert len(events) == 1
+        _assert_all_runstore_journals_hygienic(store._run_store)
+        _assert_journal_has_no_textunit_payload(events)
+    asyncio.run(run())
+
+
+def test_journal_hygiene_scans_every_runstore_journal_id():
+    async def run():
+        store = TextUnitStore()
+        units, raw, length = pack([("u1", "alpha")])
+        await store.materialize(
+            units, document_length=length, source_bytes=raw, run_id="run-a", invocation_id="mat-1",
+        )
+        # Shared host file: another effect_journal.run_id besides textunit:graph_operation.
+        await store._run_store.save_journal(
+            "other-run:graph_operation",
+            [{"op": "graph.read.v1", "result": {"kind": "receipt", "node_ids": ["u1"]}}],
+        )
+        assert set(store._run_store.journals) == {
+            "textunit:graph_operation",
+            "other-run:graph_operation",
+        }
+        _assert_all_runstore_journals_hygienic(store._run_store)
+
+        await store._run_store.save_journal(
+            "leaky-run:graph_operation",
+            [{"op": "graph.read.v1", "result": {"quote": "alpha", "properties": {"unit_id": "u1"}}}],
+        )
+        with pytest.raises(AssertionError, match="leaky-run:graph_operation"):
+            _assert_all_runstore_journals_hygienic(store._run_store)
+    asyncio.run(run())
+
+
+def test_legacy_journal_payload_is_not_a_knowledge_source():
+    async def run():
+        units, raw, length = pack([("u1", "alpha")])
+        legacy_result = {
+            "document_version": "v1",
+            "document_length": length,
+            "decoded_length": length,
+            "units": [units[0].properties()],
+        }
+        host_store = TextUnitStore()._run_store
+        journal = RunStoreOperationJournal(host_store, "textunit")
+        await journal.append(
+            "legacy-run:materialize-1",
+            {
+                "op": "textunit.materialize.v1",
+                "run_id": "legacy-run",
+                "invocation_id": "materialize-1",
+                "input_digest": _legacy_input_digest(units, raw),
+                "result": legacy_result,
+                "trace": {
+                    "op": "textunit.materialize.v1",
+                    "run_id": "legacy-run",
+                    "invocation_id": "materialize-1",
+                    "result": legacy_result,
+                    "units_materialized": True,
+                    "ledgers": ["textunit:graph_operation"],
+                },
+            },
+        )
+        empty = TextUnitStore(run_store=host_store)
+        with pytest.raises(TextUnitReplayError, match="authoritative graph is not open"):
+            await empty.materialize(
+                units, document_length=length, source_bytes=raw,
+                run_id="legacy-run", invocation_id="materialize-1",
+            )
+        assert empty.boundary.graph_id is None
+        assert empty._units == {}
+
+        seeded = TextUnitStore(run_store=host_store)
+        await seeded.open()
+        await seeded.boundary.mutate(
+            GraphMutation.upsert_node(NodeRecord("u1", ("TextUnit",), units[0].properties()))
+        )
+        replayed = await seeded.materialize(
+            units, document_length=length, source_bytes=raw,
+            run_id="legacy-run", invocation_id="materialize-1",
+        )
+        assert replayed.replayed is True
+        assert replayed.units[0].quote == "alpha"
+        assert (await seeded.boundary.snapshot()).version == 1
+    asyncio.run(run())
+
+
+def _legacy_input_digest(units, raw):
+    from swe.textunit.operations import _digest, _digest_properties
+
+    return _digest({
+        "document_length": len(raw.decode()),
+        "source_sha256": hashlib.sha256(raw).hexdigest(),
+        "units": [_digest_properties(unit) for unit in units],
+    })
