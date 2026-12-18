@@ -84,6 +84,44 @@ Terms used in this contract:
    this boundary. A host claiming compliance must be able to name its
    authoritative graph path and show that no reusable knowledge is read or
    reused across runs from a non-graph store.
+10. **TextUnits are persistent only in the graph store.** The authoritative
+    TextUnit record, including raw unit text/quote bytes, structure,
+    relations, and other unit properties, MUST live in the graph store
+    accessed through SWE public graph operations (`graph.publish_records.v1`,
+    `graph.read.v1`, `graph.apply_records.v1`, the `textunit.*` family, and
+    their successors). A host `RunStore` effect journal (every
+    `run_id`, including the shared TextUnitStore key
+    `textunit:graph_operation`), `ArtifactStore`, event log, invocation
+    record, or cache MUST NOT persist serialized TextUnit payloads, task
+    bodies, quotes, or unit bytes as a reusable knowledge source. Only
+    run-state, explicit graph references/IDs/hashes/locators/counts/receipts,
+    and temporary run-local working results that are not a parallel TextUnit
+    store are permitted. TextUnitStore journals only compact operational
+    metadata (`swe.textunit.receipt.v1`). Its ledger key is not scoped to the
+    caller's workflow `run_id`; host hygiene MUST scan every journal
+    `run_id`. Replay and rehydration MUST read the already-open injected
+    `GraphBoundary` working graph and fail closed on a missing, unopened, or
+    digest-mismatched graph; they MUST NOT reconstruct TextUnit content from
+    the host journal, MUST NOT re-run the original mutation, and MUST NOT
+    fall back to artifacts. TextUnitStore does not talk to OverGraph; the
+    host refills the working graph from the authoritative store before
+    replay/query/assess. Process-local working memory on a live
+    `TextUnitStore` is not a persistence path. SWE adds no parallel TextUnit
+    storage layer and no new operation for this invariant.
+11. **Generic graph-operation journals remain host-owned.**
+    `GraphOperationRunner` records `"value": value.to_json()` on the result
+    event. `graph.read.v1` results include full node properties. A host that
+    persists that operation through a durable `RunStoreOperationJournal` can
+    write graph content, including TextUnit properties, into SQLite. Hosts
+    that read TextUnit content MUST use an ephemeral journal (the in-process
+    `MemoryOperationJournal` or equivalent) for those reads and MUST keep
+    the outer SWD node result compact (ids/hash/count/receipt).
+    `graph.map_candidates.v1` journals candidate/node ids only.
+    `graph.publish_records.v1` journals a bounded receipt.
+    `graph.persist_state.v2` / restore / import write opaque graph snapshots
+    to a host `ArtifactStore`; those operations stay generic, but a host
+    MUST NOT use them as the authoritative TextUnit store or as a resume
+    fallback.
 
 ## Relationship to existing SWE contracts
 

@@ -23,7 +23,7 @@ from swe.budget import (
     BudgetStateError,
     RuntimeBudget,
 )
-from swe.graph_boundary import GraphBoundary, GraphMutation, InMemoryGraphAdapter
+from swe.graph_boundary import GraphBoundary, GraphMutation, InMemoryGraphAdapter, NodeRecord
 from swe.graph_operation import (
     GraphOperationRunner,
     MapCandidatesInputs,
@@ -37,6 +37,7 @@ from swe.textunit import (
     TextUnitNotFoundError,
     TextUnitOperationTrace,
     TextUnitRecord,
+    TextUnitReplayError,
     TextUnitStore,
     textunit_pipeline_check,
 )
@@ -401,8 +402,8 @@ def test_host_budget_replay_does_not_reserve_settle_or_mutate_again(
         assert (await boundary.snapshot()).version == version
         assert list(host_store.journals["textunit:graph_operation"]) == journal_before
 
-        # A fresh store over the same host journal and budget replays without
-        # touching the graph or the budget.
+        # A fresh store over the same host journal, budget, and open graph
+        # replays by reading the graph without reserve/settle/mutate.
         replay_store = TextUnitStore(
             boundary=boundary,
             graph_id=graph_id,
@@ -481,6 +482,19 @@ def test_legacy_quote_none_journal_replays_without_digest_drift() -> None:
             graph_id="legacy",
             run_store=host_store,
         )
+        with pytest.raises(TextUnitReplayError, match="missing TextUnit"):
+            await store.materialize(
+                [record],
+                document_length=len(RAW),
+                source_bytes=RAW.encode(),
+                run_id="legacy-run",
+                invocation_id="materialize-1",
+            )
+        assert (await boundary.snapshot()).version == 0
+
+        await boundary.mutate(
+            GraphMutation.upsert_node(NodeRecord("tu_probe", ("TextUnit",), record.properties()))
+        )
         replayed = await store.materialize(
             [record],
             document_length=len(RAW),
@@ -491,7 +505,7 @@ def test_legacy_quote_none_journal_replays_without_digest_drift() -> None:
         assert replayed.replayed is True
         assert [unit.unit_id for unit in replayed.units] == ["tu_probe"]
         assert replayed.units[0].quote is None
-        assert (await boundary.snapshot()).version == 0
+        assert (await boundary.snapshot()).version == 1
 
     asyncio.run(run())
 

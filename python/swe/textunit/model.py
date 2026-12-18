@@ -26,6 +26,10 @@ class TextUnitGraphError(TextUnitError):
     """The active graph is not the store's textunit graph."""
 
 
+class TextUnitReplayError(TextUnitError):
+    """Replay cannot rehydrate TextUnits from the authoritative graph."""
+
+
 class TextUnitRelationError(TextUnitError):
     """A relation target is external and cannot be a traversable edge here."""
 

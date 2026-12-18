@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from swe.graph_boundary import (
+    MAX_LIMIT,
+    EdgePattern,
     EdgeRecord,
     GraphBoundary,
     GraphMutation,
@@ -68,11 +70,45 @@ class _FixedPolicy:
 
 
 from .gate import TextUnitOperationTrace
-from .model import Materialization, TextUnitCoverageError, TextUnitError, TextUnitGraphError, TextUnitNotFoundError, TextUnitRecord, TextUnitRelationError, _LOCATOR
+from .model import (
+    Materialization,
+    TextUnitCoverageError,
+    TextUnitError,
+    TextUnitGraphError,
+    TextUnitNotFoundError,
+    TextUnitRecord,
+    TextUnitRelationError,
+    TextUnitReplayError,
+    _LOCATOR,
+)
 
+# Shared operation-journal namespace, not the caller's workflow run_id.
+# Host stores that keep many runs in one file therefore have one TextUnit
+# ledger key (`textunit:graph_operation`); hygiene must scan every journal id.
 _LEDGER_RUN_ID = "textunit"
 _LEDGER_NAMESPACE = "graph_operation"
 _LEDGER_ID = f"{_LEDGER_RUN_ID}:{_LEDGER_NAMESPACE}"
+TEXTUNIT_JOURNAL_RECEIPT_KIND = "swe.textunit.receipt.v1"
+_UNIT_RECEIPT_FIELDS = (
+    "unit_id",
+    "source_uri",
+    "document_version",
+    "content_sha256",
+    "raw_locator",
+    "raw_text_sha256",
+    "normalization_version",
+    "normalized_locator",
+    "coverage_sha256",
+    "parser_version",
+)
+_ASSESS_RECEIPT_FIELDS = (
+    "unit_id",
+    "source_uri",
+    "document_version",
+    "content_sha256",
+    "raw_locator",
+    "raw_text_sha256",
+)
 
 
 def _jsonable(value: Any) -> Any:
@@ -94,12 +130,167 @@ def _digest_properties(unit: TextUnitRecord) -> dict[str, Any]:
     The stored graph properties omit an absent optional quote, but the
     materialize digest predates that omission and always included
     ``"quote": null``. Keep the digest form separate so existing journals
-    remain replayable.
+    remain replayable. The digest is not a stored TextUnit payload.
     """
 
     properties = unit.properties()
     properties.setdefault("quote", None)
     return properties
+
+
+def _unit_receipt_from_mapping(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Compact identity/digest receipt. Never copies quote, tasks, or bytes."""
+
+    receipt = {
+        field: data.get(field) if data.get(field) is not None else ""
+        for field in _UNIT_RECEIPT_FIELDS
+    }
+    receipt["unit_id"] = str(data.get("unit_id") or "")
+    receipt["quote_present"] = data.get("quote") is not None
+    properties = {
+        key: value
+        for key, value in data.items()
+        if key != "quote"
+    }
+    if data.get("quote") is not None:
+        # Digest includes quote when present so replay can detect graph
+        # tampering; the quote bytes themselves are not stored.
+        properties["quote"] = data["quote"]
+    receipt["properties_digest"] = _digest(_jsonable(properties))
+    relations = data.get("relations") or ()
+    receipt["relation_targets"] = [
+        {
+            "type": str(rel.get("type") or "RELATED"),
+            "target_unit_id": str(rel.get("target_unit_id") or ""),
+        }
+        for rel in relations
+        if isinstance(rel, Mapping)
+    ]
+    return receipt
+
+
+def _path_receipt_from_mapping(data: Mapping[str, Any]) -> dict[str, Any]:
+    nodes = data.get("nodes") or ()
+    edges = data.get("edges") or ()
+    return {
+        "node_ids": [str(node.get("node_id") or "") for node in nodes if isinstance(node, Mapping)],
+        "node_digests": [
+            _digest(_jsonable(node.get("properties") or {}))
+            for node in nodes
+            if isinstance(node, Mapping)
+        ],
+        "edges": [
+            {
+                "edge_id": str(edge.get("edge_id") or ""),
+                "source_id": str(edge.get("source_id") or ""),
+                "target_id": str(edge.get("target_id") or ""),
+                "kind": str(edge.get("kind") or ""),
+                "properties_digest": _digest(_jsonable(edge.get("properties") or {})),
+            }
+            for edge in edges
+            if isinstance(edge, Mapping)
+        ],
+    }
+
+
+def _compact_result(op: str, result: Mapping[str, Any]) -> dict[str, Any]:
+    """Host-journal payload: ids, locators, hashes, counts, digests, receipt."""
+
+    if op == "textunit.materialize.v1":
+        units = [
+            _unit_receipt_from_mapping(item)
+            for item in result.get("units") or ()
+            if isinstance(item, Mapping)
+        ]
+        return {
+            "kind": TEXTUNIT_JOURNAL_RECEIPT_KIND,
+            "document_version": result.get("document_version") or "",
+            "document_length": result.get("document_length"),
+            "decoded_length": result.get("decoded_length"),
+            "unit_ids": [item["unit_id"] for item in units],
+            "units": units,
+        }
+    if op == "textunit.query.v1":
+        units = [
+            _unit_receipt_from_mapping(item)
+            for item in result.get("units") or ()
+            if isinstance(item, Mapping)
+        ]
+        return {
+            "kind": TEXTUNIT_JOURNAL_RECEIPT_KIND,
+            "unit_ids": [item["unit_id"] for item in units],
+            "units": units,
+        }
+    if op == "textunit.assess.v1":
+        units = [
+            _unit_receipt_from_mapping(item)
+            for item in result.get("tasks") or ()
+            if isinstance(item, Mapping)
+        ]
+        return {
+            "kind": TEXTUNIT_JOURNAL_RECEIPT_KIND,
+            "unit_ids": [item["unit_id"] for item in units],
+            "units": units,
+        }
+    if op == "textunit.traverse.v1":
+        return {
+            "kind": TEXTUNIT_JOURNAL_RECEIPT_KIND,
+            "next_cursor": result.get("next_cursor"),
+            "boundary_traverse": result.get("boundary_traverse"),
+            "paths": [
+                _path_receipt_from_mapping(item)
+                for item in result.get("items") or ()
+                if isinstance(item, Mapping)
+            ],
+        }
+    raise TextUnitError(f"cannot compact journal result for {op}")
+
+
+def _receipt_from_event(op: str, result: Mapping[str, Any]) -> dict[str, Any]:
+    if result.get("kind") == TEXTUNIT_JOURNAL_RECEIPT_KIND:
+        return dict(result)
+    return _compact_result(op, result)
+
+
+def _journal_trace(trace: TextUnitOperationTrace, receipt: Mapping[str, Any]) -> dict[str, Any]:
+    data = trace.to_dict()
+    data["result"] = _jsonable(receipt)
+    return data
+
+
+def _replay_trace(event: Mapping[str, Any], result: Mapping[str, Any]) -> TextUnitOperationTrace:
+    data = dict(event.get("trace") or {})
+    data["result"] = _jsonable(result)
+    return TextUnitOperationTrace.from_dict(data)
+
+
+def _verify_unit_against_receipt(
+    unit: TextUnitRecord,
+    receipt: Mapping[str, Any],
+    *,
+    op: str,
+) -> None:
+    fields = _ASSESS_RECEIPT_FIELDS if op == "textunit.assess.v1" else _UNIT_RECEIPT_FIELDS
+    for field in fields:
+        if field not in receipt:
+            continue
+        expected = receipt.get(field)
+        actual = getattr(unit, field)
+        if str(actual) != str(expected if expected is not None else ""):
+            raise TextUnitReplayError(
+                f"authoritative graph TextUnit {unit.unit_id} {field} mismatch"
+            )
+    if "quote_present" in receipt and (unit.quote is not None) != bool(receipt.get("quote_present")):
+        raise TextUnitReplayError(
+            f"authoritative graph TextUnit {unit.unit_id} quote presence mismatch"
+        )
+    expected_digest = receipt.get("properties_digest")
+    if op != "textunit.assess.v1" and isinstance(expected_digest, str) and expected_digest:
+        actual_digest = _digest(_jsonable(unit.properties()))
+        if actual_digest != expected_digest:
+            raise TextUnitReplayError(
+                f"authoritative graph TextUnit {unit.unit_id} digest mismatch"
+            )
 
 
 def _decode_source(source_bytes: bytes) -> str:
@@ -170,55 +361,6 @@ def _require_id(value: str, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise TextUnitError(f"{name} must be a non-empty string")
     return value
-
-
-def _unit_from_json(data: Mapping[str, Any]) -> TextUnitRecord:
-    return TextUnitRecord(
-        unit_id=str(data["unit_id"]),
-        source_uri=str(data["source_uri"]),
-        document_version=str(data["document_version"]),
-        content_sha256=str(data["content_sha256"]),
-        raw_locator=str(data["raw_locator"]),
-        raw_text_sha256=str(data["raw_text_sha256"]),
-        quote=data.get("quote"),
-        normalization_version=str(data.get("normalization_version") or ""),
-        normalized_locator=str(data.get("normalized_locator") or ""),
-        coverage_sha256=str(data.get("coverage_sha256") or ""),
-        parser_version=str(data.get("parser_version") or ""),
-        structure=dict(data.get("structure") or {}),
-        relations=tuple(dict(item) for item in data.get("relations") or ()),
-    )
-
-
-def _task_from_json(data: Mapping[str, Any]) -> AssessmentTask:
-    return AssessmentTask(
-        unit_id=str(data["unit_id"]),
-        source_uri=str(data["source_uri"]),
-        document_version=str(data["document_version"]),
-        content_sha256=str(data["content_sha256"]),
-        raw_locator=str(data["raw_locator"]),
-        raw_text_sha256=str(data["raw_text_sha256"]),
-        quote=data.get("quote"),
-        relations=tuple(dict(item) for item in data.get("relations") or ()),
-    )
-
-
-def _path_from_json(data: Mapping[str, Any]) -> GraphPath:
-    nodes = tuple(
-        NodeRecord(str(node["node_id"]), tuple(node.get("kinds") or ()), dict(node.get("properties") or {}))
-        for node in data["nodes"]
-    )
-    edges = tuple(
-        EdgeRecord(
-            edge_id=str(edge["edge_id"]),
-            source_id=str(edge["source_id"]),
-            target_id=str(edge["target_id"]),
-            kind=str(edge["kind"]),
-            properties=dict(edge.get("properties") or {}),
-        )
-        for edge in data.get("edges") or ()
-    )
-    return GraphPath(nodes=nodes, edges=edges)
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,7 +472,7 @@ class TextUnitStore:
             )
         saved = await self._saved(run_id, invocation_id, op, digest, session_id=session_id)
         if saved is not None:
-            return self._materialization_from(saved)
+            return await self._replay_materialization(saved)
         if units and self.boundary.graph_id is not None and self.boundary.graph_id != self.graph_id:
             raise TextUnitGraphError(f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}")
         reservation = self._reserve(run_id, invocation_id, op, session_id=session_id)
@@ -493,7 +635,7 @@ class TextUnitStore:
             )
         saved = await self._saved(run_id, invocation_id, op, digest, session_id=session_id)
         if saved is not None:
-            return self._query_from(saved)
+            return await self._replay_query(saved)
         reservation = self._reserve(run_id, invocation_id, op, session_id=session_id)
         effect_started = False
         settlement_started = False
@@ -556,7 +698,7 @@ class TextUnitStore:
             )
         saved = await self._saved(run_id, invocation_id, op, digest, session_id=session_id)
         if saved is not None:
-            return self._page_from(saved)
+            return await self._replay_page(saved)
         if not self.boundary.capabilities.traverse:
             raise UnsupportedCapabilityError("traverse", adapter="textunit-store")
         reservation = self._reserve(run_id, invocation_id, op, session_id=session_id)
@@ -669,7 +811,7 @@ class TextUnitStore:
             )
         saved = await self._saved(run_id, invocation_id, op, digest, session_id=session_id)
         if saved is not None:
-            return self._assess_from(saved)
+            return await self._replay_assess(saved)
         reservation = self._reserve(run_id, invocation_id, op, session_id=session_id)
         effect_started = False
         graph_io = [False]
@@ -811,7 +953,6 @@ class TextUnitStore:
         trace_data = event.get("trace")
         if not isinstance(trace_data, Mapping) or not isinstance(event.get("result"), Mapping):
             raise TextUnitError("recorded invocation has no replayable result")
-        self._last_trace = TextUnitOperationTrace.from_dict(trace_data)
         return event
 
     async def _finish(
@@ -826,13 +967,14 @@ class TextUnitStore:
         *,
         session_id: str = "",
     ) -> None:
+        receipt = _compact_result(op, result)
         await self._journal_for_ledger().append(self._journal_key(run_id, invocation_id, session_id), {
             "op": op,
             "run_id": run_id,
             "invocation_id": invocation_id,
             "input_digest": digest,
-            "result": _jsonable(result),
-            "trace": trace.to_dict(),
+            "result": receipt,
+            "trace": _journal_trace(trace, receipt),
         })
         if memory_event is not None:
             self._journal.append(dict(memory_event))
@@ -960,35 +1102,201 @@ class TextUnitStore:
         except Exception as settle_error:  # noqa: BLE001 - keep original error
             error.add_note(f"budget settlement failed: {settle_error}")
 
-    def _materialization_from(self, event: Mapping[str, Any]) -> Materialization:
-        result = event["result"]
-        units = tuple(_unit_from_json(item) for item in result.get("units") or ())
+    async def _ensure_graph_for_read(self) -> None:
+        if self.boundary.graph_id is None:
+            raise TextUnitReplayError("authoritative graph is not open")
+        if self.boundary.graph_id != self.graph_id:
+            raise TextUnitGraphError(
+                f"active graph {self.boundary.graph_id!r} != store graph {self.graph_id!r}"
+            )
+
+    async def _load_nodes_by_ids(
+        self,
+        node_ids: Sequence[str],
+        *,
+        kinds: frozenset[str] = frozenset(),
+    ) -> list[NodeRecord]:
+        wanted = [str(node_id) for node_id in node_ids]
+        if not wanted:
+            return []
+        await self._ensure_graph_for_read()
+        found: dict[str, NodeRecord] = {}
+        cursor: str | None = None
+        pattern = NodePattern(kinds=kinds, ids=frozenset(wanted))
+        while True:
+            page = await self.boundary.query_nodes(
+                pattern,
+                limit=min(MAX_LIMIT, max(len(wanted), 1)),
+                cursor=cursor,
+            )
+            for node in page.items:
+                found[node.node_id] = node
+                property_id = node.properties.get("unit_id")
+                if property_id is not None:
+                    found[str(property_id)] = node
+            if page.next_cursor is None:
+                break
+            cursor = page.next_cursor
+        missing = [node_id for node_id in wanted if node_id not in found]
+        if missing:
+            raise TextUnitReplayError(
+                f"authoritative graph missing TextUnit(s): {', '.join(missing)}"
+            )
+        return [found[node_id] for node_id in wanted]
+
+    async def _rehydrate_units(
+        self,
+        receipts: Sequence[Mapping[str, Any]],
+        *,
+        op: str,
+    ) -> list[TextUnitRecord]:
+        unit_ids = [str(item.get("unit_id") or "") for item in receipts]
+        if any(not unit_id for unit_id in unit_ids):
+            raise TextUnitReplayError("recorded invocation is missing unit ids")
+        nodes = await self._load_nodes_by_ids(unit_ids, kinds=frozenset({"TextUnit"}))
+        units: list[TextUnitRecord] = []
+        for node, receipt in zip(nodes, receipts, strict=True):
+            try:
+                unit = self._from_node(node)
+            except (KeyError, TypeError, TextUnitError) as exc:
+                raise TextUnitReplayError(
+                    f"authoritative graph TextUnit {receipt.get('unit_id')} is not replayable"
+                ) from exc
+            _verify_unit_against_receipt(unit, receipt, op=op)
+            self._units[unit.unit_id] = unit
+            units.append(unit)
+        return units
+
+    async def _load_edge(
+        self,
+        spec: Mapping[str, Any],
+    ) -> EdgeRecord:
+        edge_id = str(spec.get("edge_id") or "")
+        source_id = str(spec.get("source_id") or "")
+        target_id = str(spec.get("target_id") or "")
+        kind = str(spec.get("kind") or "")
+        if not edge_id or not source_id or not target_id or not kind:
+            raise TextUnitReplayError("recorded traverse path is missing edge identity")
+        page = await self.boundary.query_edges(
+            EdgePattern(
+                kinds=frozenset({kind}),
+                source_id=source_id,
+                target_id=target_id,
+            )
+        )
+        for edge in page.items:
+            if edge.edge_id != edge_id:
+                continue
+            expected = spec.get("properties_digest")
+            if isinstance(expected, str) and expected:
+                actual = _digest(_jsonable(dict(edge.properties)))
+                if actual != expected:
+                    raise TextUnitReplayError(
+                        f"authoritative graph edge {edge_id} digest mismatch"
+                    )
+            return edge
+        raise TextUnitReplayError(f"authoritative graph missing edge {edge_id}")
+
+    async def _rehydrate_paths(
+        self, receipts: Sequence[Mapping[str, Any]]
+    ) -> list[GraphPath]:
+        if not receipts:
+            return []
+        await self._ensure_graph_for_read()
+        paths: list[GraphPath] = []
+        for spec in receipts:
+            node_ids = [str(item) for item in spec.get("node_ids") or ()]
+            nodes = await self._load_nodes_by_ids(node_ids) if node_ids else []
+            expected_digests = list(spec.get("node_digests") or ())
+            if expected_digests and len(expected_digests) == len(nodes):
+                for node, expected in zip(nodes, expected_digests, strict=True):
+                    actual = _digest(_jsonable(dict(node.properties)))
+                    if actual != expected:
+                        raise TextUnitReplayError(
+                            f"authoritative graph node {node.node_id} digest mismatch"
+                        )
+            edges = [await self._load_edge(item) for item in spec.get("edges") or ()]
+            try:
+                paths.append(GraphPath(nodes=tuple(nodes), edges=tuple(edges)))
+            except Exception as exc:  # noqa: BLE001 - malformed graph path is fail-closed
+                raise TextUnitReplayError("authoritative graph path is not replayable") from exc
+        return paths
+
+    async def _replay_materialization(self, event: Mapping[str, Any]) -> Materialization:
+        receipt = _receipt_from_event(str(event["op"]), event["result"])
+        unit_receipts = [item for item in receipt.get("units") or () if isinstance(item, Mapping)]
+        if unit_receipts:
+            units = tuple(await self._rehydrate_units(unit_receipts, op=str(event["op"])))
+            live = {
+                "document_version": receipt.get("document_version") or (units[0].document_version if units else ""),
+                "document_length": receipt.get("document_length"),
+                "decoded_length": receipt.get("decoded_length"),
+                "units": [_jsonable(unit.properties()) for unit in units],
+            }
+        else:
+            units = ()
+            live = {
+                "document_version": receipt.get("document_version") or "",
+                "document_length": receipt.get("document_length"),
+                "decoded_length": receipt.get("decoded_length"),
+                "units": [],
+            }
+        trace = _replay_trace(event, live)
+        self._last_trace = trace
         return Materialization(
-            document_version=str(result.get("document_version") or ""),
+            document_version=str(receipt.get("document_version") or (units[0].document_version if units else "")),
             units=units,
             replayed=True,
-            trace=self._last_trace,
+            trace=trace,
         )
 
-    def _query_from(self, event: Mapping[str, Any]) -> TextUnitQueryResult:
-        units = tuple(_unit_from_json(item) for item in event["result"].get("units") or ())
-        assert self._last_trace is not None
-        return TextUnitQueryResult(units, replayed=True, trace=self._last_trace)
+    async def _replay_query(self, event: Mapping[str, Any]) -> TextUnitQueryResult:
+        receipt = _receipt_from_event(str(event["op"]), event["result"])
+        unit_receipts = [item for item in receipt.get("units") or () if isinstance(item, Mapping)]
+        units = tuple(await self._rehydrate_units(unit_receipts, op=str(event["op"]))) if unit_receipts else ()
+        live = {"units": [_jsonable(unit.properties()) for unit in units]}
+        trace = _replay_trace(event, live)
+        self._last_trace = trace
+        return TextUnitQueryResult(units, replayed=True, trace=trace)
 
-    def _assess_from(self, event: Mapping[str, Any]) -> TextUnitAssessResult:
-        tasks = tuple(_task_from_json(item) for item in event["result"].get("tasks") or ())
-        assert self._last_trace is not None
-        return TextUnitAssessResult(tasks, replayed=True, trace=self._last_trace)
+    async def _replay_assess(self, event: Mapping[str, Any]) -> TextUnitAssessResult:
+        receipt = _receipt_from_event(str(event["op"]), event["result"])
+        unit_receipts = [item for item in receipt.get("units") or () if isinstance(item, Mapping)]
+        units = await self._rehydrate_units(unit_receipts, op=str(event["op"])) if unit_receipts else []
+        tasks = tuple(
+            AssessmentTask(
+                unit_id=unit.unit_id,
+                source_uri=unit.source_uri,
+                document_version=unit.document_version,
+                content_sha256=unit.content_sha256,
+                raw_locator=unit.raw_locator,
+                raw_text_sha256=unit.raw_text_sha256,
+                quote=unit.quote,
+                relations=tuple(dict(rel) for rel in unit.relations),
+            )
+            for unit in units
+        )
+        live = {"tasks": [_jsonable(_task_to_json(task)) for task in tasks]}
+        trace = _replay_trace(event, live)
+        self._last_trace = trace
+        return TextUnitAssessResult(tasks, replayed=True, trace=trace)
 
-    def _page_from(self, event: Mapping[str, Any]) -> TextUnitPage:
-        result = event["result"]
-        items = tuple(_path_from_json(item) for item in result.get("items") or ())
-        assert self._last_trace is not None
+    async def _replay_page(self, event: Mapping[str, Any]) -> TextUnitPage:
+        receipt = _receipt_from_event(str(event["op"]), event["result"])
+        path_receipts = [item for item in receipt.get("paths") or () if isinstance(item, Mapping)]
+        items = tuple(await self._rehydrate_paths(path_receipts))
+        live = {
+            "items": [_jsonable(_path_to_json(item)) for item in items],
+            "next_cursor": receipt.get("next_cursor"),
+            "boundary_traverse": receipt.get("boundary_traverse"),
+        }
+        trace = _replay_trace(event, live)
+        self._last_trace = trace
         return TextUnitPage(
             items=items,
-            next_cursor=result.get("next_cursor"),
+            next_cursor=receipt.get("next_cursor"),
             replayed=True,
-            trace=self._last_trace,
+            trace=trace,
         )
 
     @property

@@ -7081,6 +7081,9 @@ class GraphOperationRunner:
             )
             # Record the exact result before settlement: the adapter effect is
             # the thing replay must never repeat, even if metering then fails.
+            # Hosts reading TextUnit node content via graph.read.v1 MUST use an
+            # ephemeral MemoryOperationJournal; a durable RunStore journal of
+            # this event would persist full node properties.
             await record(
                 EVENT_RESULT,
                 metadata={
