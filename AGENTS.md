@@ -29,6 +29,7 @@ After a normal merge, add verification of the merged SHA to the same receipt.
 
 - [README.md](README.md) — development commands and contract compatibility.
 - [docs/specs/swe-runtime.md](docs/specs/swe-runtime.md) — kernel and host ownership.
+- [docs/specs/swe-state-and-knowledge-boundary.md](docs/specs/swe-state-and-knowledge-boundary.md) — normative boundary: host stores (including SQLite) hold operational/execution state, replay and run-local audit snapshots only; persistent reusable knowledge must have its authoritative source in the graph store through SWE public graph operations.
 - [docs/specs/swe-budget-runtime.md](docs/specs/swe-budget-runtime.md) — reserve, settle, and the runtime ledger.
 - [docs/specs/swe-swd-1.1.md](docs/specs/swe-swd-1.1.md) — SWD 1.1 ready-map contract.
 - [docs/architecture/textunit-operations.md](docs/architecture/textunit-operations.md) — design for the SWE-owned TextUnit / Traverse / map operation family used as long-document working memory. SWE owns execution, budget, journal and replay; Research/OverGraph owns the TextUnit schema, structural segmentation, ranking and admission. No reader-owned chunker, scheduler or ledger.
