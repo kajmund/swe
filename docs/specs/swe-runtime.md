@@ -142,6 +142,18 @@ an external delivery and whose store cannot load the journal fails closed.
 The host API is generic. It is not an OverGraph client and it does not add a
 ledger or a USD pre-reservation.
 
+## Generic progress
+
+The runtime also computes a storage-neutral ``RunProgress`` snapshot
+(``swe.run-progress.v1``) from the compiled definition, ``RunRecord`` and
+public events. Live snapshots are available through
+``WorkflowRunner.progress(run_id)`` and the optional
+``WorkflowResources.progress_sink`` observer; stored or restarted runs use
+``swe.progress.project_run_progress`` through the existing ``RunStore``. The
+projection is observational, never guesses unknown fields or timing, and
+adds no storage, scheduler or domain logic. See
+[run progress](swe-run-progress.md).
+
 ## Non-goals
 
 The runtime is not a broker, database, distributed scheduler, provider SDK, or

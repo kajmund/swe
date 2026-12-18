@@ -344,6 +344,7 @@ impl Machine {
                 },
             );
         }
+        let total = branches.len();
         let starts: Vec<(String, String)> = branches
             .iter()
             .map(|(name, start)| (name.clone(), start.clone()))
@@ -370,7 +371,10 @@ impl Machine {
                     loop_epoch: parent.loop_epoch,
                 }),
                 None,
-                Json::object([("branch".into(), Json::from(name.as_str()))]),
+                Json::object([
+                    ("branch".into(), Json::from(name.as_str())),
+                    ("total".into(), Json::from_usize(total)),
+                ]),
             )?;
             self.schedule(&start, &branch_id, Some(name))?;
             if self.status.is_terminal() {
@@ -450,7 +454,7 @@ impl Machine {
 
     fn spawn_ordered_children(&mut self, map_id: &str, child: &str) -> Result<()> {
         loop {
-            let (index, item) = {
+            let (index, item, total) = {
                 let map = self.scope_or_err(map_id)?;
                 // Children are spawned in input order. The difference between
                 // the next index and completed work is therefore the current
@@ -461,7 +465,7 @@ impl Machine {
                     return Ok(());
                 }
                 let index = map.next_child;
-                (index, map.items[index].clone())
+                (index, map.items[index].clone(), map.items.len())
             };
             let child_id = format!("{map_id}[{index}]");
             let mut child_scope = {
@@ -495,7 +499,10 @@ impl Machine {
                 owner_node,
                 Some(self.scope_or_err(&child_id)?.lineage()),
                 None,
-                Json::object([("index".into(), Json::from_usize(index))]),
+                Json::object([
+                    ("index".into(), Json::from_usize(index)),
+                    ("total".into(), Json::from_usize(total)),
+                ]),
             )?;
             self.schedule(child, &child_id, None)?;
             if self.status.is_terminal() {
@@ -568,8 +575,12 @@ impl Machine {
             state.status = WorkStatus::Running;
             state.pinned_serial = None;
         }
+        let total = self.scope_or_err(map_id)?.items.len();
         let owner_node = self.scope_or_err(map_id)?.owner_node.clone();
-        let mut payload = vec![("index".into(), Json::from_usize(index))];
+        let mut payload = vec![
+            ("index".into(), Json::from_usize(index)),
+            ("total".into(), Json::from_usize(total)),
+        ];
         if let Some(item_id) = &item_id {
             payload.push(("item_id".into(), Json::from(item_id.as_str())));
         }
