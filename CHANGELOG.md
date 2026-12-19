@@ -4,6 +4,34 @@ All notable changes to this project are documented here.
 
 ## Unreleased
 
+- Add `graph.read_edges.v1`, the generic authorized incident-edge page: one
+  anchor node, `out`/`in` (v1 refuses `both`), an inclusion `edge_kinds`
+  filter, `limit` `1..MAX_LIMIT` (1000 unchanged, default 100), and an opaque
+  SWE cursor that wraps the adapter cursor with the query signature,
+  `snapshot_version`, and last `edge_id`. Completeness is terminal
+  `complete`; there is no silent `truncated`. Pages must carry a non-empty
+  `snapshot_version` (generic `Page.snapshot_version`). Requires
+  `query`+`pagination`+`coherent_edge_snapshot` (default false; not implied
+  by `full()`/`read_only()`; in-memory adapter opts in explicitly; Traverse
+  0.9.2 never advertises it and fail-closes after session-independent
+  authorization and before state-session resolution or `query_edges`).
+  Execute order is `active_run_id` (zero journal I/O), journal-type gate
+  without I/O, `auth_scope`/`graph_id` (Memory denial receipts only; durable
+  journals are not read or written), then `OperationJournalError` for an
+  authorized durable journal, else capability preflight, state-session, and
+  adapter. Edge payloads may exist only in an ephemeral
+  `MemoryOperationJournal` and the caller `OperationResult.value`/`events`
+  (RAM-only; hosts must not persist them); a durable
+  `RunStoreOperationJournal` is never read or written on this operation;
+  budget settlement and the public event sink are receipt-only. In-memory
+  adapters fingerprint local identity. Adapter `next_cursor` must be a
+  non-empty string and must advance (short cycles rejected) before wrap.
+  The outer cursor is unsigned integrity/order binding, not a MAC. Malformed
+  or mismatched cursors, mutation between pages, oversized/empty-with-next
+  pages, duplicates, non-increasing `edge_id`, wrong endpoint/kind, and
+  adapter errors fail closed. Reuses `GraphOperationRunner` (authorization,
+  journal, replay, budget, `active_run_id`) as `graph.read.v1`. Spec:
+  `docs/swe-standalone/20-graph-read-edges.md`.
 - Add generic native BM25 fulltext index operations
   `graph.index_ensure.v1`, `graph.index_write.v1` and
   `graph.index_search.v1` over `GraphBoundary`/`GraphOperationRunner`

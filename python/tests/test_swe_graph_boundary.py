@@ -138,6 +138,7 @@ async def test_query_nodes_filters_orders_and_paginates_opaque_cursor() -> None:
     second = await boundary.query_nodes(pattern, limit=2, cursor=first.next_cursor)
     assert [node.node_id for node in second.items] == ["d2"]
     assert second.next_cursor is None
+    assert first.snapshot_version and first.snapshot_version == second.snapshot_version
 
     # Replaying the same continuation is deterministic.
     replay = await boundary.query_nodes(pattern, limit=2, cursor=first.next_cursor)
@@ -160,17 +161,34 @@ async def test_cursor_is_rejected_for_another_query_or_when_tampered() -> None:
         await boundary.query_nodes(NodePattern(), limit=1, cursor="not-base64!")
 
 
-async def test_query_edges_filters_and_orders_by_endpoints() -> None:
-    boundary, _ = await _seeded_boundary()
+async def test_query_edges_filters_and_orders_by_edge_id() -> None:
+    boundary, adapter = await _seeded_boundary()
     page = await boundary.query_edges(EdgePattern(kinds=frozenset({"MENTIONS"})), limit=10)
     assert [(edge.source_id, edge.target_id) for edge in page.items] == [
         ("unit1", "place"),
         ("unit2", "place"),
     ]
     assert page.next_cursor is None
+    assert page.snapshot_version
 
     outgoing = await boundary.query_edges(EdgePattern(source_id="doc"), limit=10)
     assert [edge.edge_id for edge in outgoing.items] == ["contains1", "contains2"]
+
+    await boundary.mutate(
+        GraphMutation.upsert_edge(_edge("e-z", "doc", "place", "MENTIONS")),
+        GraphMutation.upsert_edge(_edge("e-a", "doc", "unit1", "MENTIONS")),
+    )
+    mixed = await boundary.query_edges(EdgePattern(source_id="doc"), limit=10)
+    assert [edge.edge_id for edge in mixed.items] == [
+        "contains1",
+        "contains2",
+        "e-a",
+        "e-z",
+    ]
+    later = await boundary.query_edges(EdgePattern(source_id="doc"), limit=10)
+    assert later.snapshot_version != page.snapshot_version
+    assert later.snapshot_version == mixed.snapshot_version
+    del adapter
 
 
 async def test_traversal_is_deterministic_bounded_and_paged() -> None:
@@ -480,7 +498,9 @@ async def test_reference_adapter_satisfies_protocol() -> None:
     adapter = InMemoryGraphAdapter()
     assert isinstance(adapter, GraphAdapter)
     session = await adapter.open("g")
-    assert session.capabilities == GraphCapabilities.full()
+    assert session.capabilities == replace(
+        GraphCapabilities.full(), coherent_edge_snapshot=True
+    )
     assert session.version == 0
 
 

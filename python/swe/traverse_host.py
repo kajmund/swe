@@ -941,6 +941,12 @@ class TraverseGraphAdapter:
     Capabilities are deliberately narrow: query, mutate, pagination, and
     snapshot.  Traverse's planner is not exposed through the generic traversal
     methods; those capabilities fail closed.
+
+    ``coherent_edge_snapshot`` is never advertised.  Traverse 0.9.2 has no
+    database-wide version, no multi-database transaction, and no enforced
+    single-owner mutation guard, so ``graph.read_edges.v1`` fail-closes on
+    this adapter.  Local ``_versions`` is an adapter-instance mutate counter
+    for ``GraphSession.version``, not a multi-client snapshot proof.
     """
 
     def __init__(
@@ -974,6 +980,8 @@ class TraverseGraphAdapter:
         # traversal planner and stores no provenance. A managed private client
         # forces the private capability on regardless of a caller descriptor,
         # so a descriptor cannot bypass grant/write-owner enforcement.
+        # ``coherent_edge_snapshot`` stays false even if the caller passed
+        # ``GraphCapabilities.full()``: Traverse 0.9.2 cannot honour it.
         self._capabilities = GraphCapabilities(
             query=advertised.query,
             mutate=advertised.mutate,
@@ -983,6 +991,7 @@ class TraverseGraphAdapter:
             private_run_backend=(
                 advertised.private_run_backend or self._private_backend is not None
             ),
+            coherent_edge_snapshot=False,
         )
         self._name = name
         self._graph_id: str | None = None

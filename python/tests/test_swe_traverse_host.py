@@ -372,7 +372,11 @@ async def test_node_pattern_ids_compile_to_an_id_predicate() -> None:
             return [{"id": "doc", "kinds": [], "properties": {}}]
 
     client = RecordingClient()
-    adapter = TraverseGraphAdapter(client)  # type: ignore[arg-type]
+    adapter = TraverseGraphAdapter(
+        client,  # type: ignore[arg-type]
+        capabilities=GraphCapabilities.full(),
+    )
+    assert adapter.capabilities.coherent_edge_snapshot is False
     await adapter.open("g")
     page = await adapter.query_nodes(NodePattern(ids=frozenset({"doc", "b"})))
 

@@ -2,9 +2,9 @@
 
 This module owns the read-only operations ``graph.map_candidates.v1``,
 ``graph.similar_text.v1``, ``graph.similar_text.v2``,
-``graph.similar_vectors.v1`` and ``graph.read.v1``, two families of state
-operations, and the similarity/state execution envelope around a working
-graph.
+``graph.similar_vectors.v1``, ``graph.read.v1`` and
+``graph.read_edges.v1``, two families of state operations, and the
+similarity/state execution envelope around a working graph.
 
 Two state-operation families are supported side by side and must not be
 confused:
@@ -94,6 +94,25 @@ expansion, so it runs on any adapter with ``query`` and ``pagination``.  It
 carries the same authorization, budget, journal and replay envelope as every
 other operation here and never mutates.
 
+``graph.read_edges.v1`` is the generic authorized incident-edge page: one
+anchor node, ``out`` or ``in`` (``both`` is refused in v1), an inclusion
+``edge_kinds`` filter, and a bounded page of edges in ``edge_id`` order with
+an opaque SWE cursor.  Completeness is the terminal ``complete`` flag; there
+is no silent truncation.  The SWE cursor wraps the adapter cursor so
+``GraphBoundary`` pagination stays opaque.  Pages must carry a non-empty
+``snapshot_version`` that is stable across the walk.  The outer cursor is
+unsigned query/order/snapshot binding, not a MAC.  The adapter must
+explicitly advertise ``coherent_edge_snapshot`` (the in-memory adapter
+opts in; ``GraphCapabilities.full()`` / ``read_only()`` do not; Traverse
+0.9.2 never does).  Capability preflight runs before state-session
+resolution.  The operation journal must be an ephemeral
+``MemoryOperationJournal``; a durable ``RunStoreOperationJournal`` is
+refused before any adapter call so edge properties never enter a host
+store.  Budget settlement and the public ``OperationEventSink`` record a
+receipt, not edge payloads.  Full edge properties exist only in the
+ephemeral RAM journal and in the ``OperationResult.value`` returned to
+the caller.
+
 The graph backend is always the merged :class:`swe.graph_boundary.GraphBoundary`.
 OverGraph and Traverse stay adapters supplied by the host; this module imports
 neither.  There is no GUI here, no second ledger, and no new runtime: events use
@@ -111,12 +130,14 @@ changes the operation's journal or budget state.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import math
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Protocol
 
@@ -139,6 +160,7 @@ from swe.graph_boundary import (
     GraphBoundary,
     GraphBoundaryError,
     GraphCapabilities,
+    GraphCursorError,
     GraphFulltextReadbackError,
     GraphMutation,
     GraphMutationConflictError,
@@ -236,12 +258,25 @@ MERGE_COLLECTIONS_OPERATION_ID = "graph.merge_collections.v1"
 READ_OPERATION_NAME = "graph.read"
 READ_OPERATION_VERSION = 1
 READ_OPERATION_ID = f"{READ_OPERATION_NAME}.v{READ_OPERATION_VERSION}"
+READ_EDGES_OPERATION_NAME = "graph.read_edges"
+READ_EDGES_OPERATION_VERSION = 1
+READ_EDGES_OPERATION_ID = (
+    f"{READ_EDGES_OPERATION_NAME}.v{READ_EDGES_OPERATION_VERSION}"
+)
 #: Largest BFS depth ``graph.read.v1`` accepts; ``0`` reads the start nodes only.
 MAX_READ_DEPTH = 5
 #: Largest number of explicit start ids in one ``graph.read.v1`` invocation.
 MAX_READ_STARTS = 100
 #: Edge directions ``graph.read.v1`` can expand along.
 READ_DIRECTIONS = ("out", "in", "both")
+#: Incident-edge directions ``graph.read_edges.v1`` accepts.  ``both`` is v2.
+READ_EDGES_DIRECTIONS = ("out", "in")
+_READ_EDGES_CURSOR_VERSION = 1
+_READ_EDGES_CURSOR_MAX_LENGTH = 12_288
+#: Bounded history of wrapped adapter cursors used to reject short cycles
+#: before a new outer cursor is issued.  Longer cycles fail closed through
+#: strictly increasing ``edge_id``.
+_READ_EDGES_CURSOR_SEEN = 8
 INDEX_ENSURE_OPERATION_NAME = "graph.index_ensure"
 INDEX_ENSURE_OPERATION_VERSION = 1
 INDEX_ENSURE_OPERATION_ID = "graph.index_ensure.v1"
@@ -346,6 +381,7 @@ _IMPLEMENTED_VERSIONS = {
     PUBLISH_RECORDS_OPERATION_NAME: PUBLISH_RECORDS_OPERATION_VERSION,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_VERSION,
     READ_OPERATION_NAME: READ_OPERATION_VERSION,
+    READ_EDGES_OPERATION_NAME: READ_EDGES_OPERATION_VERSION,
     INDEX_ENSURE_OPERATION_NAME: INDEX_ENSURE_OPERATION_VERSION,
     INDEX_WRITE_OPERATION_NAME: INDEX_WRITE_OPERATION_VERSION,
     INDEX_SEARCH_OPERATION_NAME: INDEX_SEARCH_OPERATION_VERSION,
@@ -371,6 +407,7 @@ _OPERATION_IDS = {
     PUBLISH_RECORDS_OPERATION_NAME: PUBLISH_RECORDS_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_NAME: MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_NAME: READ_OPERATION_ID,
+    READ_EDGES_OPERATION_NAME: READ_EDGES_OPERATION_ID,
     INDEX_ENSURE_OPERATION_NAME: INDEX_ENSURE_OPERATION_ID,
     INDEX_WRITE_OPERATION_NAME: INDEX_WRITE_OPERATION_ID,
     INDEX_SEARCH_OPERATION_NAME: INDEX_SEARCH_OPERATION_ID,
@@ -452,6 +489,7 @@ SUPPORTED_OPERATION_IDS = (
     PUBLISH_RECORDS_OPERATION_ID,
     MERGE_COLLECTIONS_OPERATION_ID,
     READ_OPERATION_ID,
+    READ_EDGES_OPERATION_ID,
     INDEX_ENSURE_OPERATION_ID,
     INDEX_WRITE_OPERATION_ID,
     INDEX_SEARCH_OPERATION_ID,
@@ -630,6 +668,29 @@ _READ_RESULT_FIELDS = frozenset(
         "pages",
     }
 )
+_READ_EDGES_INPUT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "node_id",
+        "direction",
+        "edge_kinds",
+        "limit",
+        "cursor",
+    }
+)
+_READ_EDGES_RESULT_FIELDS = frozenset(
+    {
+        "graph_id",
+        "node_id",
+        "direction",
+        "edge_kinds",
+        "edges",
+        "next_cursor",
+        "complete",
+        "snapshot_version",
+        "pages",
+    }
+)
 _SIMILAR_VECTORS_RESULT_FIELDS = frozenset(
     {
         "graph_id",
@@ -757,6 +818,13 @@ class OperationLimitError(GraphOperationError):
 
     def __init__(self, message: str, *, path: str = "pages") -> None:
         super().__init__(message, kind="limit", path=path)
+
+
+class OperationCursorError(GraphOperationError):
+    """A pagination cursor is malformed, mismatched, stale, or non-progressing."""
+
+    def __init__(self, message: str, *, path: str = "cursor") -> None:
+        super().__init__(message, kind="cursor", path=path)
 
 
 class OperationAdapterError(GraphOperationError):
@@ -5471,6 +5539,216 @@ class GraphReadResult:
 
 
 @dataclass(frozen=True, slots=True)
+class GraphReadEdgesInputs:
+    """Inputs for ``graph.read_edges.v1``.
+
+    ``node_id`` is the incident-edge anchor.  ``direction`` is ``out`` or
+    ``in``; ``both`` is refused in v1.  ``edge_kinds`` is an inclusion filter
+    (empty means every kind).  ``limit`` bounds one returned page.
+    ``cursor`` is the opaque SWE continuation from a previous page.
+    """
+
+    graph_id: str
+    node_id: str
+    direction: str = "out"
+    edge_kinds: tuple[str, ...] = ()
+    limit: int = 100
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(
+            self, "node_id", _require_text(self.node_id, "node_id")
+        )
+        if not isinstance(self.direction, str) or self.direction not in READ_EDGES_DIRECTIONS:
+            if self.direction == "both":
+                raise OperationInputError(
+                    "direction 'both' is not supported by graph.read_edges.v1; "
+                    "use 'out' or 'in'",
+                    path="direction",
+                )
+            raise OperationInputError(
+                f"direction must be one of {list(READ_EDGES_DIRECTIONS)}",
+                path="direction",
+            )
+        object.__setattr__(
+            self, "edge_kinds", _names(self.edge_kinds, "edge_kinds")
+        )
+        _require_int(self.limit, "limit", minimum=1)
+        if self.limit > MAX_LIMIT:
+            raise OperationInputError(
+                f"limit must be at most {MAX_LIMIT}", path="limit"
+            )
+        if self.cursor is not None:
+            if not isinstance(self.cursor, str) or not self.cursor:
+                raise OperationInputError(
+                    "cursor must be a non-empty string when present",
+                    path="cursor",
+                )
+            if len(self.cursor) > _READ_EDGES_CURSOR_MAX_LENGTH:
+                raise OperationInputError(
+                    "cursor exceeds the bounded length", path="cursor"
+                )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "node_id": self.node_id,
+            "direction": self.direction,
+            "edge_kinds": list(self.edge_kinds),
+            "limit": self.limit,
+            "cursor": self.cursor,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> GraphReadEdgesInputs:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("inputs must be a mapping", path="inputs")
+        unknown = set(value) - _READ_EDGES_INPUT_FIELDS
+        if unknown:
+            raise OperationInputError(
+                f"inputs have unknown fields: {sorted(unknown)}", path="inputs"
+            )
+        missing = {"graph_id", "node_id"} - set(value)
+        if missing:
+            raise OperationInputError(
+                f"inputs are missing fields: {sorted(missing)}", path="inputs"
+            )
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            node_id=value["node_id"],  # type: ignore[arg-type]
+            direction=value.get("direction", "out"),  # type: ignore[arg-type]
+            edge_kinds=value.get("edge_kinds", ()),  # type: ignore[arg-type]
+            limit=value.get("limit", 100),  # type: ignore[arg-type]
+            cursor=value.get("cursor"),  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class GraphReadEdgesResult:
+    """Exact JSON-serializable page of incident edges.
+
+    ``edges`` are ordered by ``edge_id``.  ``complete`` is true exactly when
+    ``next_cursor`` is ``None``.  Completeness is terminal; there is no
+    truncated flag.
+    """
+
+    graph_id: str
+    node_id: str
+    direction: str
+    edge_kinds: tuple[str, ...]
+    edges: tuple[GraphReadEdge, ...]
+    next_cursor: str | None
+    complete: bool
+    snapshot_version: str
+    pages: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "graph_id", _require_text(self.graph_id, "graph_id")
+        )
+        object.__setattr__(
+            self, "node_id", _require_text(self.node_id, "node_id")
+        )
+        if self.direction not in READ_EDGES_DIRECTIONS:
+            raise OperationInputError(
+                "direction is not supported", path="direction"
+            )
+        object.__setattr__(
+            self, "edge_kinds", _names(self.edge_kinds, "edge_kinds")
+        )
+        object.__setattr__(self, "edges", tuple(self.edges))
+        if self.next_cursor is not None:
+            if not isinstance(self.next_cursor, str) or not self.next_cursor:
+                raise OperationInputError(
+                    "next_cursor must be a non-empty string when present",
+                    path="next_cursor",
+                )
+            if len(self.next_cursor) > _READ_EDGES_CURSOR_MAX_LENGTH:
+                raise OperationInputError(
+                    "next_cursor exceeds the bounded length", path="next_cursor"
+                )
+        if not isinstance(self.complete, bool):
+            raise OperationInputError("complete must be a boolean", path="complete")
+        if self.complete != (self.next_cursor is None):
+            raise OperationInputError(
+                "complete must be true exactly when next_cursor is absent",
+                path="complete",
+            )
+        object.__setattr__(
+            self,
+            "snapshot_version",
+            _require_text(self.snapshot_version, "snapshot_version"),
+        )
+        _require_int(self.pages, "pages", minimum=0)
+        kinds = set(self.edge_kinds)
+        previous: str | None = None
+        seen: set[str] = set()
+        for edge in self.edges:
+            if edge.edge_id in seen:
+                raise OperationInputError(
+                    "edge ids must be unique", path="edges"
+                )
+            seen.add(edge.edge_id)
+            if previous is not None and edge.edge_id <= previous:
+                raise OperationInputError(
+                    "edge ids must be strictly increasing", path="edges"
+                )
+            previous = edge.edge_id
+            if self.direction == "out" and edge.source_id != self.node_id:
+                raise OperationInputError(
+                    "outgoing edges must start at node_id", path="edges"
+                )
+            if self.direction == "in" and edge.target_id != self.node_id:
+                raise OperationInputError(
+                    "incoming edges must end at node_id", path="edges"
+                )
+            if kinds and edge.kind not in kinds:
+                raise OperationInputError(
+                    "edge kind is outside the inclusion filter", path="edges"
+                )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "graph_id": self.graph_id,
+            "node_id": self.node_id,
+            "direction": self.direction,
+            "edge_kinds": list(self.edge_kinds),
+            "edges": [edge.to_json() for edge in self.edges],
+            "next_cursor": self.next_cursor,
+            "complete": self.complete,
+            "snapshot_version": self.snapshot_version,
+            "pages": self.pages,
+        }
+
+    @classmethod
+    def from_json(cls, value: object) -> GraphReadEdgesResult:
+        if not isinstance(value, Mapping):
+            raise OperationInputError("result must be a mapping", path="result")
+        if set(value) != _READ_EDGES_RESULT_FIELDS:
+            raise OperationInputError(
+                f"result must have exactly {sorted(_READ_EDGES_RESULT_FIELDS)}",
+                path="result",
+            )
+        edges = value["edges"]
+        if isinstance(edges, str) or not isinstance(edges, Sequence):
+            raise OperationInputError("edges must be a sequence", path="edges")
+        return cls(
+            graph_id=value["graph_id"],  # type: ignore[arg-type]
+            node_id=value["node_id"],  # type: ignore[arg-type]
+            direction=value["direction"],  # type: ignore[arg-type]
+            edge_kinds=value["edge_kinds"],  # type: ignore[arg-type]
+            edges=tuple(GraphReadEdge.from_json(item) for item in edges),
+            next_cursor=value["next_cursor"],  # type: ignore[arg-type]
+            complete=value["complete"],  # type: ignore[arg-type]
+            snapshot_version=value["snapshot_version"],  # type: ignore[arg-type]
+            pages=value["pages"],  # type: ignore[arg-type]
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class StateOperationInputs:
     """Inputs for persist, restore, or merge.  ``body`` is the frozen JSON object."""
 
@@ -5499,6 +5777,7 @@ class OperationEnvelope:
         | SimilarTextV2Inputs
         | SimilarVectorsInputs
         | GraphReadInputs
+        | GraphReadEdgesInputs
         | StateOperationInputs
         | PersistStateInputs
         | RestoreStateInputs
@@ -5594,6 +5873,11 @@ class OperationEnvelope:
             if isinstance(inputs, GraphReadInputs):
                 return inputs.to_json()
             return GraphReadInputs.from_json(inputs).to_json()
+        if self.name == READ_EDGES_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, GraphReadEdgesInputs):
+                return inputs.to_json()
+            return GraphReadEdgesInputs.from_json(inputs).to_json()
         if self.name in {
             PERSIST_STATE_OPERATION_NAME,
             PERSIST_STATE_V2_OPERATION_NAME,
@@ -5664,6 +5948,7 @@ class OperationEnvelope:
         | SimilarTextV2Inputs
         | SimilarVectorsInputs
         | GraphReadInputs
+        | GraphReadEdgesInputs
         | StateOperationInputs
         | PersistStateInputs
         | RestoreStateInputs
@@ -5701,6 +5986,11 @@ class OperationEnvelope:
             if isinstance(inputs, GraphReadInputs):
                 return inputs
             return GraphReadInputs.from_json(thaw_json(inputs))
+        if self.name == READ_EDGES_OPERATION_NAME:
+            inputs = self.inputs
+            if isinstance(inputs, GraphReadEdgesInputs):
+                return inputs
+            return GraphReadEdgesInputs.from_json(thaw_json(inputs))
         if self.name in {
             PERSIST_STATE_OPERATION_NAME,
             PERSIST_STATE_V2_OPERATION_NAME,
@@ -5873,6 +6163,26 @@ class OperationEnvelope:
             inputs=inputs,
             name=READ_OPERATION_NAME,
             version=READ_OPERATION_VERSION,
+            auth_scope=auth_scope,
+            run_id=run_id,
+            invocation_id=invocation_id,
+            budget=budget,
+        )
+
+    @classmethod
+    def graph_read_edges(
+        cls,
+        inputs: GraphReadEdgesInputs | Mapping[str, Any],
+        *,
+        auth_scope: str,
+        run_id: str,
+        invocation_id: str,
+        budget: OperationBudget | Mapping[str, Any] | None = None,
+    ) -> OperationEnvelope:
+        return cls(
+            inputs=inputs,
+            name=READ_EDGES_OPERATION_NAME,
+            version=READ_EDGES_OPERATION_VERSION,
             auth_scope=auth_scope,
             run_id=run_id,
             invocation_id=invocation_id,
@@ -6506,6 +6816,7 @@ class OperationResult:
         | SimilarTextV2Result
         | SimilarVectorsResult
         | GraphReadResult
+        | GraphReadEdgesResult
         | StateOperationValue
         | PersistStateResult
         | RestoreStateResult
@@ -6620,6 +6931,19 @@ class GraphOperationRunner:
     ) -> OperationResult:
         if not isinstance(envelope, OperationEnvelope):
             raise TypeError("envelope must be an OperationEnvelope")
+        if envelope.name == READ_EDGES_OPERATION_NAME:
+            await self._preflight_read_edges_authorization(envelope)
+            # Authorized + MemoryOperationJournal. Capability, then session,
+            # then adapter. Durable journals never reach this point.
+            capability_error = self._missing_capability(envelope)
+            if capability_error is not None:
+                await self._record_unscoped_read_edges_event(
+                    envelope,
+                    EVENT_CAPABILITY_MISMATCH,
+                    str(capability_error),
+                    metadata={"capability": capability_error.capability},
+                )
+                raise capability_error
         if envelope.name in _STATE_OPERATIONS and (
             self._active_run_id is None or envelope.run_id != self._active_run_id
         ):
@@ -6629,6 +6953,7 @@ class GraphOperationRunner:
         if (
             envelope.name in _CAPABILITY_STATE_OPERATION_NAMES
             or envelope.name == READ_OPERATION_NAME
+            or envelope.name == READ_EDGES_OPERATION_NAME
         ):
             if (
                 self._active_run_id is not None
@@ -6817,25 +7142,23 @@ class GraphOperationRunner:
                 raise store_error
 
         # Capabilities are required before ``started`` so a refusal cannot burn a key.
-        for capability in _required_capabilities(envelope.name):
-            if not self._boundary.capabilities.supports(capability):
-                error = OperationCapabilityError(
-                    capability,
-                    adapter=self._boundary.adapter.name,
-                    operation=envelope.name,
-                )
-                await self._append(
-                    key,
-                    self._event(
-                        len(recorded_events),
-                        EVENT_CAPABILITY_MISMATCH,
-                        envelope,
-                        ok=False,
-                        error=str(error),
-                        metadata={"capability": capability},
-                    ),
-                )
-                raise error
+        # ``graph.read_edges.v1`` already authorized and preflighted before
+        # state-session resolution; a second check here is a no-op when that
+        # passed.
+        capability_error = self._missing_capability(envelope)
+        if capability_error is not None:
+            await self._append(
+                key,
+                self._event(
+                    len(recorded_events),
+                    EVENT_CAPABILITY_MISMATCH,
+                    envelope,
+                    ok=False,
+                    error=str(capability_error),
+                    metadata={"capability": capability_error.capability},
+                ),
+            )
+            raise capability_error
 
         if (
             envelope.name in _IMPORT_OPERATION_NAMES
@@ -7099,7 +7422,10 @@ class GraphOperationRunner:
                 try:
                     self._budget.settle(
                         reservation,
-                        BudgetOutcome(ok=True, value=value.to_json()),
+                        BudgetOutcome(
+                            ok=True,
+                            value=_budget_settlement_value(envelope.name, value),
+                        ),
                     )
                 except Exception as exc:  # noqa: BLE001 - result already committed
                     settlement_error = exc
@@ -7190,7 +7516,7 @@ class GraphOperationRunner:
             ) from exc
         if self._events is not None:
             try:
-                self._events.emit(event)
+                self._events.emit(_sink_visible_event(event))
             except Exception as exc:  # noqa: BLE001 - observability only
                 # The durable journal already has this event.  A GUI sink must
                 # never turn a never-started operation into a blocked delivery.
@@ -7249,6 +7575,102 @@ class GraphOperationRunner:
             )
         except Exception as settle_error:  # noqa: BLE001 - preserve adapter error
             error.add_note(f"budget settlement failed: {settle_error}")
+
+    async def _preflight_read_edges_authorization(
+        self, envelope: OperationEnvelope
+    ) -> None:
+        """Refuse run, scope, graph, and durable journals before capability.
+
+        Order, with no durable journal I/O on any path:
+
+        1. ``active_run_id`` (zero journal I/O).
+        2. Journal type / durable-gate, computed without I/O.
+        3. ``auth_scope`` then ``graph_id``. The auth/graph error is raised
+           even when the journal is durable. Denial receipts
+           (``authorization_denied`` / ``graph_mismatch``) are written only
+           to an ephemeral ``MemoryOperationJournal``.
+        4. Authorized + durable journal raises ``OperationJournalError``
+           without journal or adapter I/O.
+        """
+
+        if (
+            self._active_run_id is not None
+            and envelope.run_id != self._active_run_id
+        ):
+            raise OperationAuthorizationError(
+                f"envelope run {envelope.run_id!r} is not the active run "
+                f"{self._active_run_id!r}",
+                path="run_id",
+            )
+        ephemeral = _is_ephemeral_read_edges_journal(self._journal)
+        if envelope.auth_scope not in self._authorized_scopes:
+            if ephemeral:
+                await self._record_unscoped_read_edges_event(
+                    envelope,
+                    EVENT_AUTHORIZATION_DENIED,
+                    f"scope {envelope.auth_scope!r} is not authorized",
+                )
+            raise OperationAuthorizationError(
+                f"scope {envelope.auth_scope!r} is not authorized for "
+                f"{envelope.operation}"
+            )
+        expected_graph = envelope.parsed_inputs.graph_id
+        if self._boundary.graph_id != expected_graph:
+            error = OperationGraphMismatchError(
+                f"envelope graph {expected_graph!r} is not the open boundary "
+                f"graph {self._boundary.graph_id!r}"
+            )
+            if ephemeral:
+                await self._record_unscoped_read_edges_event(
+                    envelope, EVENT_GRAPH_MISMATCH, str(error)
+                )
+            raise error
+        if not ephemeral:
+            _require_ephemeral_read_edges_journal(self._journal)
+
+    async def _record_unscoped_read_edges_event(
+        self,
+        envelope: OperationEnvelope,
+        kind: str,
+        error: str,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        if not _is_ephemeral_read_edges_journal(self._journal):
+            raise OperationJournalError(
+                "graph.read_edges.v1 must not write a durable journal"
+            )
+        key = scoped_identity(
+            envelope.idempotency_key,
+            purpose="graph_operation_journal",
+            session_id="",
+        )
+        recorded = await self._read(key)
+        await self._append(
+            key,
+            self._event(
+                len(recorded),
+                kind,
+                envelope,
+                ok=False,
+                error=error,
+                metadata=metadata,
+            ),
+        )
+
+    def _missing_capability(
+        self, envelope: OperationEnvelope
+    ) -> OperationCapabilityError | None:
+        """Return the first missing capability without touching the adapter."""
+
+        for capability in _required_capabilities(envelope.name):
+            if not self._boundary.capabilities.supports(capability):
+                return OperationCapabilityError(
+                    capability,
+                    adapter=self._boundary.adapter.name,
+                    operation=envelope.name,
+                )
+        return None
 
     def _invalid_adapter(self, operation: str) -> OperationAdapterError | None:
         """Return a named-cause error when the boundary's adapter is unusable."""
@@ -7316,6 +7738,7 @@ class GraphOperationRunner:
         | SimilarTextV2Result
         | SimilarVectorsResult
         | GraphReadResult
+        | GraphReadEdgesResult
         | StateOperationValue
         | PersistStateResult
         | RestoreStateResult
@@ -7351,6 +7774,10 @@ class GraphOperationRunner:
             if not isinstance(parsed, GraphReadInputs):
                 raise OperationInputError("format", path="inputs")
             return await self._graph_read(parsed)
+        if envelope.name == READ_EDGES_OPERATION_NAME:
+            if not isinstance(parsed, GraphReadEdgesInputs):
+                raise OperationInputError("format", path="inputs")
+            return await self._graph_read_edges(parsed)
         if envelope.name == PERSIST_STATE_OPERATION_NAME:
             if not isinstance(parsed, PersistStateInputs):
                 raise OperationInputError("format", path="inputs")
@@ -7501,6 +7928,12 @@ class GraphOperationRunner:
                 "returned_nodes": len(value.nodes),
                 "returned_edges": len(value.edges),
                 "truncated": value.truncated,
+                "pages": value.pages,
+            }
+        if isinstance(value, GraphReadEdgesResult):
+            return {
+                "returned_edges": len(value.edges),
+                "complete": value.complete,
                 "pages": value.pages,
             }
         if isinstance(value, IndexEnsureResult):
@@ -9226,6 +9659,137 @@ class GraphOperationRunner:
             pages += used
         return sorted(edges.values(), key=lambda edge: edge.edge_id), pages
 
+    async def _graph_read_edges(
+        self, inputs: GraphReadEdgesInputs
+    ) -> GraphReadEdgesResult:
+        """One incident-edge page through ``GraphBoundary.query_edges``.
+
+        SWE owns the outer cursor (query signature, snapshot version, last
+        ``edge_id``, wrapped adapter cursor).  The adapter cursor stays
+        opaque.  A missing, changed, or empty snapshot version, a
+        non-progressing cursor, an oversized or empty-with-next page, or an
+        edge that fails endpoint/direction/kind/order checks fail closed.
+        """
+
+        signature = _read_edges_query_signature(inputs)
+        adapter_cursor: str | None = None
+        after_edge_id: str | None = None
+        expected_snapshot: str | None = None
+        seen_adapter_cursors: tuple[str, ...] = ()
+        if inputs.cursor is not None:
+            adapter_cursor, after_edge_id, expected_snapshot, seen_adapter_cursors = (
+                _decode_read_edges_cursor(inputs.cursor, signature)
+            )
+        kinds = frozenset(inputs.edge_kinds)
+        if inputs.direction == "out":
+            pattern = EdgePattern(kinds=kinds, source_id=inputs.node_id)
+        else:
+            pattern = EdgePattern(kinds=kinds, target_id=inputs.node_id)
+        try:
+            page = await self._boundary.query_edges(
+                pattern, limit=inputs.limit, cursor=adapter_cursor
+            )
+        except GraphCursorError as exc:
+            raise OperationCursorError(str(exc)) from exc
+        except GraphBoundaryError as exc:
+            raise OperationAdapterError(str(exc), cause="adapter_result") from exc
+        snapshot_version = page.snapshot_version
+        if not isinstance(snapshot_version, str) or not snapshot_version.strip():
+            raise OperationCursorError(
+                "adapter page is missing a non-empty snapshot_version"
+            )
+        if (
+            expected_snapshot is not None
+            and snapshot_version != expected_snapshot
+        ):
+            raise OperationCursorError(
+                "snapshot_version changed between pages; restart the query"
+            )
+        items = page.items
+        if len(items) > inputs.limit:
+            raise OperationAdapterError(
+                "adapter returned more edges than the requested limit",
+                cause="adapter_result",
+            )
+        next_adapter_cursor = page.next_cursor
+        if next_adapter_cursor is not None and (
+            not isinstance(next_adapter_cursor, str) or not next_adapter_cursor
+        ):
+            raise OperationAdapterError(
+                "adapter next_cursor must be a non-empty string",
+                cause="adapter_result",
+            )
+        if not items and next_adapter_cursor is not None:
+            raise OperationAdapterError(
+                "adapter returned an empty page with a next cursor",
+                cause="adapter_result",
+            )
+        if next_adapter_cursor is not None and (
+            next_adapter_cursor == adapter_cursor
+            or next_adapter_cursor in seen_adapter_cursors
+        ):
+            raise OperationCursorError(
+                "adapter cursor did not advance; refusing to continue"
+            )
+        previous = after_edge_id
+        seen: set[str] = set()
+        for edge in items:
+            if not isinstance(edge, EdgeRecord):
+                raise OperationAdapterError(
+                    "adapter returned an invalid edge record",
+                    cause="adapter_result",
+                )
+            if edge.edge_id in seen:
+                raise OperationAdapterError(
+                    "adapter returned duplicate edge ids",
+                    cause="adapter_result",
+                )
+            seen.add(edge.edge_id)
+            if previous is not None and edge.edge_id <= previous:
+                raise OperationAdapterError(
+                    "adapter returned edge ids that are not strictly increasing",
+                    cause="adapter_result",
+                )
+            previous = edge.edge_id
+            if inputs.direction == "out" and edge.source_id != inputs.node_id:
+                raise OperationAdapterError(
+                    "adapter returned an edge that is not outgoing from node_id",
+                    cause="adapter_result",
+                )
+            if inputs.direction == "in" and edge.target_id != inputs.node_id:
+                raise OperationAdapterError(
+                    "adapter returned an edge that is not incoming to node_id",
+                    cause="adapter_result",
+                )
+            if kinds and edge.kind not in kinds:
+                raise OperationAdapterError(
+                    "adapter returned an edge kind outside the inclusion filter",
+                    cause="adapter_result",
+                )
+        next_cursor: str | None = None
+        if next_adapter_cursor is not None:
+            history = (*seen_adapter_cursors, next_adapter_cursor)
+            if len(history) > _READ_EDGES_CURSOR_SEEN:
+                history = history[-_READ_EDGES_CURSOR_SEEN:]
+            next_cursor = _encode_read_edges_cursor(
+                signature=signature,
+                snapshot_version=snapshot_version,
+                after_edge_id=items[-1].edge_id,
+                adapter_cursor=next_adapter_cursor,
+                seen_adapter_cursors=history,
+            )
+        return GraphReadEdgesResult(
+            graph_id=inputs.graph_id,
+            node_id=inputs.node_id,
+            direction=inputs.direction,
+            edge_kinds=inputs.edge_kinds,
+            edges=tuple(GraphReadEdge.from_record(edge) for edge in items),
+            next_cursor=next_cursor,
+            complete=next_cursor is None,
+            snapshot_version=snapshot_version,
+            pages=1,
+        )
+
     async def _require_unchanged_state_session(
         self, expected: object, run_id: str
     ) -> None:
@@ -9279,6 +9843,7 @@ class GraphOperationRunner:
                     | SimilarTextV2Result
                     | SimilarVectorsResult
                     | GraphReadResult
+                    | GraphReadEdgesResult
                     | StateOperationValue
                     | PersistStateResult
                     | RestoreStateResult
@@ -9300,6 +9865,8 @@ class GraphOperationRunner:
                 value = SimilarVectorsResult.from_json(recorded_value)
             elif envelope.name == READ_OPERATION_NAME:
                 value = GraphReadResult.from_json(recorded_value)
+            elif envelope.name == READ_EDGES_OPERATION_NAME:
+                value = GraphReadEdgesResult.from_json(recorded_value)
             elif envelope.name == PERSIST_STATE_OPERATION_NAME:
                 value = PersistStateResult.from_json(recorded_value)
             elif envelope.name == RESTORE_STATE_OPERATION_NAME:
@@ -9391,8 +9958,176 @@ async def execute_operation(
     return await runner.run(envelope, cancel=cancel)
 
 
+def _read_edges_query_signature(inputs: GraphReadEdgesInputs) -> str:
+    return sha256_hex(
+        {
+            "operation": READ_EDGES_OPERATION_ID,
+            "graph_id": inputs.graph_id,
+            "node_id": inputs.node_id,
+            "direction": inputs.direction,
+            "edge_kinds": list(inputs.edge_kinds),
+        }
+    )
+
+
+def _encode_read_edges_cursor(
+    *,
+    signature: str,
+    snapshot_version: str,
+    after_edge_id: str,
+    adapter_cursor: str,
+    seen_adapter_cursors: tuple[str, ...] = (),
+) -> str:
+    payload = {
+        "v": _READ_EDGES_CURSOR_VERSION,
+        "q": signature,
+        "s": snapshot_version,
+        "e": after_edge_id,
+        "c": adapter_cursor,
+        "h": list(seen_adapter_cursors),
+    }
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    if len(encoded) > _READ_EDGES_CURSOR_MAX_LENGTH:
+        raise OperationAdapterError(
+            "wrapped cursor exceeds the bounded length",
+            cause="adapter_result",
+        )
+    return encoded
+
+
+def _decode_read_edges_cursor(
+    cursor: str, signature: str
+) -> tuple[str, str, str, tuple[str, ...]]:
+    if not isinstance(cursor, str) or not cursor:
+        raise OperationCursorError("cursor is not a bounded opaque string")
+    if len(cursor) > _READ_EDGES_CURSOR_MAX_LENGTH:
+        raise OperationCursorError("cursor exceeds the bounded length")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        raw = base64.b64decode(
+            padded.encode("ascii"), altchars=b"-_", validate=True
+        )
+        payload = json.loads(raw)
+    except (UnicodeEncodeError, binascii.Error, ValueError, json.JSONDecodeError) as exc:
+        raise OperationCursorError("cursor is malformed") from exc
+    version = payload.get("v") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or type(version) is not int
+        or version != _READ_EDGES_CURSOR_VERSION
+    ):
+        raise OperationCursorError("cursor version is unsupported")
+    if payload.get("q") != signature:
+        raise OperationCursorError("cursor does not belong to this query")
+    adapter_cursor = payload.get("c")
+    after_edge_id = payload.get("e")
+    snapshot_version = payload.get("s")
+    history = payload.get("h")
+    if not isinstance(adapter_cursor, str) or not adapter_cursor:
+        raise OperationCursorError("cursor adapter payload is malformed")
+    if not isinstance(after_edge_id, str) or not after_edge_id:
+        raise OperationCursorError("cursor edge payload is malformed")
+    if not isinstance(snapshot_version, str) or not snapshot_version.strip():
+        raise OperationCursorError("cursor snapshot_version is missing")
+    if not isinstance(history, list) or not all(
+        isinstance(item, str) and item for item in history
+    ):
+        raise OperationCursorError("cursor history payload is malformed")
+    extra = set(payload) - {"v", "q", "s", "e", "c", "h"}
+    if extra:
+        raise OperationCursorError("cursor payload is malformed")
+    return adapter_cursor, after_edge_id, snapshot_version, tuple(history)
+
+
 def _describe(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
+
+
+def _is_ephemeral_read_edges_journal(journal: OperationJournal) -> bool:
+    """True for in-process RAM journals; computed without I/O."""
+
+    return isinstance(journal, MemoryOperationJournal)
+
+
+def _require_ephemeral_read_edges_journal(journal: OperationJournal) -> None:
+    """Refuse durable journals before ``graph.read_edges.v1`` reads edges.
+
+    Edge properties may live in RAM on ``MemoryOperationJournal`` for
+    replay.  ``RunStoreOperationJournal`` (and any other durable journal)
+    is classified without I/O and fail-closed after authorization so no
+    durable read, save, or write happens on any ``graph.read_edges.v1`` path.
+    """
+
+    if _is_ephemeral_read_edges_journal(journal):
+        return
+    raise OperationJournalError(
+        "graph.read_edges.v1 requires an ephemeral MemoryOperationJournal; "
+        "edge properties must not enter a durable RunStore journal"
+    )
+
+
+def _read_edges_receipt(value: GraphReadEdgesResult) -> dict[str, Any]:
+    """Counts/status only; never edge records or properties."""
+
+    return {
+        "graph_id": value.graph_id,
+        "node_id": value.node_id,
+        "complete": value.complete,
+        "pages": value.pages,
+        "snapshot_version": value.snapshot_version,
+        "edge_count": len(value.edges),
+    }
+
+
+def _read_edges_receipt_from_stored(value: Any) -> dict[str, Any]:
+    if isinstance(value, GraphReadEdgesResult):
+        return _read_edges_receipt(value)
+    if isinstance(value, Mapping):
+        edges = value.get("edges")
+        if isinstance(edges, (str, bytes)) or not isinstance(edges, Sequence):
+            count = 0
+        else:
+            count = len(edges)
+        return {
+            "graph_id": value.get("graph_id"),
+            "node_id": value.get("node_id"),
+            "complete": value.get("complete"),
+            "pages": value.get("pages"),
+            "snapshot_version": value.get("snapshot_version"),
+            "edge_count": count,
+        }
+    raise OperationAdapterError(
+        "graph.read_edges.v1 receipt is not a GraphReadEdgesResult",
+        cause="adapter_result",
+    )
+
+
+def _sink_visible_event(event: OperationEvent) -> OperationEvent:
+    """Public sinks never see ``graph.read_edges.v1`` edge payloads."""
+
+    if event.operation != READ_EDGES_OPERATION_ID:
+        return event
+    if event.kind != EVENT_RESULT:
+        return event
+    metadata = dict(event.metadata)
+    metadata["value"] = _read_edges_receipt_from_stored(metadata.get("value"))
+    return replace(event, metadata=metadata)
+
+
+def _budget_settlement_value(name: str, value: Any) -> Any:
+    """Budget outcomes must not persist ``graph.read_edges.v1`` edge payloads."""
+
+    if name != READ_EDGES_OPERATION_NAME:
+        return value.to_json()
+    if not isinstance(value, GraphReadEdgesResult):
+        raise OperationAdapterError(
+            "graph.read_edges.v1 budget settlement is not a GraphReadEdgesResult",
+            cause="adapter_result",
+        )
+    return _read_edges_receipt(value)
 
 
 def _required_capabilities(name: str) -> tuple[str, ...]:
@@ -9407,6 +10142,8 @@ def _required_capabilities(name: str) -> tuple[str, ...]:
         return ("query", "pagination")
     if name == READ_OPERATION_NAME:
         return ("query", "pagination")
+    if name == READ_EDGES_OPERATION_NAME:
+        return ("query", "pagination", "coherent_edge_snapshot")
     if name == PERSIST_OPERATION_NAME:
         return ("snapshot",)
     if name == RESTORE_OPERATION_NAME:
@@ -9516,6 +10253,10 @@ __all__ = [
     "PUBLISH_RECORDS_OPERATION_NAME",
     "PUBLISH_RECORDS_OPERATION_VERSION",
     "READ_DIRECTIONS",
+    "READ_EDGES_DIRECTIONS",
+    "READ_EDGES_OPERATION_ID",
+    "READ_EDGES_OPERATION_NAME",
+    "READ_EDGES_OPERATION_VERSION",
     "READ_OPERATION_ID",
     "READ_OPERATION_NAME",
     "READ_OPERATION_VERSION",
@@ -9544,6 +10285,8 @@ __all__ = [
     "CandidateMatch",
     "GraphOperationError",
     "GraphReadEdge",
+    "GraphReadEdgesInputs",
+    "GraphReadEdgesResult",
     "GraphReadInputs",
     "GraphReadNode",
     "GraphReadResult",
@@ -9578,6 +10321,7 @@ __all__ = [
     "OperationBudgetRefused",
     "OperationCancelled",
     "OperationCapabilityError",
+    "OperationCursorError",
     "OperationEnvelope",
     "OperationForbiddenError",
     "OperationEvent",

@@ -20,7 +20,10 @@ and bounded multi-hop traversal. Research's MCP tools `get_node`,
 
 It is **not** a query language, a text or semantic search, a path finder, or a
 ranking. Text and vector similarity remain `graph.similar_text.*` and
-`graph.similar_vectors.v1`.
+`graph.similar_vectors.v1`. A complete incident-edge inventory of one anchor
+that may exceed `MAX_LIMIT` is `graph.read_edges.v1`
+([20-graph-read-edges.md](20-graph-read-edges.md)); this operation still
+truncates the neighbourhood at `limit`/`edge_limit`.
 
 ## 2. Inputs (`GraphReadInputs`)
 

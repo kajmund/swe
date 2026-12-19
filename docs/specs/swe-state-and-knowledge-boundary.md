@@ -27,9 +27,9 @@ Terms used in this contract:
   SQLite is one possible host store, not a SWE-owned storage layer.
 - **Authoritative graph store** is the host's graph backend accessed through
   SWE public graph operations (`graph.publish_records.v1`, `graph.read.v1`,
-  graph state operations, textunit operations, graph search/index
-  operations, and their versioned successors). OverGraph and Traverse are
-  example host graph backends; SWE core imports neither.
+  `graph.read_edges.v1`, graph state operations, textunit operations, graph
+  search/index operations, and their versioned successors). OverGraph and
+  Traverse are example host graph backends; SWE core imports neither.
 
 ## Normative rules
 
@@ -88,8 +88,8 @@ Terms used in this contract:
     TextUnit record, including raw unit text/quote bytes, structure,
     relations, and other unit properties, MUST live in the graph store
     accessed through SWE public graph operations (`graph.publish_records.v1`,
-    `graph.read.v1`, `graph.apply_records.v1`, the `textunit.*` family, and
-    their successors). A host `RunStore` effect journal (every
+    `graph.read.v1`, `graph.read_edges.v1`, `graph.apply_records.v1`, the
+    `textunit.*` family, and their successors). A host `RunStore` effect journal (every
     `run_id`, including the shared TextUnitStore key
     `textunit:graph_operation`), `ArtifactStore`, event log, invocation
     record, or cache MUST NOT persist serialized TextUnit payloads, task
@@ -115,12 +115,20 @@ Terms used in this contract:
     operation for this invariant.
 11. **Generic graph-operation journals remain host-owned.**
     `GraphOperationRunner` records `"value": value.to_json()` on the result
-    event. `graph.read.v1` results include full node properties. A host that
-    persists that operation through a durable `RunStoreOperationJournal` can
-    write graph content, including TextUnit properties, into SQLite. Hosts
-    that read TextUnit content MUST use an ephemeral journal (the in-process
-    `MemoryOperationJournal` or equivalent) for those reads and MUST keep
-    the outer SWD node result compact (ids/hash/count/receipt).
+    event. `graph.read.v1` results include full node properties.
+    `graph.read_edges.v1` results include full edge properties only in an
+    ephemeral `MemoryOperationJournal` and in the caller-facing
+    `OperationResult.value` / `OperationResult.events`. Those caller
+    objects are RAM-only and MUST NOT be persisted by the host. A durable
+    `RunStoreOperationJournal` is classified without I/O and is never read
+    or written on any `graph.read_edges.v1` path (auth/graph denials keep
+    their typed errors and write no durable receipt; an authorized call
+    raises `OperationJournalError` before the adapter). The public
+    `OperationEventSink` is the only persistence path and receives a
+    receipt/count only, never edge payloads. Hosts that read TextUnit
+    content MUST use an ephemeral journal (the in-process
+    `MemoryOperationJournal`) for `graph.read.v1` as well and MUST keep the
+    outer SWD node result compact (ids/hash/count/receipt).
     `graph.map_candidates.v1` journals candidate/node ids only.
     `graph.publish_records.v1` journals a bounded receipt.
     `graph.persist_state.v2` / restore / import write opaque graph snapshots
