@@ -39,7 +39,7 @@ import re
 from contextlib import asynccontextmanager
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeVar, runtime_checkable
 
@@ -65,6 +65,7 @@ _CAPABILITY_FIELDS = (
     "private_run_backend",
     "publish_records",
     "fulltext_index",
+    "coherent_edge_snapshot",
 )
 _INDEX_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FILTER_OPS = frozenset(
@@ -142,6 +143,10 @@ class GraphCapabilities:
     ``pagination`` is separate from ``query``/``traverse`` because an adapter
     may return one bounded page without offering a stable continuation.  A
     caller that supplies a cursor or exceeds a page still needs ``pagination``.
+    ``coherent_edge_snapshot`` means paginated ``query_edges`` pages share a
+    snapshot token that is atomic with graph mutation (same transaction, or
+    an enforced single-owner/guard).  Default is false; adapters must not
+    advertise it without that contract.  Traverse 0.9.2 does not.
     """
 
     query: bool = False
@@ -156,6 +161,7 @@ class GraphCapabilities:
     private_run_backend: bool = False
     publish_records: bool = False
     fulltext_index: bool = False
+    coherent_edge_snapshot: bool = False
 
     def supports(self, capability: str) -> bool:
         if capability not in _CAPABILITY_FIELDS:
@@ -172,12 +178,20 @@ class GraphCapabilities:
         in-memory adapter and by host bindings that provide the atomic
         backend-transaction contract.  ``fulltext_index`` is a native backend
         index capability; the reference in-memory adapter does not implement a
-        search engine and never claims it.
+        search engine and never claims it.  ``coherent_edge_snapshot`` is a
+        verified adapter opt-in (the in-memory adapter sets it explicitly)
+        and is never implied by this factory; Traverse 0.9.2 and a generic
+        third-party ``read_only`` descriptor must not inherit it.
         """
 
         return cls(
             **{
-                name: name not in {"private_run_backend", "fulltext_index"}
+                name: name
+                not in {
+                    "private_run_backend",
+                    "fulltext_index",
+                    "coherent_edge_snapshot",
+                }
                 for name in _CAPABILITY_FIELDS
             }
         )
@@ -186,7 +200,13 @@ class GraphCapabilities:
     def read_only(cls) -> GraphCapabilities:
         """Query and traversal without mutation or snapshots."""
 
-        return cls(query=True, traverse=True, paths=True, subgraph=True, pagination=True)
+        return cls(
+            query=True,
+            traverse=True,
+            paths=True,
+            subgraph=True,
+            pagination=True,
+        )
 
 
 def _payload_chars(value: Any) -> int:
@@ -762,10 +782,17 @@ class EdgePattern:
 
 @dataclass(frozen=True, slots=True)
 class Page(Generic[T]):
-    """One deterministic page; ``next_cursor`` is opaque to callers."""
+    """One deterministic page; ``next_cursor`` is opaque to callers.
+
+    ``snapshot_version`` is an adapter-owned, non-secret state token.  Empty
+    means the adapter did not supply one (legacy).  Callers that require a
+    stable snapshot across pages must fail closed when it is missing or
+    changes.  It is not a SWE cursor and is not interpreted by this module.
+    """
 
     items: tuple[T, ...]
     next_cursor: str | None = None
+    snapshot_version: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1746,6 +1773,7 @@ def _paginate(
     signature: str,
     key: Callable[[T], tuple[Any, ...]],
     adapter: GraphAdapter,
+    snapshot_version: str | None = None,
 ) -> Page[T]:
     _bound_limit(limit, "limit", MAX_LIMIT)
     if cursor is not None:
@@ -1764,7 +1792,7 @@ def _paginate(
         raise UnsupportedCapabilityError("pagination", adapter=adapter.name)
     page = tuple(items[start:end])
     next_cursor = _encode_cursor(signature, key(page[-1])) if end < len(items) else None
-    return Page(items=page, next_cursor=next_cursor)
+    return Page(items=page, next_cursor=next_cursor, snapshot_version=snapshot_version)
 
 
 def _node_dict(node: NodeRecord) -> dict[str, Any]:
@@ -1896,7 +1924,14 @@ class InMemoryGraphAdapter:
         capabilities: GraphCapabilities | None = None,
         name: str = "memory",
     ) -> None:
-        self._capabilities = capabilities or GraphCapabilities.full()
+        if capabilities is None:
+            # Verified in-process opt-in; ``GraphCapabilities.full()`` does
+            # not imply ``coherent_edge_snapshot``.
+            self._capabilities = replace(
+                GraphCapabilities.full(), coherent_edge_snapshot=True
+            )
+        else:
+            self._capabilities = capabilities
         self._name = name
         self._graphs: dict[str, _GraphState] = {}
         self._open_graph: str | None = None
@@ -1935,6 +1970,7 @@ class InMemoryGraphAdapter:
             signature=signature,
             key=lambda node: (node.node_id,),
             adapter=self,
+            snapshot_version=_state_snapshot_version(state),
         )
 
     async def query_edges(
@@ -1944,7 +1980,7 @@ class InMemoryGraphAdapter:
         state = self._state()
         items = sorted(
             (edge for edge in state.edges.values() if pattern.matches(edge)),
-            key=_edge_key,
+            key=lambda edge: edge.edge_id,
         )
         signature = _query_signature("query_edges", graph=self.graph_id or "", pattern=pattern)
         return _paginate(
@@ -1952,8 +1988,9 @@ class InMemoryGraphAdapter:
             limit=limit,
             cursor=cursor,
             signature=signature,
-            key=_edge_key,
+            key=lambda edge: (edge.edge_id,),
             adapter=self,
+            snapshot_version=_state_snapshot_version(state),
         )
 
     async def traverse(
@@ -1992,6 +2029,7 @@ class InMemoryGraphAdapter:
             signature=signature,
             key=lambda path: (path.node_ids, tuple(edge.edge_id for edge in path.edges)),
             adapter=self,
+            snapshot_version=_state_snapshot_version(state),
         )
 
     async def paths(
@@ -2032,6 +2070,7 @@ class InMemoryGraphAdapter:
             signature=signature,
             key=lambda path: (path.node_ids, tuple(edge.edge_id for edge in path.edges)),
             adapter=self,
+            snapshot_version=_state_snapshot_version(state),
         )
 
     async def subgraph(
@@ -2067,6 +2106,7 @@ class InMemoryGraphAdapter:
             signature=signature,
             key=lambda node: (node.node_id,),
             adapter=self,
+            snapshot_version=_state_snapshot_version(state),
         )
         selected_ids = {node.node_id for node in matching}
         edges = tuple(
@@ -2391,6 +2431,20 @@ class InMemoryGraphAdapter:
         if self._open_graph is None:
             raise GraphBoundaryError("no graph is open")
         return self._graphs[self._open_graph]
+
+
+def _state_snapshot_version(state: _GraphState) -> str:
+    """Mutation counter plus identity fingerprint; not a full graph dump."""
+
+    digest = hashlib.sha256()
+    digest.update(str(state.version).encode("ascii"))
+    for node_id in sorted(state.nodes):
+        digest.update(b"\0n")
+        digest.update(node_id.encode("utf-8"))
+    for edge_id in sorted(state.edges):
+        digest.update(b"\0e")
+        digest.update(edge_id.encode("utf-8"))
+    return f"{state.version}:{digest.hexdigest()}"
 
 
 def _edge_key(edge: EdgeRecord) -> tuple[str, str, str, str]:
