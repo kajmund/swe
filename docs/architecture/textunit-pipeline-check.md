@@ -71,9 +71,10 @@ journal event is a compact receipt (`swe.textunit.receipt.v1`): ids, locators,
 hashes, counts, digests. It MUST NOT carry TextUnit properties, assess tasks,
 quotes, or unit bytes. Replay of a recorded call returns before reserve,
 settle, mutate, or a second journal append. When the receipt names units or
-paths, replay reads the already-open `GraphBoundary` graph and fail-closes on
-an unopened, missing, or digest-mismatched graph; it does not reconstruct
-TextUnit content from the journal. A new `TextUnitStore` over the same
+paths, replay reads the already-open `GraphBoundary` graph (TextUnits by kind
+`TextUnit` and property `unit_id`) and fail-closes on an unopened, missing,
+non-unique, digest-mismatched, or malformed/partial receipt; it does not
+reconstruct TextUnit content from the journal. A new `TextUnitStore` over the same
 RunStore but a different empty graph therefore fail-closes. An empty
 materialization (no units) may replay from the compact receipt without
 opening a graph.
