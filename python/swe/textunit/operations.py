@@ -264,6 +264,58 @@ def _replay_trace(event: Mapping[str, Any], result: Mapping[str, Any]) -> TextUn
     return TextUnitOperationTrace.from_dict(data)
 
 
+def _require_receipt_digest(value: Any, *, what: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise TextUnitReplayError(f"recorded {what} is missing properties_digest")
+    return value
+
+
+def _relation_targets_from(relations: Any, *, recorded: bool) -> list[dict[str, str]]:
+    if not isinstance(relations, (list, tuple)):
+        if recorded:
+            raise TextUnitReplayError("recorded invocation is missing relation_targets")
+        raise TextUnitReplayError("authoritative graph TextUnit relations are not replayable")
+    targets: list[dict[str, str]] = []
+    for rel in relations:
+        if not isinstance(rel, Mapping):
+            raise TextUnitReplayError(
+                "recorded invocation has a malformed relation target"
+                if recorded
+                else "authoritative graph TextUnit relations are not replayable"
+            )
+        targets.append(
+            {
+                "type": str(rel.get("type") or "RELATED"),
+                "target_unit_id": str(rel.get("target_unit_id") or ""),
+            }
+        )
+    return targets
+
+
+def _replay_properties_payload(unit: TextUnitRecord, *, op: str) -> dict[str, Any]:
+    """Digest payload that matches the compact receipt for ``op``.
+
+    Assess journals the task shape, not the full unit properties, so replay
+    hashes the same assess fields (including relations) rather than skipping
+    the digest.
+    """
+
+    if op == "textunit.assess.v1":
+        payload = {
+            "unit_id": unit.unit_id,
+            "source_uri": unit.source_uri,
+            "document_version": unit.document_version,
+            "content_sha256": unit.content_sha256,
+            "raw_locator": unit.raw_locator,
+            "raw_text_sha256": unit.raw_text_sha256,
+            "relations": [dict(rel) for rel in unit.relations],
+        }
+        if unit.quote is not None:
+            payload["quote"] = unit.quote
+        return payload
+    return unit.properties()
+
+
 def _verify_unit_against_receipt(
     unit: TextUnitRecord,
     receipt: Mapping[str, Any],
@@ -273,24 +325,38 @@ def _verify_unit_against_receipt(
     fields = _ASSESS_RECEIPT_FIELDS if op == "textunit.assess.v1" else _UNIT_RECEIPT_FIELDS
     for field in fields:
         if field not in receipt:
-            continue
+            raise TextUnitReplayError(
+                f"recorded TextUnit {receipt.get('unit_id') or unit.unit_id} is missing {field}"
+            )
         expected = receipt.get(field)
         actual = getattr(unit, field)
         if str(actual) != str(expected if expected is not None else ""):
             raise TextUnitReplayError(
                 f"authoritative graph TextUnit {unit.unit_id} {field} mismatch"
             )
-    if "quote_present" in receipt and (unit.quote is not None) != bool(receipt.get("quote_present")):
+    if "quote_present" not in receipt:
+        raise TextUnitReplayError(
+            f"recorded TextUnit {unit.unit_id} is missing quote_present"
+        )
+    if (unit.quote is not None) != bool(receipt.get("quote_present")):
         raise TextUnitReplayError(
             f"authoritative graph TextUnit {unit.unit_id} quote presence mismatch"
         )
-    expected_digest = receipt.get("properties_digest")
-    if op != "textunit.assess.v1" and isinstance(expected_digest, str) and expected_digest:
-        actual_digest = _digest(_jsonable(unit.properties()))
-        if actual_digest != expected_digest:
-            raise TextUnitReplayError(
-                f"authoritative graph TextUnit {unit.unit_id} digest mismatch"
-            )
+    expected_targets = _relation_targets_from(receipt.get("relation_targets"), recorded=True)
+    actual_targets = _relation_targets_from(list(unit.relations), recorded=False)
+    if expected_targets != actual_targets:
+        raise TextUnitReplayError(
+            f"authoritative graph TextUnit {unit.unit_id} relation_targets mismatch"
+        )
+    expected_digest = _require_receipt_digest(
+        receipt.get("properties_digest"),
+        what=f"TextUnit {unit.unit_id}",
+    )
+    actual_digest = _digest(_jsonable(_replay_properties_payload(unit, op=op)))
+    if actual_digest != expected_digest:
+        raise TextUnitReplayError(
+            f"authoritative graph TextUnit {unit.unit_id} digest mismatch"
+        )
 
 
 def _decode_source(source_bytes: bytes) -> str:
@@ -1144,6 +1210,50 @@ class TextUnitStore:
             )
         return [found[node_id] for node_id in wanted]
 
+    async def _load_textunits_by_unit_ids(
+        self,
+        unit_ids: Sequence[str],
+    ) -> list[NodeRecord]:
+        """Replay lookup matches live query/assess: kind TextUnit + property unit_id.
+
+        The working-graph node_id may be a durable host key and MUST NOT be
+        required to equal ``unit_id``. Duplicate matches fail closed.
+        """
+
+        wanted = [str(unit_id) for unit_id in unit_ids]
+        if not wanted:
+            return []
+        await self._ensure_graph_for_read()
+        nodes: list[NodeRecord] = []
+        for unit_id in wanted:
+            found: dict[str, NodeRecord] = {}
+            cursor: str | None = None
+            pattern = NodePattern(
+                kinds=frozenset({"TextUnit"}),
+                properties=(PropertyFilter("unit_id", "eq", unit_id),),
+            )
+            while True:
+                page = await self.boundary.query_nodes(
+                    pattern,
+                    limit=MAX_LIMIT,
+                    cursor=cursor,
+                )
+                for node in page.items:
+                    found[node.node_id] = node
+                if page.next_cursor is None:
+                    break
+                cursor = page.next_cursor
+            if not found:
+                raise TextUnitReplayError(
+                    f"authoritative graph missing TextUnit(s): {unit_id}"
+                )
+            if len(found) != 1:
+                raise TextUnitReplayError(
+                    f"authoritative graph has multiple TextUnit nodes for unit_id {unit_id}"
+                )
+            nodes.append(next(iter(found.values())))
+        return nodes
+
     async def _rehydrate_units(
         self,
         receipts: Sequence[Mapping[str, Any]],
@@ -1153,7 +1263,7 @@ class TextUnitStore:
         unit_ids = [str(item.get("unit_id") or "") for item in receipts]
         if any(not unit_id for unit_id in unit_ids):
             raise TextUnitReplayError("recorded invocation is missing unit ids")
-        nodes = await self._load_nodes_by_ids(unit_ids, kinds=frozenset({"TextUnit"}))
+        nodes = await self._load_textunits_by_unit_ids(unit_ids)
         units: list[TextUnitRecord] = []
         for node, receipt in zip(nodes, receipts, strict=True):
             try:
@@ -1184,16 +1294,18 @@ class TextUnitStore:
                 target_id=target_id,
             )
         )
+        expected = _require_receipt_digest(
+            spec.get("properties_digest"),
+            what=f"edge {edge_id}",
+        )
         for edge in page.items:
             if edge.edge_id != edge_id:
                 continue
-            expected = spec.get("properties_digest")
-            if isinstance(expected, str) and expected:
-                actual = _digest(_jsonable(dict(edge.properties)))
-                if actual != expected:
-                    raise TextUnitReplayError(
-                        f"authoritative graph edge {edge_id} digest mismatch"
-                    )
+            actual = _digest(_jsonable(dict(edge.properties)))
+            if actual != expected:
+                raise TextUnitReplayError(
+                    f"authoritative graph edge {edge_id} digest mismatch"
+                )
             return edge
         raise TextUnitReplayError(f"authoritative graph missing edge {edge_id}")
 
@@ -1207,14 +1319,22 @@ class TextUnitStore:
         for spec in receipts:
             node_ids = [str(item) for item in spec.get("node_ids") or ()]
             nodes = await self._load_nodes_by_ids(node_ids) if node_ids else []
-            expected_digests = list(spec.get("node_digests") or ())
-            if expected_digests and len(expected_digests) == len(nodes):
-                for node, expected in zip(nodes, expected_digests, strict=True):
-                    actual = _digest(_jsonable(dict(node.properties)))
-                    if actual != expected:
-                        raise TextUnitReplayError(
-                            f"authoritative graph node {node.node_id} digest mismatch"
-                        )
+            expected_digests = spec.get("node_digests")
+            if not isinstance(expected_digests, (list, tuple)):
+                raise TextUnitReplayError("recorded traverse path is missing node_digests")
+            if len(expected_digests) != len(nodes):
+                raise TextUnitReplayError(
+                    "recorded traverse path node_digests length mismatch"
+                )
+            for node, expected in zip(nodes, expected_digests, strict=True):
+                digest = _require_receipt_digest(
+                    expected, what=f"node {node.node_id}"
+                )
+                actual = _digest(_jsonable(dict(node.properties)))
+                if actual != digest:
+                    raise TextUnitReplayError(
+                        f"authoritative graph node {node.node_id} digest mismatch"
+                    )
             edges = [await self._load_edge(item) for item in spec.get("edges") or ()]
             try:
                 paths.append(GraphPath(nodes=tuple(nodes), edges=tuple(edges)))

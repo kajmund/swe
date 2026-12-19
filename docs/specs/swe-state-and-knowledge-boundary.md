@@ -100,14 +100,19 @@ Terms used in this contract:
     metadata (`swe.textunit.receipt.v1`). Its ledger key is not scoped to the
     caller's workflow `run_id`; host hygiene MUST scan every journal
     `run_id`. Replay and rehydration MUST read the already-open injected
-    `GraphBoundary` working graph and fail closed on a missing, unopened, or
-    digest-mismatched graph; they MUST NOT reconstruct TextUnit content from
-    the host journal, MUST NOT re-run the original mutation, and MUST NOT
-    fall back to artifacts. TextUnitStore does not talk to OverGraph; the
-    host refills the working graph from the authoritative store before
-    replay/query/assess. Process-local working memory on a live
-    `TextUnitStore` is not a persistence path. SWE adds no parallel TextUnit
-    storage layer and no new operation for this invariant.
+    `GraphBoundary` working graph. TextUnit lookup uses kind `TextUnit` and
+    property `unit_id`; a durable working-graph node id may differ from
+    `unit_id`. Replay MUST verify identity fields, `quote_present`,
+    `relation_targets`, and `properties_digest` (including assess) and MUST
+    fail closed on a missing, unopened, non-unique, digest-mismatched, or
+    malformed/partial receipt; a missing digest or truncated field is not a
+    skipped check. They MUST NOT reconstruct TextUnit content from the host
+    journal, MUST NOT re-run the original mutation, and MUST NOT fall back
+    to artifacts. TextUnitStore does not talk to OverGraph; the host refills
+    the working graph from the authoritative store before replay/query/assess.
+    Process-local working memory on a live `TextUnitStore` is not a
+    persistence path. SWE adds no parallel TextUnit storage layer and no new
+    operation for this invariant.
 11. **Generic graph-operation journals remain host-owned.**
     `GraphOperationRunner` records `"value": value.to_json()` on the result
     event. `graph.read.v1` results include full node properties. A host that

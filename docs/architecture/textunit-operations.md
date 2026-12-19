@@ -131,8 +131,12 @@ such as Traverse — not a host `ArtifactStore` and not OverGraph; SWE core
 does not import OverGraph). The host publishes authoritative TextUnits with
 `graph.publish_records.v1` and, on resume, refills the working graph with
 `graph.read.v1` plus `graph.apply_records.v1` **before** TextUnitStore
-replay/query/assess. Return unit ids and the coverage report. A failed check
-is a typed operation error; nothing partial is written as if complete.
+replay/query/assess. Live query/assess and TextUnit replay look up units by
+kind `TextUnit` and property `unit_id`; the working-graph node id MAY be a
+durable host key and MUST NOT be required to equal `unit_id`. Duplicate
+`unit_id` matches fail closed. Return unit ids and the coverage report. A
+failed check is a typed operation error; nothing partial is written as if
+complete.
 
 ### 3.2 `textunit.query.v1`
 
@@ -270,9 +274,15 @@ Trace checks (run artifact):
   hygiene MUST scan every `effect_journal.run_id`, not only the current run.
 - Replay does not redispatch mutate, reserve, settle, or provider calls.
   When the recorded receipt names units or paths, replay rehydrates from the
-  already-open injected `GraphBoundary` working graph, verifies identity hashes
-  and property/path digests, and fail-closes if the graph is unopened,
-  missing, or mismatched. It MUST NOT reconstruct TextUnit content from the
+  already-open injected `GraphBoundary` working graph. TextUnit receipts are
+  resolved by kind `TextUnit` and property `unit_id` (not `node_id == unit_id`)
+  and fail closed on a missing or non-unique match. Replay verifies every
+  applicable identity field, `quote_present`, `relation_targets`, and
+  `properties_digest` (including `textunit.assess.v1`), plus path
+  `node_digests` length and every edge `properties_digest`. A missing, empty,
+  or truncated receipt field is a mismatch, not a skipped check. Replay
+  fail-closes if the graph is unopened, missing, digest-mismatched, or the
+  receipt is malformed. It MUST NOT reconstruct TextUnit content from the
   journal payload. TextUnitStore does not talk to OverGraph; the host MUST
   refill the working graph from the authoritative graph store before
   replay/query/assess. An empty materialization (no units,

@@ -863,3 +863,211 @@ def _legacy_input_digest(units, raw):
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "units": [_digest_properties(unit) for unit in units],
     })
+
+
+def test_assess_replay_fail_closes_on_relation_tamper():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        units, raw, length = pack([("u1", "alpha"), ("u2", "betas")])
+        units[0] = replace(
+            units[0],
+            relations=({"type": "NEXT", "target_unit_id": "u2", "properties": {"x": 1}},),
+        )
+        await store.materialize(
+            units, document_length=length, source_bytes=raw,
+            run_id="caller-run", invocation_id="mat-1",
+        )
+        assessed = await store.assess(["u1"], run_id="caller-run", invocation_id="a-1")
+        assert assessed.replayed is False
+        assert assessed[0].relations[0]["type"] == "NEXT"
+        tampered = dict(units[0].properties())
+        tampered["relations"] = [
+            {"type": "CONTRADICTS", "target_unit_id": "evil", "properties": {"x": 1}},
+        ]
+        await store.boundary.mutate(
+            GraphMutation.upsert_node(NodeRecord("u1", ("TextUnit",), tampered))
+        )
+        with pytest.raises(TextUnitReplayError):
+            await store.assess(["u1"], run_id="caller-run", invocation_id="a-1")
+        events = await _ledger_events(store)
+        assert len(events) == 2
+        _assert_all_runstore_journals_hygienic(store._run_store)
+        _assert_journal_has_no_textunit_payload(events)
+    asyncio.run(run())
+
+
+def test_replay_fail_closes_on_minimal_receipt_against_foreign_graph():
+    from swe.textunit.operations import _digest
+
+    async def run():
+        units, raw, length = pack([("u1", "alpha")])
+        foreign = dict(units[0].properties())
+        foreign["quote"] = "ZZZZZ"
+        foreign["raw_text_sha256"] = hashlib.sha256(b"ZZZZZ").hexdigest()
+        host_store = TextUnitStore()._run_store
+        journal = RunStoreOperationJournal(host_store, "textunit")
+        receipt = {
+            "kind": "swe.textunit.receipt.v1",
+            "unit_ids": ["u1"],
+            "units": [{"unit_id": "u1"}],
+        }
+        await journal.append(
+            "caller-run:q-1",
+            {
+                "op": "textunit.query.v1",
+                "run_id": "caller-run",
+                "invocation_id": "q-1",
+                "input_digest": _digest({"unit_ids": ["u1"]}),
+                "result": receipt,
+                "trace": {
+                    "op": "textunit.query.v1",
+                    "run_id": "caller-run",
+                    "invocation_id": "q-1",
+                    "result": receipt,
+                    "ledgers": ["textunit:graph_operation"],
+                },
+            },
+        )
+        store = TextUnitStore(run_store=host_store)
+        await store.open()
+        await store.boundary.mutate(
+            GraphMutation.upsert_node(NodeRecord("u1", ("TextUnit",), foreign))
+        )
+        with pytest.raises(TextUnitReplayError):
+            await store.query(["u1"], run_id="caller-run", invocation_id="q-1")
+        assert store._units == {}
+        assert store._ledger.spent == 0
+    asyncio.run(run())
+
+
+def test_traverse_replay_fail_closes_on_truncated_receipt():
+    async def run():
+        store = TextUnitStore()
+        await store.open()
+        units, raw, length = pack([("u1", "alpha"), ("u2", "betas")])
+        units[0] = replace(units[0], relations=({"type": "NEXT", "target_unit_id": "u2"},))
+        await store.materialize(
+            units, document_length=length, source_bytes=raw,
+            run_id="caller-run", invocation_id="mat-1",
+        )
+        page = await store.traverse(["u1"], max_depth=1, run_id="caller-run", invocation_id="t-1")
+        assert page.replayed is False
+        assert page.items
+        original = await _ledger_events(store)
+        traverse_paths = [
+            path
+            for event in original
+            if event.get("op") == "textunit.traverse.v1"
+            for path in event["result"]["paths"]
+        ]
+        assert any(path.get("edges") for path in traverse_paths)
+
+        def _rewrite_traverse(mutate_path):
+            rewritten = []
+            for event in original:
+                if event.get("op") != "textunit.traverse.v1":
+                    rewritten.append(event)
+                    continue
+                event = dict(event)
+                result = dict(event["result"])
+                result["paths"] = [mutate_path(dict(path)) for path in result["paths"]]
+                event["result"] = result
+                rewritten.append(event)
+            return rewritten
+
+        await store._run_store.save_journal(
+            "textunit:graph_operation",
+            _rewrite_traverse(lambda path: {**path, "node_digests": []}),
+        )
+        with pytest.raises(TextUnitReplayError, match="node_digests"):
+            await store.traverse(["u1"], max_depth=1, run_id="caller-run", invocation_id="t-1")
+
+        def _drop_edge_digest(path):
+            edges = []
+            for edge in path.get("edges") or ():
+                edge = dict(edge)
+                edge.pop("properties_digest", None)
+                edges.append(edge)
+            return {**path, "edges": edges}
+
+        await store._run_store.save_journal(
+            "textunit:graph_operation",
+            _rewrite_traverse(_drop_edge_digest),
+        )
+        with pytest.raises(TextUnitReplayError, match="properties_digest"):
+            await store.traverse(["u1"], max_depth=1, run_id="caller-run", invocation_id="t-1")
+        assert store._ledger.spent > 0
+    asyncio.run(run())
+
+
+def test_replay_finds_textunit_when_node_id_differs_from_unit_id():
+    async def run():
+        store = TextUnitStore()
+        units, raw, length = pack([("u1", "alpha")])
+        await store.materialize(
+            units, document_length=length, source_bytes=raw,
+            run_id="caller-run", invocation_id="mat-1",
+        )
+        queried = await store.query(["u1"], run_id="caller-run", invocation_id="q-1")
+        assessed = await store.assess(["u1"], run_id="caller-run", invocation_id="a-1")
+        assert queried[0].unit_id == "u1"
+        assert assessed[0].unit_id == "u1"
+        await store.boundary.mutate(GraphMutation.delete_node("u1"))
+        await store.boundary.mutate(
+            GraphMutation.upsert_node(
+                NodeRecord("durable:key:u1", ("TextUnit",), units[0].properties())
+            )
+        )
+        fresh = TextUnitStore(
+            boundary=store.boundary,
+            graph_id=store.graph_id,
+            run_store=store._run_store,
+        )
+        live = await fresh.query(["u1"], run_id="caller-run", invocation_id="live-q")
+        assert live.replayed is False
+        assert live[0].unit_id == "u1"
+        assert live[0].quote == "alpha"
+        replayed = await fresh.query(["u1"], run_id="caller-run", invocation_id="q-1")
+        assert replayed.replayed is True
+        assert replayed[0].unit_id == "u1"
+        assert replayed[0].quote == "alpha"
+        replayed_assess = await fresh.assess(["u1"], run_id="caller-run", invocation_id="a-1")
+        assert replayed_assess.replayed is True
+        assert replayed_assess[0].unit_id == "u1"
+        replayed_mat = await fresh.materialize(
+            units, document_length=length, source_bytes=raw,
+            run_id="caller-run", invocation_id="mat-1",
+        )
+        assert replayed_mat.replayed is True
+        assert replayed_mat.units[0].unit_id == "u1"
+        assert replayed_mat.units[0].quote == "alpha"
+        assert fresh._ledger.spent > 0
+        _assert_all_runstore_journals_hygienic(fresh._run_store)
+    asyncio.run(run())
+
+
+def test_replay_fail_closes_on_duplicate_unit_id_nodes():
+    async def run():
+        store = TextUnitStore()
+        units, raw, length = pack([("u1", "alpha")])
+        await store.materialize(
+            units, document_length=length, source_bytes=raw,
+            run_id="caller-run", invocation_id="mat-1",
+        )
+        await store.query(["u1"], run_id="caller-run", invocation_id="q-1")
+        await store.boundary.mutate(
+            GraphMutation.upsert_node(
+                NodeRecord("durable:key:u1", ("TextUnit",), units[0].properties())
+            )
+        )
+        fresh = TextUnitStore(
+            boundary=store.boundary,
+            graph_id=store.graph_id,
+            run_store=store._run_store,
+        )
+        with pytest.raises(TextUnitReplayError, match="multiple TextUnit"):
+            await fresh.query(["u1"], run_id="caller-run", invocation_id="q-1")
+        assert fresh._units == {}
+        assert fresh._ledger.spent == 0
+    asyncio.run(run())
