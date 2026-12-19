@@ -36,6 +36,20 @@ After a normal merge, add verification of the merged SHA to the same receipt.
 - [docs/architecture/textunit-operations.md](docs/architecture/textunit-operations.md) — design for the SWE-owned TextUnit / Traverse / map operation family used as long-document working memory. SWE owns execution, budget, journal and replay; Research/OverGraph owns the TextUnit schema, structural segmentation, ranking and admission. No reader-owned chunker, scheduler or ledger.
 - [SWE–Research execution boundary](https://github.com/kajmund/research/blob/1ef337ad8356bd830d85df703340e5e3bea14ed1/docs/architecture/swe-research-execution-boundary.md#mandatory-overgraph-execution-boundary-normative-2026-11-22) — Research `1ef337ad8356bd830d85df703340e5e3bea14ed1`. SWE owns dispatch, budget, journal, and replay. Research owns evidence. The boundary document lives in the Research repository.
 
+## Architecture-first (generic engine)
+
+A new SWE primitive starts as an RCA, not a parallel helper. Ask: is the
+function needed; is it already in this repository (inventory first); would
+the change keep an old contract alive without a versioned reason. Research
+owns evidence and graph semantics; SWE owns scheduling, journal, replay,
+budget, generic graph operations and host-injected stores.
+
+`ArtifactStore` is a host protocol (`put_if_absent`/`get`), not a SQLite
+schema and not a document archive. Graph nodes carry references and
+knowledge records; they do not store original document bytes. Add a file or
+object backend only under that same protocol. Do not duplicate Research
+publication or legal-domain rules here.
+
 ## Local CI
 
 Run the jobs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on that
