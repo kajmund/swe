@@ -9,6 +9,19 @@ effects, expression decisions, fork/join/map scheduling, information needs,
 evidence status, operation gates, and append-only recovery journals. Storage,
 providers, prompts, networking, and domain policy belong to the embedding host.
 
+## Using SWE in an application
+
+SWE runs the workflow; the application supplies the work. For an order flow,
+the host supplies handlers such as `order.validate` and `order.reserve_stock`.
+SWE dispatches registered handlers and controls routing, budgets, cancellation,
+journaling and resume. It does not need to know about orders or inventory.
+
+Research is another host, not a dependency of SWE. Its source selection,
+retrieval, parsers and evidence policy belong to Research. See the
+[Research integration boundary](https://github.com/kajmund/research/blob/main/docs/architecture/swe-research-execution-boundary.md#source-integration).
+The [USDI migration note](README_USDI_CORE.md) documents source code still
+packaged in SWE as a deviation from this boundary, not a pattern to copy.
+
 ## Repository layout
 
 | Path | Purpose |

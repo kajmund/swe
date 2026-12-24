@@ -1,4 +1,14 @@
-# USDI Core — source-neutral SWE mechanics (adapter interface for the four tracks)
+# USDI implementation and ownership migration
+
+**Current code, not target architecture.** The distributed `swe-engine`
+package still includes `swe.usdi` and named adapters under
+`swe.usdi.sources`. That is a known deviation. Do not add sources there or
+treat the examples below as a design for new code.
+
+**Target:** SWE provides generic workflow execution and the handler seam.
+Research owns concrete source clients and source-facing contracts used only
+by Research. See the [Research integration boundary](https://github.com/kajmund/research/blob/main/docs/architecture/swe-research-execution-boundary.md#source-integration)
+and the [SWE runtime spec](docs/specs/swe-runtime.md#ownership).
 
 Shipped on SWE main with the USDI engine package. Spec: schema v2
 `usdi_source_contract.schema_v2.json` (bundled verbatim).
@@ -21,17 +31,15 @@ envelope, `runtime` host-paced re-drive). No engine file outside
 | `python/swe/usdi/adapter.py` | The **SourceAdapter protocol**: `source_id`, `capabilities()`, `async discover(query: DiscoveryQuery \| None = None)`, `async fetch()`, `async normalize()`, plus transport records (`SourceArtifactRef`, `DiscoveryResult`, `FetchedArtifact`, `NormalizedDocument.document_sha256`), injected `ByteTransport` / `MappingByteTransport`, `content_addressed_id`, and the typed blocker transport `SourceBlockedError` carrying a `SourceBlocker`. No fetch code here — the tracks own it. |
 | `python/swe/usdi/run_usdi_e2e.py` | Minimal offline e2e harness: capability gate → `discover()` → `fetch()` → `normalize()` → §5 verification → span projection → `metrics.json` (`usdi.e2e_metrics/v1`). Exit codes: 0 ok, 2 typed blocker, 1 error. Adapters register statically (`register_adapter`) — no dynamic import machinery in the engine. |
 
-## What is deliberately NOT here (ownership boundary)
+## What the current tests check
 
-- No fetch/network code, no GUI, no paid calls (`test_usdi_package_contains_no_fetch_code`,
-  `test_usdi_package_makes_no_paid_calls` enforce this).
-- No `TextUnit`/`MediaUnit` definitions and no source names anywhere in `python/swe/usdi`
-  (`test_usdi_package_is_source_neutral` enforces this); the domain layer reads spans back
-  through `ProvenanceEnvelope.locator` + `properties`.
-- No new poller and no second store; persistence stays with the host layer's
-  `OverGraphStore` in the SWE invocation.
+The top-level USDI modules have checks for source names and network imports.
+Those checks use a non-recursive glob and do not cover the packaged
+`sources/` subdirectory. A passing test is not evidence that the built wheel
+is free of concrete source adapters. Migration acceptance requires checking
+the installed package and running a non-Research workflow.
 
-## How a track adapter plugs in (code sketch)
+## Existing adapter harness (historical examples)
 
 ```python
 # track worktree, e.g. python/tools/yt_adapter.py
