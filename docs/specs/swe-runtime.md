@@ -14,6 +14,15 @@ validation, graph checks, YAML loading, async task/provider dispatch, deadlines,
 cancellation, injected prompts, cache/run-store protocols, and projection to the
 native module. The host owns the concrete handlers and adapters.
 
+The host's ownership covers its external clients, parsing and output
+interpretation. A task may perform the I/O necessary to complete the action
+declared by the host; its implementation does not become an engine dependency
+just because SWE invokes it. Example: Research binds a source-retrieval handler
+to an SWD task. SWE sees the handler key, typed input and completion, not the
+source API or evidence rules. This ownership applies to the distributed Python
+package as well as the native kernel; current source-bundling exceptions are
+documented in the [USDI migration note](../../README_USDI_CORE.md).
+
 ## Execution
 
 1. `compile_definition` validates registries and the SWD graph and returns an
