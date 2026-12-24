@@ -1,9 +1,11 @@
-# _vendor — workspace-local transcript/feed parsing libraries (podcasts track)
+# _vendor — workspace-local parsers (podcasts + arXiv/medRxiv/Europe PMC)
 
 The podcasts track adapter (`swe.usdi.sources.rss_podcast`) parses RSS 2.0 /
-Podcasting 2.0 feeds and timed transcript artifacts. The engine package's
+Podcasting 2.0 feeds and timed transcript artifacts. The arXiv/medRxiv/Europe
+PMC track (`swe.usdi.sources.arxiv_pmc`) reuses vendored `feedparser` for Atom
+and RSS, and vendored `pypdf` for arXiv PDF text. The engine package's
 declared dependencies stay `jsonschema` + `pyyaml` (see `python/pyproject.toml`),
-so the track vendors its parser libraries here, the same way the experiment
+so the tracks vendor parser libraries here, the same way the experiment
 tracks vendor under `.vendor` (see
 `expansive_discovery/workstreams/podcasts_transcripts/.vendor`,
 worktree `podcasts-transcripts`).
@@ -19,6 +21,7 @@ removed):
 | `feedparser_sgmllib` | 2.1.0 | PSF-2.0 | feedparser HTML fallback (sgmllib, dropped from stdlib in Python 3.13) |
 | `webvtt` | 0.8.0 | MIT | WebVTT cue segmentation/timing (`webvtt.WebVTT.from_string`) |
 | `pysrt` | 1.1.2 | GPLv3 | SubRip (SRT) cue segmentation/timing |
+| `pypdf` | 6.10.2 | BSD-3-Clause | arXiv PDF text extraction (`arxiv_pmc_normalize.pdf_extract_text`) |
 
 License texts ship in each `*.dist-info/` where the wheel includes them
 (MIT in `webvtt_py-0.8.0.dist-info/licenses/`); pysrt's wheel does not, so the

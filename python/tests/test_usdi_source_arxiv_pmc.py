@@ -22,22 +22,26 @@ from pathlib import Path
 import pytest
 
 from swe.usdi.adapter import (
+    DiscoveryQuery,
     DiscoveryResult,
     FetchedArtifact,
+    MappingByteTransport,
     NormalizedDocument,
     SourceAdapter,
     SourceBlockedError,
+    content_addressed_id,
 )
-from swe.usdi.run_usdi_e2e import get_adapter, run_e2e
+from swe.usdi.run_usdi_e2e import exit_code, get_adapter, run_e2e
 from swe.usdi.source_contract import (
     SourceBlocker,
     SourceContractValidationError,
     UnsupportedPhaseError,
+    load_contract_file,
     load_contract_text,
 )
 from swe.usdi.source_subscription import evaluate_subscription, subscription_from_contract
 from swe.usdi.source_matrix import VersionConflictError, VersionLedger
-from swe.usdi.span_projection import SpanRef, verify_document, verify_unit_coverage
+from swe.usdi.span_projection import SpanRef, project_span, verify_document, verify_unit_coverage
 from swe.graph_boundary import UnsupportedCapabilityError
 
 from swe.usdi.sources import arxiv_pmc  # noqa: F401  (adapter registration)
@@ -74,7 +78,19 @@ from swe.usdi.sources.arxiv_pmc_normalize import (
 from swe.usdi.sources.arxiv_pmc_arxiv import ArxivAdapter, parse_version_history
 from swe.usdi.sources.arxiv_pmc_medrxiv import MedrxivAdapter
 from swe.usdi.sources.arxiv_pmc_epmc import EpmcAdapter
-from swe.usdi.sources.arxiv_pmc import build_contract_documents
+from swe.usdi.sources.arxiv_pmc import (
+    ADAPTERS_BY_SOURCE,
+    ADAPTER_TO_CONTRACT_ID,
+    COMMITTED_CONTRACT_PATH,
+    EPMC_IDENTITY,
+    build_contract_documents,
+    get_source,
+    load_committed_contracts,
+    load_epmc_contract,
+    main,
+    register_source_matrix,
+)
+from swe.usdi.source_matrix import UnknownSourceError
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -268,6 +284,14 @@ class TestEpmcParsers:
         results = parse_epmc_search(json.dumps(payload).encode())
         assert len(results) == 1
         assert results[0].pmcid == "PMC5751017"
+
+    def test_malformed_json_is_value_error(self):
+        with pytest.raises(ValueError, match="not valid JSON"):
+            parse_epmc_search(b"not-json")
+
+    def test_non_object_payload_is_value_error(self):
+        with pytest.raises(ValueError, match="JSON object"):
+            parse_epmc_search(b"[1, 2]")
 
 
 class TestJatsParsers:
@@ -748,7 +772,7 @@ async def test_offline_harness_run_epmc(tmp_path: Path) -> None:
         tmp_path / "epmc" / "pmc5751017" / "fulltext.xml",
         (FIXTURES / "jats_sample.xml").read_bytes(),
     )
-    adapter = EpmcAdapter(out_dir=tmp_path, cache=True)
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True, offline=True)
     metrics = await run_e2e(adapter, out_dir=tmp_path)
     assert metrics.status == "ok"
     assert metrics.spans_verified == metrics.spans_total > 1
@@ -919,3 +943,301 @@ class TestVersionLedgerIntegration:
         ledger = ledger.append(self._version("v1", "a" * 64))
         with pytest.raises(VersionConflictError):
             ledger.append(self._version("v1", "b" * 64))
+
+
+# ---------------------------------------------------------------------------
+# SWE-main integration: Europe PMC public entrypoint, matrix, blockers
+# ---------------------------------------------------------------------------
+
+
+def _seed_epmc(
+    root: Path, *, search: bytes | None = None, fulltext: bytes | None = None
+) -> None:
+    if search is not None:
+        _seed(root / "epmc" / "pmc5751017" / "search.json", search)
+    if fulltext is not None:
+        _seed(root / "epmc" / "pmc5751017" / "fulltext.xml", fulltext)
+
+
+def test_sources_package_init_stays_import_free() -> None:
+    import ast
+
+    import swe.usdi.sources as sources_pkg
+
+    tree = ast.parse(Path(sources_pkg.__file__).read_text(encoding="utf-8"))
+    imports = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+    ]
+    assert imports == []
+
+
+async def test_epmc_discover_from_seeded_search(tmp_path: Path) -> None:
+    """Default discover() is PMCID lookup (cache path epmc/<pmcid>/), not need-search."""
+
+    _seed_epmc(tmp_path, search=(FIXTURES / "epmc_search.json").read_bytes())
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True, offline=True)
+    discovery = await adapter.discover()
+    assert (tmp_path / "epmc" / "pmc5751017" / "search.json").is_file()
+    assert not any(tmp_path.joinpath("epmc").glob("search_*"))
+    assert len(discovery.artifacts) == 1
+    artifact = discovery.artifacts[0]
+    assert artifact.artifact_id == "pmc:PMC5751017:jats"
+    assert artifact.media_type == "application/jats+xml"
+    assert artifact.metadata["pmcid"] == "PMC5751017"
+    assert artifact.metadata["pmid"] == "28792448"
+    assert artifact.metadata["doi"] == "10.3390/ijerph14090941"
+    assert artifact.metadata["license"] == "CC BY"
+    assert artifact.metadata["version"] == "published"
+    assert any("versions" in item for item in discovery.unsupported)
+    assert adapter.network_calls == 0
+
+
+async def test_epmc_fetch_from_seeded_fulltext(tmp_path: Path) -> None:
+    jats = (FIXTURES / "jats_sample.xml").read_bytes()
+    _seed_epmc(
+        tmp_path,
+        search=(FIXTURES / "epmc_search.json").read_bytes(),
+        fulltext=jats,
+    )
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True)
+    await adapter.discover()
+    fetched = await adapter.fetch("pmc:PMC5751017:jats")
+    assert fetched.content == jats
+    assert fetched.media_type == "application/jats+xml"
+    assert fetched.content_sha256 == sha256_hex(jats)
+    assert adapter.network_calls == 0
+
+
+async def test_epmc_empty_search_is_typed_blocker(tmp_path: Path) -> None:
+    _seed_epmc(tmp_path, search=b'{"resultList":{"result":[]}}')
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True)
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.discover()
+    assert ctx.value.blocker.code.endswith("/empty_result")
+    assert ctx.value.blocker.stage == "discovery"
+    assert ctx.value.blocker.fabricated is False
+    assert adapter.network_calls == 0
+
+
+async def test_epmc_non_oa_fulltext_is_typed_unsupported(tmp_path: Path) -> None:
+    _seed_epmc(tmp_path, fulltext=b"fullTextXML not available")
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True)
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.fetch("pmc:PMC5751017:jats")
+    assert ctx.value.blocker.code.endswith("/unsupported")
+    assert ctx.value.blocker.stage == "fetch"
+    assert ctx.value.blocker.fabricated is False
+    assert adapter.network_calls == 0
+
+
+def test_epmc_malformed_jats_is_typed_parse_blocker(tmp_path: Path) -> None:
+    import asyncio
+
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=False)
+    fetched = FetchedArtifact(
+        "pmc:PMC5751017:jats", b"<not-jats", media_type="application/jats+xml"
+    )
+    with pytest.raises(SourceBlockedError) as ctx:
+        asyncio.run(adapter.normalize(fetched))
+    assert ctx.value.blocker.code.endswith("/parse_failure")
+    assert ctx.value.blocker.stage == "normalize"
+    assert ctx.value.blocker.fabricated is False
+
+
+def test_epmc_source_matrix_registration_and_public_exports() -> None:
+    assert ADAPTERS_BY_SOURCE["epmc"] is EpmcAdapter
+    assert get_adapter("epmc") is EpmcAdapter
+    assert get_source("epmc") is EpmcAdapter
+    assert ADAPTER_TO_CONTRACT_ID["epmc"] == "usdi.arxiv_pmc.epmc"
+    assert EPMC_IDENTITY["adapter_id"] == "epmc"
+    assert EPMC_IDENTITY["contract_id"] == "usdi.arxiv_pmc.epmc"
+    assert EPMC_IDENTITY["host_source_type"] == "europe_pmc"
+    assert EPMC_IDENTITY["host_provider"] == "europepmc.org"
+    assert EPMC_IDENTITY["swe_graph_node"] is None
+    contracts = load_committed_contracts()
+    epmc = contracts["epmc"]
+    assert load_epmc_contract().contract_id == epmc.contract_id
+    assert epmc.contract_id == "usdi.arxiv_pmc.epmc"
+    assert epmc.status == "experiment_discovery_only"
+    assert epmc.trust.verification == "UNVERIFIED"
+    assert epmc.trust.trust == "untrusted_discovery"
+    assert epmc.exact_provenance["verification_claim"] == "UNVERIFIED"
+    assert epmc.rights.redistribution_allowed is False
+    assert epmc.rights.license == "CC BY"
+    epmc.require_capability("search_discovery", adapter="epmc")
+    epmc.require_capability("fetch", adapter="epmc")
+    epmc.require_capability("normalize", adapter="epmc")
+    with pytest.raises(UnsupportedCapabilityError):
+        epmc.require_capability("versions", adapter="epmc")
+    registry = register_source_matrix()
+    registry.require_capability("usdi.arxiv_pmc.epmc", "discovery")
+    registry.require_capability("epmc", "discovery")
+    registry.require_capability("epmc", "fetch")
+    registry.require_capability("epmc", "normalize")
+    with pytest.raises(UnsupportedCapabilityError):
+        registry.require_capability("usdi.arxiv_pmc.epmc", "versions")
+    with pytest.raises(UnknownSourceError):
+        registry.lookup("europe_pmc")
+    with pytest.raises(SourceContractValidationError):
+        load_contract_file(COMMITTED_CONTRACT_PATH)
+
+
+def test_epmc_cli_entrypoint_offline(tmp_path: Path) -> None:
+    _seed_epmc(
+        tmp_path,
+        search=(FIXTURES / "epmc_search.json").read_bytes(),
+        fulltext=(FIXTURES / "jats_sample.xml").read_bytes(),
+    )
+    assert main(["--adapter", "epmc", "--out", str(tmp_path), "--offline"]) == 0
+    data = json.loads((tmp_path / "epmc.metrics.json").read_text(encoding="utf-8"))
+    assert data["status"] == "ok"
+    assert data["source_id"] == "epmc"
+    assert data["verification"]["verification_claim"] == "UNVERIFIED"
+    assert data["spans_verified"] == data["spans_total"] > 1
+
+
+def test_epmc_public_module_cli_offline(tmp_path: Path) -> None:
+    from swe.usdi.sources.epmc import main as epmc_main
+
+    _seed_epmc(
+        tmp_path,
+        search=(FIXTURES / "epmc_search.json").read_bytes(),
+        fulltext=(FIXTURES / "jats_sample.xml").read_bytes(),
+    )
+    assert epmc_main(["--out", str(tmp_path), "--offline", "--pmcid", "PMC5751017"]) == 0
+    data = json.loads((tmp_path / "epmc.metrics.json").read_text(encoding="utf-8"))
+    assert data["status"] == "ok"
+
+
+async def test_epmc_malformed_search_json_is_typed_parse_blocker(tmp_path: Path) -> None:
+    _seed_epmc(tmp_path, search=b"not-json")
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True, offline=True)
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.discover()
+    assert ctx.value.blocker.code.endswith("/parse_failure")
+    assert ctx.value.blocker.stage == "discovery"
+    assert ctx.value.blocker.fabricated is False
+
+
+async def test_epmc_harness_normalize_blocker_exit_2(tmp_path: Path) -> None:
+    _seed_epmc(
+        tmp_path,
+        search=(FIXTURES / "epmc_search.json").read_bytes(),
+        fulltext=b"<not-jats",
+    )
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True, offline=True)
+    metrics = await run_e2e(adapter, out_dir=tmp_path)
+    assert metrics.status == "blocked"
+    assert metrics.blockers[0]["code"].endswith("/parse_failure")
+    assert metrics.blockers[0]["stage"] == "normalize"
+    assert exit_code(metrics) == 2
+
+
+async def test_epmc_freetext_search_via_injected_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("network forbidden")
+
+    monkeypatch.setattr("swe.usdi.sources.arxiv_pmc_common.urllib.request.urlopen", boom)
+    search = (FIXTURES / "epmc_search.json").read_bytes()
+    jats = (FIXTURES / "jats_sample.xml").read_bytes()
+    transport = MappingByteTransport({"search?": search, "fullTextXML": jats})
+    adapter = EpmcAdapter(
+        out_dir=tmp_path, cache=False, transport=transport, delay_s=0, offline=True
+    )
+    discovery = await adapter.discover(DiscoveryQuery(text="urban heat islands"))
+    assert discovery.artifacts[0].metadata["pmcid"] == "PMC5751017"
+    assert any("search?" in url for url in transport.calls)
+    assert "PMCID:" not in transport.calls[0]
+    fetched = await adapter.fetch(discovery.artifacts[0].artifact_id)
+    normalized = await adapter.normalize(fetched)
+    assert normalized.document_sha256 != fetched.content_sha256
+    assert content_addressed_id(normalized.document) == f"sha256:{normalized.document_sha256}"
+    envelope = project_span(
+        source_uri=f"epmc:{normalized.artifact_id}",
+        span=normalized.spans[0].span,
+    )
+    assert envelope.locator.startswith("chars:")
+    envelope.validate()
+    assert adapter.network_calls == 0
+
+
+async def test_epmc_freetext_limit_truncates_hits(tmp_path: Path) -> None:
+    payload = json.loads((FIXTURES / "epmc_search.json").read_text(encoding="utf-8"))
+    first = payload["resultList"]["result"][0]
+    second = dict(first)
+    second["pmcid"] = "PMC0000002"
+    payload["resultList"]["result"] = [first, second]
+    transport = MappingByteTransport({"search?": json.dumps(payload).encode()})
+    adapter = EpmcAdapter(
+        out_dir=tmp_path, cache=False, transport=transport, delay_s=0, offline=True
+    )
+    discovery = await adapter.discover(DiscoveryQuery(text="heat", limit=1))
+    assert discovery.truncated is True
+    assert len(discovery.artifacts) == 1
+    assert discovery.artifacts[0].metadata["pmcid"] == "PMC5751017"
+
+
+async def test_epmc_offline_cache_miss_never_opens_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("network forbidden")
+
+    monkeypatch.setattr("swe.usdi.sources.arxiv_pmc_common.urllib.request.urlopen", boom)
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True, delay_s=0, offline=True)
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.discover()
+    assert ctx.value.blocker.code.endswith("/offline_cache_miss")
+    assert ctx.value.blocker.fabricated is False
+
+
+async def test_epmc_http_404_is_typed_http_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import urllib.error
+    from email.message import Message
+
+    def fake_urlopen(req: object, timeout: object = None) -> None:
+        url = getattr(req, "full_url", str(req))
+        raise urllib.error.HTTPError(url, 404, "Not Found", Message(), io.BytesIO())
+
+    monkeypatch.setattr(
+        "swe.usdi.sources.arxiv_pmc_common.urllib.request.urlopen", fake_urlopen
+    )
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=False, delay_s=0, offline=False)
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.discover()
+    assert ctx.value.blocker.code.endswith("/http_status")
+    assert ctx.value.blocker.http_status == 404
+    assert ctx.value.blocker.fabricated is False
+
+
+def test_epmc_fixture_hash_is_not_the_live_contract_hash() -> None:
+    fixture_hash = sha256_hex((FIXTURES / "jats_sample.xml").read_bytes())
+    live = load_epmc_contract().versions.source_versions[0].content_sha256
+    assert live == "847249928aa958409a92de1461544aeaac2a2209765a703d5059cd5431b190be"
+    assert fixture_hash != live
+    search = json.loads((FIXTURES / "epmc_search.json").read_text(encoding="utf-8"))
+    hit = search["resultList"]["result"][0]
+    assert hit["pmid"] == "28792448"
+    assert hit["doi"] == "10.3390/ijerph14090941"
+    assert hit["pmcid"] == "PMC5751017"
+    manifest = json.loads(
+        (FIXTURES / "epmc_fixtures_manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["files"]["jats_sample.xml"]["sha256"] == fixture_hash
+    assert manifest["live_contract_content_sha256"] == live
+    assert manifest["live_adapter_doc_pmid"] == "29257100"
+
+
+def test_epmc_package_exports_from_public_module() -> None:
+    from swe.usdi.sources import epmc as epmc_mod
+
+    assert epmc_mod.EpmcAdapter is EpmcAdapter
+    assert epmc_mod.load_epmc_contract is load_epmc_contract
+    assert epmc_mod.EPMC_IDENTITY is EPMC_IDENTITY

@@ -126,6 +126,8 @@ class MedrxivAdapter(TrackAdapterBase):
         delay_s: float = POLITE_DELAY_S,
         cache: bool = True,
         cache_ttl_s: float = 86400.0,
+        transport: Any = None,
+        offline: bool = False,
     ) -> None:
         super().__init__(
             out_dir=out_dir,
@@ -133,6 +135,8 @@ class MedrxivAdapter(TrackAdapterBase):
             delay_s=delay_s,
             cache=cache,
             cache_ttl_s=cache_ttl_s,
+            transport=transport,
+            offline=offline,
         )
         self._doi = doi
         self._pubs_begin = pubs_begin

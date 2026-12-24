@@ -170,6 +170,8 @@ class ArxivAdapter(TrackAdapterBase):
         delay_s: float = POLITE_DELAY_S,
         cache: bool = True,
         cache_ttl_s: float = 86400.0,
+        transport: Any = None,
+        offline: bool = False,
     ) -> None:
         super().__init__(
             out_dir=out_dir,
@@ -177,6 +179,8 @@ class ArxivAdapter(TrackAdapterBase):
             delay_s=delay_s,
             cache=cache,
             cache_ttl_s=cache_ttl_s,
+            transport=transport,
+            offline=offline,
         )
         self._arxiv_id = arxiv_id
         self._entry: ArxivEntry | None = None

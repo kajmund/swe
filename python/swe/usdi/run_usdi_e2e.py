@@ -230,7 +230,29 @@ async def run_e2e(
         "signals": [signal.key for signal in fetched.signals],
     }
 
-    normalized: NormalizedDocument = await adapter.normalize(fetched)
+    try:
+        normalized = await adapter.normalize(fetched)
+    except SourceBlockedError as error:
+        return finish(
+            _blocked(
+                adapter,
+                artifact_id=fetched.artifact_id,
+                blocker=error.blocker,
+                capabilities=capabilities,
+                phases=phases,
+            )
+        )
+    except Exception as error:
+        return finish(
+            E2EMetrics(
+                source_id=adapter.source_id,
+                artifact_id=fetched.artifact_id,
+                capabilities=capabilities,
+                phases=phases,
+                status="error",
+                error=f"{type(error).__name__}: {error}",
+            )
+        )
     phases["normalize"] = {
         "artifact_id": normalized.artifact_id,
         "characters": len(normalized.document),

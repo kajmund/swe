@@ -15,7 +15,8 @@ Four modules, all source-neutral and all fail-closed:
 * :mod:`swe.usdi.source_matrix` -- the per-source capability matrix
   (declared ∩ observed, evidence-gated) with fail-closed lookups and the
   append-only per-version sha256 ledger.
-* :mod:`swe.usdi.adapter` -- the ``SourceAdapter`` protocol plus typed
+* :mod:`swe.usdi.adapter` -- the ``SourceAdapter`` protocol, source-neutral
+  ``DiscoveryQuery`` / ``ByteTransport``, content-addressed ids, and typed
   blocker transport that the four track adapters implement.
 * :mod:`swe.usdi.run_usdi_e2e` -- the minimal offline e2e harness
   (adapter → projection → §5 verification → metrics.json); import it
@@ -26,13 +27,17 @@ from __future__ import annotations
 
 from swe.usdi.adapter import (
     ADAPTER_PHASES,
+    ByteTransport,
+    DiscoveryQuery,
     DiscoveryResult,
     FetchedArtifact,
+    MappingByteTransport,
     NormalizedDocument,
     SourceAdapter,
     SourceAdapterError,
     SourceArtifactRef,
     SourceBlockedError,
+    content_addressed_id,
     require_capability as require_adapter_capability,
     supported_phases,
 )
@@ -130,13 +135,17 @@ from swe.usdi.span_projection import (
 __all__ = [
     # adapter
     "ADAPTER_PHASES",
+    "ByteTransport",
+    "DiscoveryQuery",
     "DiscoveryResult",
     "FetchedArtifact",
+    "MappingByteTransport",
     "NormalizedDocument",
     "SourceAdapter",
     "SourceAdapterError",
     "SourceArtifactRef",
     "SourceBlockedError",
+    "content_addressed_id",
     "require_adapter_capability",
     "supported_phases",
     # source_contract

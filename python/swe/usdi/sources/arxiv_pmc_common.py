@@ -369,12 +369,16 @@ class TrackAdapterBase:
         delay_s: float = 2.0,
         cache: bool = True,
         cache_ttl_s: float = 86400.0,
+        transport: Any = None,
+        offline: bool = False,
     ) -> None:
         self._out_dir = Path(out_dir)
         self._budget = Budget(max_calls=budget_max_calls, source=self.source_id)
         self._delay_s = delay_s
         self._cache_enabled = cache
         self._cache_ttl_s = cache_ttl_s
+        self._transport = transport
+        self._offline = offline
 
     @property
     def out_dir(self) -> Path:
@@ -403,6 +407,24 @@ class TrackAdapterBase:
         if self._cache_enabled and path.is_file():
             if time.time() - path.stat().st_mtime <= self._cache_ttl_s:
                 return path.read_bytes(), {"cache": True, "path": str(path), "url": url}
+        if self._transport is not None:
+            body, record = self._transport.get(
+                url, stage=stage, headers=headers, timeout_s=timeout_s
+            )
+            body = bytes(body)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            return body, dict(record)
+        if self._offline:
+            raise SourceBlockedError(
+                _blocker(
+                    "offline_cache_miss",
+                    stage,
+                    url=url,
+                    detail="offline/cache-only: no preserved bytes and no injected transport",
+                    attempts=(BlockAttempt(1),),
+                )
+            )
         resp = fetch_polite(
             url,
             budget=self._budget,

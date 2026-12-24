@@ -491,7 +491,12 @@ class EpmcResult:
 def parse_epmc_search(json_bytes: bytes) -> list[EpmcResult]:
     import json
 
-    payload = json.loads(json_bytes)
+    try:
+        payload = json.loads(json_bytes)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"europe pmc search is not valid JSON: {error}") from error
+    if not isinstance(payload, dict):
+        raise ValueError("europe pmc search payload must be a JSON object")
     hits = payload.get("resultList", {}).get("result", [])
     if isinstance(hits, dict):
         hits = [hits]
