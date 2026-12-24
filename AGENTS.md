@@ -8,6 +8,21 @@ compatibility path for an old pin. A generic mechanism or contract change lands
 in SWE first, with review and tests, and Research then updates its pin. Do not
 maintain a parallel implementation or backport for an older SWE contract.
 
+## Host code does not belong in the engine package
+
+Keep SWE usable as a standalone workflow engine for unrelated applications.
+The rule applies to the whole distributed package, not just the Rust kernel
+or the top-level Python modules. Host applications own concrete task handlers,
+external-source clients, source parsers, and evidence policy. A Research-only
+source contract or helper is Research-owned unless an independent host use
+demonstrates a generic workflow requirement. Do not add adapters under
+`swe.usdi.sources`; that package is removed. Concrete USDI clients live in
+Research `research_engine.usdi_sources`.
+
+For changes touching a host integration, record the owner of the handler and
+the SWE operation that dispatches it. A green engine test or a change outside
+the kernel does not exempt the package boundary from review.
+
 ## Merge candidate
 
 Delivery is one clean commit. The reviewed tree is that commit and nothing

@@ -1,14 +1,16 @@
-# USDI Core — source-neutral SWE mechanics (adapter interface for the four tracks)
+# USDI Core — source-neutral SWE mechanics
+
+SWE ships the generic USDI protocol. Concrete named adapters live in the
+host. Research owns `research_engine.usdi_sources`. Do not add sources to
+the SWE package. See the [Research integration boundary](https://github.com/kajmund/research/blob/main/docs/architecture/swe-research-execution-boundary.md#source-integration).
 
 Shipped on SWE main with the USDI engine package. Spec: schema v2
 `usdi_source_contract.schema_v2.json` (bundled verbatim).
 
-This change set delivers the four source-neutral mechanisms plus the adapter seam
-that the four track adapters (SVT Play VTT, podd-RSS, YouTube captions,
-arXiv/medRxiv/EPMC) build against. It reuses the existing engine **unchanged**
+This change set delivers the source-neutral mechanisms plus the adapter seam
+that host adapters build against. It reuses the existing engine **unchanged**
 (`graph_boundary` capability gate + `ProvenanceEnvelope`, `graph_operation`
-envelope, `runtime` host-paced re-drive). No engine file outside
-`python/swe/usdi/` was modified.
+envelope, `runtime` host-paced re-drive).
 
 ## What each module is
 
@@ -24,12 +26,15 @@ envelope, `runtime` host-paced re-drive). No engine file outside
 ## What is deliberately NOT here (ownership boundary)
 
 - No fetch/network code, no GUI, no paid calls (`test_usdi_package_contains_no_fetch_code`,
-  `test_usdi_package_makes_no_paid_calls` enforce this).
+  `test_usdi_package_makes_no_paid_calls` enforce this). The checks walk the
+  whole `swe.usdi` tree, including any subdirectory.
 - No `TextUnit`/`MediaUnit` definitions and no source names anywhere in `python/swe/usdi`
   (`test_usdi_package_is_source_neutral` enforces this); the domain layer reads spans back
   through `ProvenanceEnvelope.locator` + `properties`.
+- No concrete source adapters in the distributed package
+  (`test_distributed_package_has_no_concrete_sources`).
 - No new poller and no second store; persistence stays with the host layer's
-  `OverGraphStore` in the SWE invocation.
+  graph store in the SWE invocation.
 
 ## How a track adapter plugs in (code sketch)
 
@@ -72,26 +77,17 @@ register_adapter("my-source", MyAdapter)
 # python3 -m swe.usdi.run_usdi_e2e --adapter my-source --out out/   (or call run_e2e directly)
 ```
 
-Landed tracks live under `python/swe/usdi/sources/` and register themselves
-on import. Europe PMC (adapter name `epmc`, contract id `usdi.arxiv_pmc.epmc`):
+Host adapters register on import. The engine modules above stay
+source-neutral and must not import a host source package. Research example:
 
 ```python
-from swe.usdi.sources.epmc import EpmcAdapter, load_epmc_contract, EPMC_IDENTITY
+from research_engine.usdi_sources.epmc import EpmcAdapter, load_epmc_contract
 from swe.usdi.adapter import DiscoveryQuery
-from swe.usdi.span_projection import project_span
 
 adapter = EpmcAdapter(out_dir=tmpdir, offline=True)
 discovery = await adapter.discover(DiscoveryQuery(text="urban heat"))
-contract = load_epmc_contract()  # per-source document; do not load_contract_file the aggregate
+contract = load_epmc_contract()
 ```
-
-```bash
-python -m swe.usdi.sources.epmc --out out/ --offline --pmcid PMC5751017
-python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/ --offline
-```
-
-See `ADAPTER_ARXIV_PMC.md`. The engine modules above stay source-neutral and
-must not import `swe.usdi.sources`.
 
 A track also validates its `contract.json` with:
 
@@ -108,10 +104,9 @@ The repo's runner is pytest (see `python/pyproject.toml`; `make test` uses `uv r
 ```bash
 cd python
 
-# 1. New USDI core tests (5 files, deterministic, offline, no skips)
+# 1. USDI core tests (deterministic, offline)
 uv run --no-sync pytest -q tests/test_usdi_source_contract.py tests/test_usdi_span_projection.py \
   tests/test_usdi_source_subscription.py tests/test_usdi_source_matrix.py tests/test_usdi_adapter_e2e.py
-# -> 94 passed in 1.61s
 
 # 2. Existing suites this change must not break
 uv run --no-sync pytest -q tests/test_swe_graph_boundary.py tests/test_swe_graph_operation.py \

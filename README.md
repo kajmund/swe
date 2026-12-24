@@ -9,6 +9,19 @@ effects, expression decisions, fork/join/map scheduling, information needs,
 evidence status, operation gates, and append-only recovery journals. Storage,
 providers, prompts, networking, and domain policy belong to the embedding host.
 
+## Using SWE in an application
+
+SWE runs the workflow; the application supplies the work. For an order flow,
+the host supplies handlers such as `order.validate` and `order.reserve_stock`.
+SWE dispatches registered handlers and controls routing, budgets, cancellation,
+journaling and resume. It does not need to know about orders or inventory.
+
+Research is another host, not a dependency of SWE. Its source selection,
+retrieval, parsers and evidence policy belong to Research. See the
+[Research integration boundary](https://github.com/kajmund/research/blob/main/docs/architecture/swe-research-execution-boundary.md#source-integration).
+The [USDI core note](README_USDI_CORE.md) documents the generic adapter
+protocol that remains in SWE.
+
 ## Repository layout
 
 | Path | Purpose |
@@ -153,35 +166,14 @@ for crates.io, and the Python distribution is named `swe-engine` while its
 import package remains `swe`. No package or tag is published automatically by
 this repository setup.
 
-## USDI source adapters
+## USDI adapter protocol
 
-Track adapters live in `python/swe/usdi/sources/` and implement
-`swe.usdi.adapter.SourceAdapter`. The engine package `swe.usdi` stays
-source-neutral (`DiscoveryQuery`, `ByteTransport`, span projection). Tracks
-register on import; `python -m swe.usdi.run_usdi_e2e` does not import them.
-
-Research consumes Europe PMC through the public module (adapter id `epmc`,
-contract id `usdi.arxiv_pmc.epmc`; host maps `europe_pmc` / `europepmc.org`):
-
-```python
-from swe.usdi.sources.epmc import EpmcAdapter, load_epmc_contract, EPMC_IDENTITY
-from swe.usdi.adapter import DiscoveryQuery
-from swe.usdi.span_projection import project_span
-```
-
-```sh
-python -m swe.usdi.sources.epmc --out out/ --offline --pmcid PMC5751017
-python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/ --offline
-```
-
-`--offline` is cache/transport-only; a cache miss is a typed blocker, never a
-socket. `DiscoveryQuery.text` is single-page need-search (`pageSize=limit`,
-`fields.cursor_mark` for the next page; search cache keys include page size
-and cursor so default `cache=True` does not replay page 1; unknown fields
-fail closed). Cursor paging is adapter-API, not the `run_e2e` CLI. Trust
-remains `UNVERIFIED`. See
-[`ADAPTER_ARXIV_PMC.md`](ADAPTER_ARXIV_PMC.md) and
-[`README_USDI_CORE.md`](README_USDI_CORE.md).
+SWE ships the source-neutral USDI seam (`swe.usdi.adapter.SourceAdapter`,
+`DiscoveryQuery`, `ByteTransport`, span projection, contract schema, e2e
+harness). Concrete clients, parsers and source contracts belong to the host.
+Research keeps them in `research_engine.usdi_sources`. The engine package
+must not import host adapters; `python -m swe.usdi.run_usdi_e2e` fails until
+the host registers one. See [`README_USDI_CORE.md`](README_USDI_CORE.md).
 
 ## License and provenance
 
