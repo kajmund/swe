@@ -499,7 +499,10 @@
     "reference_client": "stdlib urllib.request (polite, budgeted, typed blockers); no paid calls",
     "notes": [
      "fullTextXML exists only for the OA subset; CC license recorded from API + JATS.",
-     "swe_full_doc local fixture (pmc5751017) reused for offline comparison; not refetched unnecessarily."
+     "Offline tests seed tests/fixtures/; live out/epmc bytes are gitignored.",
+     "Committed tests/fixtures/jats_sample.xml is format-sample JATS for PMC5751017 (PMID 28792448, DOI 10.3390/ijerph14090941). versions.content_sha256 847249... is the 2026-12-02 live fullTextXML hash; it is not the fixture hash. Live ADAPTER table PMID/DOI (29257100 / 10.3390/ijerph14121600) is a separate live-run record, not this fixture.",
+     "Evidence paths out/epmc/... are gitignored live artifacts, not package files. Offline tests seed tests/fixtures/.",
+     "redistribution_allowed=false is the SWE technical boundary (not_reviewed_discovery_only), not a CC BY verdict."
     ]
    },
    "status": "experiment_discovery_only",
@@ -554,7 +557,25 @@
      "name": "search_discovery",
      "status": "supported",
      "evidence": [
-      "out/epmc/<pmcid>/search_parsed.json"
+      "out/epmc/<pmcid>/search_parsed.json",
+      "DiscoveryQuery.text free-text REST search (same parse_epmc_search_page)",
+      "single page: pageSize=limit; host re-drives with fields.cursor_mark"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "fetch",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/fulltext.xml"
+     ],
+     "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
+    },
+    {
+     "name": "normalize",
+     "status": "supported",
+     "evidence": [
+      "out/epmc/<pmcid>/units.jsonl"
      ],
      "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
     },
@@ -606,7 +627,7 @@
      "name": "pagination",
      "status": "supported",
      "evidence": [
-      "cursorMark in search.json (nextCursorMark)"
+      "single-page REST: pageSize=limit; hitCount + nextCursorMark on DiscoveryResult.metadata; truncated when hitCount > returned; host re-drives with DiscoveryQuery.fields.cursor_mark; adapter does not walk pages itself"
      ],
      "fail_closed": "require_capability raises UnsupportedCapabilityError; never a silent degradation"
     },
@@ -651,7 +672,7 @@
       "content_sha256": "847249928aa958409a92de1461544aeaac2a2209765a703d5059cd5431b190be",
       "signals": [],
       "evidence": [
-       "out/epmc/pmc5751017/fulltext.xml"
+       "out/epmc/pmc5751017/fulltext.xml (live 2026-12-02; gitignored, not the committed jats_sample.xml fixture)"
       ]
      }
     ]
@@ -666,7 +687,8 @@
     "redistribution_allowed": false,
     "restrictions": [
      "OA subset only; CC license recorded from REST license field and JATS permissions (neither VERIFIED)",
-     "local artifacts only; nothing redistributed"
+     "local artifacts only; nothing redistributed",
+     "redistribution_allowed=false is the SWE technical boundary (not_reviewed_discovery_only), not a CC BY verdict"
     ],
     "license": "CC BY",
     "license_source": "REST license field + JATS <permissions> (PMC5751017)",

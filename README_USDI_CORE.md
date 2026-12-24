@@ -1,7 +1,7 @@
 # USDI Core — source-neutral SWE mechanics (adapter interface for the four tracks)
 
-Branch: `usdi/usdi-core` · Base: SWE main `158db3d` · Spec: `USDI_SPEC_v2.md` §7–§8,
-`usdi_source_contract.schema_v2.json` (shipped verbatim in the package).
+Shipped on SWE main with the USDI engine package. Spec: schema v2
+`usdi_source_contract.schema_v2.json` (bundled verbatim).
 
 This change set delivers the four source-neutral mechanisms plus the adapter seam
 that the four track adapters (SVT Play VTT, podd-RSS, YouTube captions,
@@ -18,7 +18,7 @@ envelope, `runtime` host-paced re-drive). No engine file outside
 | `python/swe/usdi/span_projection.py` | `SpanRef` (char window + quote + `text_hash`), `TimeRange` (`start_ms`/`end_ms`), `TimedSpan`, locator format/parse (`chars:a-b`, colon form too), exact `HH:MM:SS.mmm` ⇄ ms. `project_span()` → `ProvenanceEnvelope` with `locator="chars:start-end"`, `content_sha256=text_hash` and content-agnostic `properties` keys `span_start`, `span_end`, `start_ms`, `end_ms`, `text_sha256`, `time_range_ms`. §5 verifier as pure bytes mechanics: `verify_artifact_hash` (rule 1), `verify_span_quote` (re-slice == quote, sha256(quote) == text_hash, rules 2–3), `verify_document` (aggregate report, `verification_claim="UNVERIFIED"`), `verify_unit_coverage` (rules 4–5 as generic span geometry). No domain unit types anywhere. |
 | `python/swe/usdi/source_subscription.py` | Subscription as **policy data**: `SubscriptionPolicy` (`source_id`, `signals`, explicit `unsupported` list, `ttl_suggestion_ms`), `VersionSignal`, `VersionPrecedence`, `SubscriptionDecision` (`new_version`/`unchanged`/`unsupported`), `evaluate_subscription` (deterministic rules: changed content hash → new version; precedence-ordered signal change → new version; etag never alone; never a silent overwrite), `build_version`, `subscription_from_contract`. **No poller/thread/timer/background job** — the mechanism is the existing host-paced re-drive: `swe.runtime.WorkflowRunner.run` / `.resume` / `resume_run` (`python/swe/runtime.py:195` / `:290` / `:427`), re-invoked by the host on its own schedule. |
 | `python/swe/usdi/source_matrix.py` | Per-source capability matrix: `SourceMatrixEntry` (declared ∩ observed, evidence-gated — a declared capability without evidence counts unsupported, never the reverse), `SourceMatrixRegistry` with fail-closed lookup (`UnknownSourceError`; capability gate raises the engine `UnsupportedCapabilityError`), append-only `VersionLedger` (per-version sha256; duplicate id with a different hash raises `VersionConflictError`). |
-| `python/swe/usdi/adapter.py` | The **SourceAdapter protocol**: `source_id`, `capabilities()`, `async discover()`, `async fetch()`, `async normalize()`, plus transport records (`SourceArtifactRef`, `DiscoveryResult`, `FetchedArtifact`, `NormalizedDocument`) and the typed blocker transport `SourceBlockedError` carrying a `SourceBlocker`. No fetch code here — the tracks own it. |
+| `python/swe/usdi/adapter.py` | The **SourceAdapter protocol**: `source_id`, `capabilities()`, `async discover(query: DiscoveryQuery \| None = None)`, `async fetch()`, `async normalize()`, plus transport records (`SourceArtifactRef`, `DiscoveryResult`, `FetchedArtifact`, `NormalizedDocument.document_sha256`), injected `ByteTransport` / `MappingByteTransport`, `content_addressed_id`, and the typed blocker transport `SourceBlockedError` carrying a `SourceBlocker`. No fetch code here — the tracks own it. |
 | `python/swe/usdi/run_usdi_e2e.py` | Minimal offline e2e harness: capability gate → `discover()` → `fetch()` → `normalize()` → §5 verification → span projection → `metrics.json` (`usdi.e2e_metrics/v1`). Exit codes: 0 ok, 2 typed blocker, 1 error. Adapters register statically (`register_adapter`) — no dynamic import machinery in the engine. |
 
 ## What is deliberately NOT here (ownership boundary)
@@ -51,7 +51,7 @@ class MyAdapter:  # satisfies swe.usdi.adapter.SourceAdapter
     def capabilities(self) -> frozenset[str]:
         return frozenset({"discovery", "fetch", "normalize"})
 
-    async def discover(self) -> DiscoveryResult: ...
+    async def discover(self, query=None) -> DiscoveryResult: ...
     async def fetch(self, artifact_id: str) -> FetchedArtifact:
         # track-owned network code; on refusal:
         raise SourceBlockedError(SourceBlocker(code="edg.my.blocker/v1", stage="fetch",
@@ -72,6 +72,27 @@ register_adapter("my-source", MyAdapter)
 # python3 -m swe.usdi.run_usdi_e2e --adapter my-source --out out/   (or call run_e2e directly)
 ```
 
+Landed tracks live under `python/swe/usdi/sources/` and register themselves
+on import. Europe PMC (adapter name `epmc`, contract id `usdi.arxiv_pmc.epmc`):
+
+```python
+from swe.usdi.sources.epmc import EpmcAdapter, load_epmc_contract, EPMC_IDENTITY
+from swe.usdi.adapter import DiscoveryQuery
+from swe.usdi.span_projection import project_span
+
+adapter = EpmcAdapter(out_dir=tmpdir, offline=True)
+discovery = await adapter.discover(DiscoveryQuery(text="urban heat"))
+contract = load_epmc_contract()  # per-source document; do not load_contract_file the aggregate
+```
+
+```bash
+python -m swe.usdi.sources.epmc --out out/ --offline --pmcid PMC5751017
+python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/ --offline
+```
+
+See `ADAPTER_ARXIV_PMC.md`. The engine modules above stay source-neutral and
+must not import `swe.usdi.sources`.
+
 A track also validates its `contract.json` with:
 
 ```python
@@ -83,7 +104,6 @@ contract.require_capability("caption_fetch")   # fail-closed
 ## Test commands and results (run in `python/` with the project venv)
 
 The repo's runner is pytest (see `python/pyproject.toml`; `make test` uses `uv run --no-sync pytest`).
-`UV_CACHE_DIR` is set to a workspace-local cache in this environment.
 
 ```bash
 cd python

@@ -32,6 +32,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,6 +66,14 @@ def tagged(payload: dict[str, Any]) -> dict[str, Any]:
     merged = dict(payload)
     merged.update(DISCOVERY_TAGS)
     return merged
+
+
+def fetch_record_fields(record: Mapping[str, Any]) -> dict[str, Any]:
+    """HTTP envelope when present; otherwise the injected/cache record as-is."""
+
+    if "http" in record:
+        return {"http": record["http"]}
+    return dict(record)
 
 
 def write_json(path: Path, payload: Any) -> None:
@@ -369,12 +378,16 @@ class TrackAdapterBase:
         delay_s: float = 2.0,
         cache: bool = True,
         cache_ttl_s: float = 86400.0,
+        transport: Any = None,
+        offline: bool = False,
     ) -> None:
         self._out_dir = Path(out_dir)
         self._budget = Budget(max_calls=budget_max_calls, source=self.source_id)
         self._delay_s = delay_s
         self._cache_enabled = cache
         self._cache_ttl_s = cache_ttl_s
+        self._transport = transport
+        self._offline = offline
 
     @property
     def out_dir(self) -> Path:
@@ -398,11 +411,31 @@ class TrackAdapterBase:
 
         The record says ``cache=true`` on a hit so metrics stay honest; a
         miss fetches politely and preserves the bytes under ``out_dir/name``.
+        Offline mode reuses preserved bytes even when the TTL has expired.
         """
         path = self._out_dir / name
         if self._cache_enabled and path.is_file():
-            if time.time() - path.stat().st_mtime <= self._cache_ttl_s:
+            fresh = time.time() - path.stat().st_mtime <= self._cache_ttl_s
+            if fresh or self._offline:
                 return path.read_bytes(), {"cache": True, "path": str(path), "url": url}
+        if self._transport is not None:
+            body, record = self._transport.get(
+                url, stage=stage, headers=headers, timeout_s=timeout_s
+            )
+            body = bytes(body)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+            return body, dict(record)
+        if self._offline:
+            raise SourceBlockedError(
+                _blocker(
+                    "offline_cache_miss",
+                    stage,
+                    url=url,
+                    detail="offline/cache-only: no preserved bytes and no injected transport",
+                    attempts=(BlockAttempt(1),),
+                )
+            )
         resp = fetch_polite(
             url,
             budget=self._budget,

@@ -336,17 +336,19 @@ async def test_content_type_gate_blocks_non_vtt_bodies(tmp_path: Path) -> None:
 
 async def test_non_webvtt_body_blocks_in_normalize() -> None:
     adapter = _adapter(transport=FakeTransport(vtt_bytes=b"definitely not webvtt"))
-    with pytest.raises(SourceBlockedError) as excinfo:
-        await run_e2e(adapter)
-    assert excinfo.value.blocker.code == f"{BLOCKER_FAMILY}:not_webvtt"
-    assert excinfo.value.blocker.stage == "normalize"
+    report = await run_e2e(adapter)
+    assert report.status == "blocked"
+    assert report.blockers[0]["code"] == f"{BLOCKER_FAMILY}:not_webvtt"
+    assert report.blockers[0]["stage"] == "normalize"
+    assert exit_code(report) == 2
 
 
 async def test_non_utf8_body_blocks_with_decode_error() -> None:
     adapter = _adapter(transport=FakeTransport(vtt_bytes=b"\xff\xfe\x00WEBVTT\n\n"))
-    with pytest.raises(SourceBlockedError) as excinfo:
-        await run_e2e(adapter)
-    assert excinfo.value.blocker.code == f"{BLOCKER_FAMILY}:decode_error"
+    report = await run_e2e(adapter)
+    assert report.status == "blocked"
+    assert report.blockers[0]["code"] == f"{BLOCKER_FAMILY}:decode_error"
+    assert exit_code(report) == 2
 
 
 def test_cli_main_writes_blocker_artifact_and_exits_2_on_normalize_block(
@@ -374,9 +376,10 @@ async def test_zero_parseable_cues_blocks_instead_of_silent_drop() -> None:
         b"cue2\n00:00:10.000 --> 00:00:09.000\nend before start\n\n"
     )
     adapter = _adapter(transport=FakeTransport(vtt_bytes=broken))
-    with pytest.raises(SourceBlockedError) as excinfo:
-        await run_e2e(adapter)
-    assert excinfo.value.blocker.code == f"{BLOCKER_FAMILY}:no_parseable_cues"
+    report = await run_e2e(adapter)
+    assert report.status == "blocked"
+    assert report.blockers[0]["code"] == f"{BLOCKER_FAMILY}:no_parseable_cues"
+    assert exit_code(report) == 2
     # the parser itself keeps the rejections explicit, never silent
     doc = parse_webvtt(broken)
     reasons = sorted(rejected.reason.split(":")[0] for rejected in doc.rejected)

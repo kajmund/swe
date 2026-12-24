@@ -44,6 +44,7 @@ from .arxiv_pmc_common import (
     RawArtifact,
     TrackAdapterBase,
     derived_text_artifact,
+    fetch_record_fields,
     save_artifact,
     sha256_hex,
     tagged,
@@ -170,6 +171,8 @@ class ArxivAdapter(TrackAdapterBase):
         delay_s: float = POLITE_DELAY_S,
         cache: bool = True,
         cache_ttl_s: float = 86400.0,
+        transport: Any = None,
+        offline: bool = False,
     ) -> None:
         super().__init__(
             out_dir=out_dir,
@@ -177,6 +180,8 @@ class ArxivAdapter(TrackAdapterBase):
             delay_s=delay_s,
             cache=cache,
             cache_ttl_s=cache_ttl_s,
+            transport=transport,
+            offline=offline,
         )
         self._arxiv_id = arxiv_id
         self._entry: ArxivEntry | None = None
@@ -375,7 +380,7 @@ class ArxivAdapter(TrackAdapterBase):
                     "url": url,
                     "parser": backend,
                     "entries": [entry.public() for entry in entries],
-                    **({"http": record["http"]} if not record.get("cache") else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )
@@ -409,7 +414,7 @@ class ArxivAdapter(TrackAdapterBase):
                     "versions": history,
                     "doi": doi,
                     "license": LICENSE_NOTE,
-                    **({"http": record["http"]} if not record.get("cache") else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )

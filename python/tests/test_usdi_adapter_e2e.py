@@ -10,12 +10,17 @@ import pytest
 
 from swe.graph_boundary import UnsupportedCapabilityError
 from swe.usdi.adapter import (
+    TRANSPORT_MISS_CODE,
+    DiscoveryQuery,
     DiscoveryResult,
     FetchedArtifact,
+    MappingByteTransport,
     NormalizedDocument,
     SourceAdapter,
+    SourceAdapterError,
     SourceArtifactRef,
     SourceBlockedError,
+    content_addressed_id,
 )
 from swe.usdi.run_usdi_e2e import (
     E2EMetrics,
@@ -66,12 +71,14 @@ class FakeAdapter:
         blocker: SourceBlocker | None = None,
         spans=None,
         artifacts: tuple[SourceArtifactRef, ...] | None = None,
+        normalize_blocker: SourceBlocker | None = None,
     ) -> None:
         self._source_id = source_id
         self._capabilities = capabilities
         self._blocker = blocker
         self._spans = spans
         self._artifacts = artifacts
+        self._normalize_blocker = normalize_blocker
 
     @property
     def source_id(self) -> str:
@@ -80,7 +87,7 @@ class FakeAdapter:
     def capabilities(self) -> frozenset[str]:
         return self._capabilities
 
-    async def discover(self) -> DiscoveryResult:
+    async def discover(self, query: DiscoveryQuery | None = None) -> DiscoveryResult:
         if self._blocker is not None and self._blocker.stage == "discovery":
             raise SourceBlockedError(self._blocker)
         if self._artifacts is not None:
@@ -101,6 +108,8 @@ class FakeAdapter:
         )
 
     async def normalize(self, fetched: FetchedArtifact) -> NormalizedDocument:
+        if self._normalize_blocker is not None:
+            raise SourceBlockedError(self._normalize_blocker)
         text = fetched.content.decode("utf-8")
         spans = tuple(self._spans) if self._spans is not None else _fake_spans()
         return NormalizedDocument(
@@ -152,6 +161,25 @@ async def test_run_e2e_happy_path_writes_metrics(tmp_path: Path) -> None:
     assert data["status"] == "ok"
     assert data["spans_verified"] == 2
     assert data["phases"]["discovery"]["unsupported"] == ["fulltext: not available"]
+    assert data["phases"]["discovery"]["metadata"] == {}
+
+
+async def test_run_e2e_copies_discovery_metadata(tmp_path: Path) -> None:
+    class MetaAdapter(FakeAdapter):
+        async def discover(self, query: DiscoveryQuery | None = None) -> DiscoveryResult:
+            result = await super().discover(query)
+            return DiscoveryResult(
+                artifacts=result.artifacts,
+                unsupported=result.unsupported,
+                truncated=True,
+                metadata={"hit_count": 9, "next_cursor_mark": "ABC"},
+            )
+
+    report = await run_e2e(MetaAdapter(), out_dir=tmp_path)
+    assert report.phases["discovery"]["metadata"]["next_cursor_mark"] == "ABC"
+    assert report.phases["discovery"]["metadata"]["hit_count"] == 9
+    data = json.loads((tmp_path / "fake-source.metrics.json").read_text(encoding="utf-8"))
+    assert data["phases"]["discovery"]["metadata"]["next_cursor_mark"] == "ABC"
 
 
 async def test_run_e2e_records_a_typed_blocker_with_exit_2(tmp_path: Path) -> None:
@@ -164,6 +192,28 @@ async def test_run_e2e_records_a_typed_blocker_with_exit_2(tmp_path: Path) -> No
     assert exit_code(report) == 2
     data = json.loads((tmp_path / "fake-source.metrics.json").read_text(encoding="utf-8"))
     assert data["status"] == "blocked"
+
+
+async def test_run_e2e_unexpected_normalize_exception_is_status_error(
+    tmp_path: Path,
+) -> None:
+    class BoomNormalize(FakeAdapter):
+        async def normalize(self, fetched: FetchedArtifact) -> NormalizedDocument:
+            raise RuntimeError("unexpected boom")
+
+    report = await run_e2e(BoomNormalize(), out_dir=tmp_path)
+    assert report.status == "error"
+    assert "RuntimeError" in (report.error or "")
+    assert exit_code(report) == 1
+
+
+async def test_run_e2e_normalize_blocker_is_status_blocked(tmp_path: Path) -> None:
+    blocker = SourceBlocker(code="demo.parse_failure/v1", stage="normalize", message="bad xml")
+    report = await run_e2e(FakeAdapter(normalize_blocker=blocker), out_dir=tmp_path)
+    assert report.status == "blocked"
+    assert report.blockers[0]["code"] == "demo.parse_failure/v1"
+    assert report.blockers[0]["stage"] == "normalize"
+    assert exit_code(report) == 2
 
 
 async def test_run_e2e_capability_gate_fails_closed_before_any_call() -> None:
@@ -253,6 +303,33 @@ def test_usdi_package_is_source_neutral() -> None:
                 assert node.name not in {"TextUnit", "MediaUnit"}, (
                     f"{path.name}: domain type {node.name} defined in the engine"
                 )
+
+
+def test_discovery_query_and_injected_transport_are_source_neutral() -> None:
+    with pytest.raises(SourceAdapterError):
+        DiscoveryQuery(limit=0)
+    miss = MappingByteTransport({})
+    with pytest.raises(SourceBlockedError) as ctx:
+        miss.get("https://example.invalid/item", stage="fetch")
+    assert ctx.value.blocker.code == TRANSPORT_MISS_CODE
+    raw = b"<xml/>"
+    text = "derived"
+    fetched = FetchedArtifact("a1", raw)
+    normalized = NormalizedDocument("a1", text, content_sha256=fetched.content_sha256)
+    assert content_addressed_id(text).startswith("sha256:")
+    assert normalized.document_sha256 != fetched.content_sha256
+    assert content_addressed_id(normalized.document) == f"sha256:{normalized.document_sha256}"
+
+
+def test_engine_modules_do_not_import_track_sources() -> None:
+    for path in USDI_DIR.glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("swe.usdi.sources"), path.name
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("swe.usdi.sources"), path.name
 
 
 def test_usdi_package_makes_no_paid_calls() -> None:

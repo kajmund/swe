@@ -153,6 +153,36 @@ for crates.io, and the Python distribution is named `swe-engine` while its
 import package remains `swe`. No package or tag is published automatically by
 this repository setup.
 
+## USDI source adapters
+
+Track adapters live in `python/swe/usdi/sources/` and implement
+`swe.usdi.adapter.SourceAdapter`. The engine package `swe.usdi` stays
+source-neutral (`DiscoveryQuery`, `ByteTransport`, span projection). Tracks
+register on import; `python -m swe.usdi.run_usdi_e2e` does not import them.
+
+Research consumes Europe PMC through the public module (adapter id `epmc`,
+contract id `usdi.arxiv_pmc.epmc`; host maps `europe_pmc` / `europepmc.org`):
+
+```python
+from swe.usdi.sources.epmc import EpmcAdapter, load_epmc_contract, EPMC_IDENTITY
+from swe.usdi.adapter import DiscoveryQuery
+from swe.usdi.span_projection import project_span
+```
+
+```sh
+python -m swe.usdi.sources.epmc --out out/ --offline --pmcid PMC5751017
+python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/ --offline
+```
+
+`--offline` is cache/transport-only; a cache miss is a typed blocker, never a
+socket. `DiscoveryQuery.text` is single-page need-search (`pageSize=limit`,
+`fields.cursor_mark` for the next page; search cache keys include page size
+and cursor so default `cache=True` does not replay page 1; unknown fields
+fail closed). Cursor paging is adapter-API, not the `run_e2e` CLI. Trust
+remains `UNVERIFIED`. See
+[`ADAPTER_ARXIV_PMC.md`](ADAPTER_ARXIV_PMC.md) and
+[`README_USDI_CORE.md`](README_USDI_CORE.md).
+
 ## License and provenance
 
 Copyright (c) 2026 Erik Fremred.

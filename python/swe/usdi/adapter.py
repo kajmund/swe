@@ -66,15 +66,58 @@ class SourceArtifactRef:
 
 @dataclass(frozen=True, slots=True)
 class DiscoveryResult:
-    """What discovery found, including explicit unsupported explanations."""
+    """What discovery found, including explicit unsupported explanations.
+
+    ``metadata`` is a source-owned bag (page tokens, hit counts). The engine
+    never interprets it. ``truncated`` is true when more artifacts exist than
+    this page returned.
+    """
 
     artifacts: tuple[SourceArtifactRef, ...] = ()
     unsupported: tuple[str, ...] = ()
     truncated: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artifacts", tuple(self.artifacts))
         object.__setattr__(self, "unsupported", tuple(self.unsupported))
+        object.__setattr__(self, "metadata", _freeze(self.metadata))
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryQuery:
+    """Source-neutral discovery request.
+
+    ``text`` is a free-text search string the source interprets (the host
+    need-search surface; calling ``discover()`` with no query is not a
+    search).  ``artifact_id`` resolves an already-known artifact.  ``limit``
+    caps how many artifacts discovery may return.  ``fields`` is an open bag
+    of source-owned lookup keys; the engine never interprets them.
+    """
+
+    text: str | None = None
+    artifact_id: str | None = None
+    limit: int | None = None
+    fields: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.limit is not None and (
+            isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit < 1
+        ):
+            raise SourceAdapterError("limit must be a positive integer")
+        object.__setattr__(self, "fields", _freeze(self.fields))
+
+
+def content_addressed_id(data: bytes | str) -> str:
+    """Host document version: ``sha256:<digest>`` of the bound entity.
+
+    Distinct from a source's own version label (for example a single
+    published record).  Bind the exact bytes that locators index.
+    """
+
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +148,10 @@ class NormalizedDocument:
 
     ``spans`` index into ``document`` by character offset; each span carries
     its exact quote and hash so the harness can re-slice and verify (§5).
-    ``content_sha256`` is the hash of the preserved raw bytes (rule 1).
+    ``content_sha256`` is the hash of the preserved *raw* bytes (rule 1).
+    Locators slice ``document`` (derived text); hosts that persist quotes
+    must bind ``document`` (see :attr:`document_sha256`), not mix the two
+    hashes.  Host document versions use :func:`content_addressed_id`.
     """
 
     artifact_id: str
@@ -123,6 +169,12 @@ class NormalizedDocument:
             raise SourceAdapterError("content_sha256 must be 64 lowercase hex characters")
         object.__setattr__(self, "spans", tuple(self.spans))
         object.__setattr__(self, "unsupported", tuple(self.unsupported))
+
+    @property
+    def document_sha256(self) -> str:
+        """SHA-256 of the derived ``document`` string (UTF-8), not the raw bytes."""
+
+        return hashlib.sha256(self.document.encode("utf-8")).hexdigest()
 
     def span_refs(self) -> tuple[SpanRef, ...]:
         return tuple(item.span for item in self.spans)
@@ -158,6 +210,66 @@ class SourceBlockedError(Exception):
         self.blocker = blocker
 
 
+TRANSPORT_MISS_CODE = "usdi.adapter.blocker/v1/transport_miss"
+
+
+@runtime_checkable
+class ByteTransport(Protocol):
+    """Host-injected GET. The engine never opens a network socket."""
+
+    def get(
+        self,
+        url: str,
+        *,
+        stage: str,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float = 60.0,
+    ) -> tuple[bytes, Mapping[str, Any]]: ...
+
+
+class MappingByteTransport:
+    """Deterministic URL→bytes transport for offline hosts and tests.
+
+    Keys match as an exact URL or as a substring.  A miss is a typed
+    blocker, never a network fallback.
+    """
+
+    def __init__(self, responses: Mapping[str, bytes]) -> None:
+        self._responses = dict(responses)
+        self._calls: list[str] = []
+
+    @property
+    def calls(self) -> tuple[str, ...]:
+        return tuple(self._calls)
+
+    def get(
+        self,
+        url: str,
+        *,
+        stage: str,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float = 60.0,
+    ) -> tuple[bytes, Mapping[str, Any]]:
+        self._calls.append(url)
+        body = self._responses.get(url)
+        if body is None:
+            for key, value in self._responses.items():
+                if key and key in url:
+                    body = value
+                    break
+        if body is None:
+            raise SourceBlockedError(
+                SourceBlocker(
+                    code=TRANSPORT_MISS_CODE,
+                    stage=stage,
+                    message=f"no injected response for {url}",
+                )
+            )
+        return bytes(body), MappingProxyType(
+            {"cache": False, "transport": "injected", "url": url}
+        )
+
+
 @runtime_checkable
 class SourceAdapter(Protocol):
     """The seam the four track adapters implement.
@@ -165,6 +277,8 @@ class SourceAdapter(Protocol):
     Implementations live in the track layer; the engine only defines the
     protocol.  ``fetch`` and ``normalize`` are async because tracks do
     network I/O there; ``capabilities`` is synchronous metadata.
+    ``discover`` may take a source-neutral :class:`DiscoveryQuery` so a
+    host can drive free-text search without a second HTTP client.
     """
 
     @property
@@ -172,7 +286,7 @@ class SourceAdapter(Protocol):
 
     def capabilities(self) -> frozenset[str]: ...
 
-    async def discover(self) -> DiscoveryResult: ...
+    async def discover(self, query: DiscoveryQuery | None = None) -> DiscoveryResult: ...
 
     async def fetch(self, artifact_id: str) -> FetchedArtifact:
         """Retrieve preserved bytes; raise :class:`SourceBlockedError` on a blocker."""

@@ -17,15 +17,44 @@ fail-closed ``require_capability``).  The contract documents are a
 SWE-technical view of the trace contract: declared capabilities are
 intersected with live-run evidence (declared without evidence counts
 unsupported, never the reverse).
+
+Research consumes Europe PMC through this public track entrypoint (the
+engine package ``swe.usdi`` stays source-neutral)::
+
+    from swe.usdi.sources.epmc import EpmcAdapter, load_epmc_contract, EPMC_IDENTITY
+    from swe.usdi.adapter import DiscoveryQuery
+    from swe.usdi.span_projection import project_span
+
+    adapter = EpmcAdapter(out_dir=tmpdir, offline=True)
+    discovery = await adapter.discover(DiscoveryQuery(text="urban heat"))
+    contract = load_epmc_contract()  # not load_contract_file(aggregate)
+
+    python -m swe.usdi.sources.epmc --out out/ --offline
+    python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/ --offline
 """
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from swe.usdi.run_usdi_e2e import register_adapter
+from swe.usdi.run_usdi_e2e import (
+    UnknownAdapterError,
+    exit_code,
+    get_adapter,
+    register_adapter,
+    run_e2e,
+)
+from swe.usdi.source_contract import (
+    SourceContract,
+    SourceContractLoadError,
+    load_contract_text,
+)
+from swe.usdi.source_matrix import SourceMatrixEntry, SourceMatrixRegistry
 
 from .arxiv_pmc_epmc import EpmcAdapter
 from .arxiv_pmc_arxiv import ArxivAdapter
@@ -39,6 +68,35 @@ ADAPTERS_BY_SOURCE = {
     "arxiv": ArxivAdapter,
     "medrxiv": MedrxivAdapter,
     "epmc": EpmcAdapter,
+}
+
+#: Canonical identity for hosts. SWE names are adapter_id + contract_id.
+#: Host source_type/provider strings are documented so hosts do not invent
+#: aliases that bypass their own quarantine. SWE does not import host registries.
+EPMC_IDENTITY = {
+    "adapter_id": "epmc",
+    "source_id": "epmc",
+    "contract_id": "usdi.arxiv_pmc.epmc",
+    "host_source_type": "europe_pmc",
+    "host_provider": "europepmc.org",
+    "source_version_id": "published",
+    "raw_entity": "FetchedArtifact.content (JATS XML)",
+    "raw_hash_field": "FetchedArtifact.content_sha256",
+    "span_entity": "NormalizedDocument.document (locators index this)",
+    "host_document_version": "sha256:<digest of the bound entity, not literal published>",
+    "verification_claim": "UNVERIFIED",
+    "swe_execution": (
+        "python -m swe.usdi.sources.epmc --out <tmpdir> --offline "
+        "(or --adapter epmc via swe.usdi.sources.arxiv_pmc); "
+        "host handler calls SourceAdapter; no new SWE kernel/SWD node"
+    ),
+    "swe_graph_node": None,
+}
+
+ADAPTER_TO_CONTRACT_ID = {
+    "arxiv": "usdi.arxiv_pmc.arxiv",
+    "medrxiv": "usdi.arxiv_pmc.medrxiv",
+    "epmc": "usdi.arxiv_pmc.epmc",
 }
 
 CONTRACT_FORMAT = "usdi.source_contract/v2"
@@ -329,7 +387,7 @@ def build_epmc_contract(evidence: dict[str, Any]) -> dict[str, Any]:
             "stdlib json + ElementTree (JATS)",
             [
                 "fullTextXML exists only for the OA subset; CC license recorded from API + JATS.",
-                "swe_full_doc local fixture (pmc5751017) reused for offline comparison; not refetched unnecessarily.",
+                "Offline tests seed tests/fixtures/; live out/epmc bytes are gitignored.",
             ],
         ),
         "status": "experiment_discovery_only",
@@ -345,14 +403,28 @@ def build_epmc_contract(evidence: dict[str, Any]) -> dict[str, Any]:
         ],
         "capabilities": [
             _capability("discovery", ["out/epmc/<pmcid>/search.json"]),
-            _capability("search_discovery", ["out/epmc/<pmcid>/search_parsed.json"]),
+            _capability("search_discovery", [
+                "out/epmc/<pmcid>/search_parsed.json",
+                "DiscoveryQuery.text free-text REST search (same parse_epmc_search_page)",
+                "single page: pageSize=limit; host re-drives with fields.cursor_mark",
+            ]),
+            _capability("fetch", ["out/epmc/<pmcid>/fulltext.xml"]),
+            _capability("normalize", ["out/epmc/<pmcid>/units.jsonl"]),
             _capability("feed_discovery", [], reason="no RSS in the REST API used here"),
             _capability("fulltext", ["out/epmc/<pmcid>/text.txt (JATS-derived)"]),
             _capability("versions", [], reason="Europe PMC REST exposes no article version history; only the published record"),
             _capability("pdf", [], reason="REST links to publisher PDF only for some records; not fetched in this experiment"),
             _capability("source_archive", [], reason="no author-source archive for journal articles"),
             _capability("xml_fulltext", ["out/epmc/<pmcid>/fulltext.xml"]),
-            _capability("pagination", ["cursorMark in search.json (nextCursorMark)"]),
+            _capability(
+                "pagination",
+                [
+                    "single-page REST: pageSize=limit; hitCount + nextCursorMark on "
+                    "DiscoveryResult.metadata; truncated when hitCount > returned; "
+                    "host re-drives with DiscoveryQuery.fields.cursor_mark; adapter "
+                    "does not walk pages itself",
+                ],
+            ),
             _capability("rights", ["search license field + JATS permissions element"]),
             _capability("identifiers", ["PMCID + DOI + PMID"]),
             _capability("content_hash", ["sha256 over preserved fullTextXML bytes"]),
@@ -386,6 +458,8 @@ def build_epmc_contract(evidence: dict[str, Any]) -> dict[str, Any]:
                 "OA subset only; CC license recorded from REST license field "
                 "and JATS permissions (neither VERIFIED)",
                 "local artifacts only; nothing redistributed",
+                "redistribution_allowed=false is the SWE technical boundary "
+                "(not_reviewed_discovery_only), not a CC BY verdict",
             ],
             "license": "CC BY",
             "license_source": "REST license field + JATS <permissions> (PMC5751017)",
@@ -440,3 +514,170 @@ def write_contract_json(
         encoding="utf-8",
     )
     return target
+
+
+#: Committed SWE-technical aggregate (per-source schema-v2 documents).
+COMMITTED_CONTRACT_PATH = Path(__file__).resolve().parent / "arxiv_pmc" / "contract.json"
+
+
+def load_committed_contracts() -> dict[str, SourceContract]:
+    """Typed schema-v2 contracts from the committed aggregate document.
+
+    Keys are adapter names (``arxiv``, ``medrxiv``, ``epmc``); each value is
+    fail-closed-validated.  Research uses this instead of rebuilding the
+    documents.  Trust labels stay frozen at ``UNVERIFIED``.
+    """
+    aggregate = json.loads(COMMITTED_CONTRACT_PATH.read_text(encoding="utf-8"))
+    return {
+        source_id: load_contract_text(
+            json.dumps(document), label=f"arxiv_pmc:{source_id}"
+        )
+        for source_id, document in aggregate["sources"].items()
+    }
+
+
+def load_epmc_contract() -> SourceContract:
+    """Validated Europe PMC schema-v2 document from the committed aggregate."""
+
+    contracts = load_committed_contracts()
+    try:
+        return contracts["epmc"]
+    except KeyError as error:
+        raise SourceContractLoadError(
+            "committed aggregate has no epmc per-source document"
+        ) from error
+
+
+def get_source(name: str) -> type:
+    """Adapter class for a canonical adapter id (``epmc``, ``arxiv``, ``medrxiv``)."""
+
+    try:
+        return ADAPTERS_BY_SOURCE[name]
+    except KeyError:
+        raise UnknownAdapterError(
+            f"unknown source {name!r}; registered: {sorted(ADAPTERS_BY_SOURCE)}"
+        ) from None
+
+
+def register_source_matrix(
+    registry: SourceMatrixRegistry | None = None,
+) -> SourceMatrixRegistry:
+    """Register committed contracts under contract id *and* adapter id.
+
+    ``usdi.arxiv_pmc.epmc`` is the schema contract_id; ``epmc`` is the
+    adapter/e2e ``source_id``.  Both lookups succeed.  Hosts still map
+    ``europe_pmc`` / ``europepmc.org`` themselves (see :data:`EPMC_IDENTITY`).
+    """
+    target = SourceMatrixRegistry() if registry is None else registry
+    contracts = load_committed_contracts()
+    for adapter_id, contract in contracts.items():
+        from_contract = SourceMatrixEntry.from_contract(contract)
+        target.register(from_contract)
+        if adapter_id != contract.contract_id:
+            target.register(
+                SourceMatrixEntry(
+                    source_id=adapter_id,
+                    declared=from_contract.declared,
+                    observed=from_contract.observed,
+                    unsupported=from_contract.unsupported,
+                    rows=dict(from_contract.rows),
+                    rights=from_contract.rights,
+                )
+            )
+    return target
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Public CLI: importing this module registers the adapters, then the harness runs.
+
+    Europe PMC (offline when preserved bytes are already under ``--out``)::
+
+        python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/
+    """
+    parser = argparse.ArgumentParser(
+        prog="swe.usdi.sources.arxiv_pmc", description=__doc__
+    )
+    parser.add_argument(
+        "--adapter",
+        required=True,
+        choices=tuple(ADAPTERS_BY_SOURCE),
+        help="registered source name (arxiv, medrxiv, epmc)",
+    )
+    parser.add_argument("--out", default="out", help="directory for metrics + preserved bytes")
+    parser.add_argument(
+        "--artifact", default=None, help="artifact id filter (default: first discovered)"
+    )
+    parser.add_argument("--pmcid", default="PMC5751017", help="Europe PMC PMCID (adapter=epmc)")
+    parser.add_argument("--query", default=None, help="free-text discovery query (adapter=epmc)")
+    parser.add_argument("--arxiv-id", default="1810.04805", help="arXiv id (adapter=arxiv)")
+    parser.add_argument("--doi", default="10.1101/19004721", help="medRxiv DOI (adapter=medrxiv)")
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=None,
+        help="politeness delay seconds (source default if omitted)",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="disable the on-disk artifact cache (default: reuse preserved bytes)",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="cache/transport only; cache miss is a typed blocker, never a socket",
+    )
+    args = parser.parse_args(argv)
+
+    kwargs: dict[str, Any] = {
+        "out_dir": args.out,
+        "cache": not args.no_cache,
+        "offline": args.offline,
+    }
+    if args.delay is not None:
+        kwargs["delay_s"] = args.delay
+    if args.adapter == "epmc":
+        kwargs["pmcid"] = args.pmcid
+        if args.query:
+            kwargs["query"] = args.query
+    elif args.adapter == "arxiv":
+        kwargs["arxiv_id"] = args.arxiv_id
+    elif args.adapter == "medrxiv":
+        kwargs["doi"] = args.doi
+
+    adapter = ADAPTERS_BY_SOURCE[args.adapter](**kwargs)
+    metrics = asyncio.run(run_e2e(adapter, artifact_id=args.artifact, out_dir=args.out))
+    print(
+        f"swe.usdi.sources.arxiv_pmc: {metrics.source_id} status={metrics.status} "
+        f"spans={metrics.spans_verified}/{metrics.spans_total}"
+    )
+    if metrics.error:
+        print(f"swe.usdi.sources.arxiv_pmc: {metrics.error}")
+    return exit_code(metrics)
+
+
+__all__ = [
+    "ADAPTERS_BY_SOURCE",
+    "ADAPTER_TO_CONTRACT_ID",
+    "COMMITTED_CONTRACT_PATH",
+    "EPMC_IDENTITY",
+    "ArxivAdapter",
+    "EpmcAdapter",
+    "MedrxivAdapter",
+    "aggregate_contract",
+    "build_arxiv_contract",
+    "build_contract_documents",
+    "build_epmc_contract",
+    "build_medrxiv_contract",
+    "get_adapter",
+    "get_source",
+    "load_committed_contracts",
+    "load_epmc_contract",
+    "main",
+    "register_source_matrix",
+    "write_contract_json",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -43,6 +43,7 @@ from .arxiv_pmc_common import (
     RawArtifact,
     TrackAdapterBase,
     derived_text_artifact,
+    fetch_record_fields,
     save_artifact,
     sha256_hex,
     tagged,
@@ -126,6 +127,8 @@ class MedrxivAdapter(TrackAdapterBase):
         delay_s: float = POLITE_DELAY_S,
         cache: bool = True,
         cache_ttl_s: float = 86400.0,
+        transport: Any = None,
+        offline: bool = False,
     ) -> None:
         super().__init__(
             out_dir=out_dir,
@@ -133,6 +136,8 @@ class MedrxivAdapter(TrackAdapterBase):
             delay_s=delay_s,
             cache=cache,
             cache_ttl_s=cache_ttl_s,
+            transport=transport,
+            offline=offline,
         )
         self._doi = doi
         self._pubs_begin = pubs_begin
@@ -238,7 +243,7 @@ class MedrxivAdapter(TrackAdapterBase):
                     "artifact": artifact.public(),
                     "kind": kind,
                     "jatsxml_url": record.jatsxml,
-                    **({"http": http_record["http"]} if not http_record.get("cache") else http_record),
+                    **fetch_record_fields(http_record),
                 }
             ),
         )
@@ -388,7 +393,7 @@ class MedrxivAdapter(TrackAdapterBase):
                         }
                         for item in items
                     ],
-                    **({"http": record["http"]} if not record.get("cache") else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )
@@ -410,7 +415,7 @@ class MedrxivAdapter(TrackAdapterBase):
                     "doi": self._doi,
                     "versions": [version.public() for version in versions],
                     "tos_note": TOS_NOTE,
-                    **({"http": record["http"]} if not record.get("cache") else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )

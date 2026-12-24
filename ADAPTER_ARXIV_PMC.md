@@ -1,6 +1,6 @@
 # ADAPTER_ARXIV_PMC — USDI-källadapter arXiv / medRxiv / Europe PMC
 
-**Branch:** `usdi/arxiv-pmc` · Bas: SWE main `158db3d` + core `3c19b45` (inmergad).
+**Branch:** `agent/europepmc-integration-20261224` · Bas: SWE `origin/main` `581ee31a`.
 **Status på allt material:** `experiment_discovery_only` / trust `untrusted_discovery` /
 claim role `discovery_hint` / verification **UNVERIFIED**. Ingen store, ingen
 produktionsändring, inga betalda API-/modellanrop (alla tre källorna är gratis;
@@ -39,7 +39,7 @@ motorns typade blockertransport `swe.usdi.adapter.SourceBlockedError` med
 |---|---|
 | `python/swe/usdi/sources/arxiv_pmc*.py` + `arxiv_pmc.py` | tre `SourceAdapter`-implementeringar + paraply (registrering, kontraktbyggare) |
 | `python/swe/usdi/sources/_vendor/` | vendored feedparser + pypdf (licenser med) |
-| `python/tests/test_usdi_source_arxiv_pmc.py` | 81 offline-tester (deterministiska, inga skips, ingen nätverksaccess) |
+| `python/tests/test_usdi_source_arxiv_pmc.py` | offline-tester (deterministiska, inga skips, ingen nätverksaccess) |
 | `python/tests/fixtures/` | committed formatprover + en riktig arXiv-PDF (ur spåret) |
 | `python/tools/run_arxiv_pmc_e2e.py` | live E2E-driver (harness + ledger/delta + kontrakt) |
 | `contract.json` | SWE-teknisk vy av spårkontraktet: tre schema-v2-dokument + spårattribution — committat som `python/swe/usdi/sources/arxiv_pmc/contract.json` |
@@ -51,7 +51,7 @@ motorns typade blockertransport `swe.usdi.adapter.SourceBlockedError` med
 |---|---|---|---|---|
 | **arxiv** | Atom-API `export.arxiv.org/api/query` (id_list) + abs-sida med versionshistorik (regex, ömtålig → typed blocker vid parsefel) | PDF per version `arxiv.org/pdf/{id}{v}` + sha256 | pypdf-extraktion (lossy=partial) → segmentering → §5 | `xml_fulltext` (ingen artikel-XML), `source_archive` |
 | **medrxiv** | `api.biorxiv.org/pubs/medrxiv/{begin}/{end}` (datumfönster) + `api.medrxiv.org/details/medrxiv/{doi}` (alla versioner) | JATS via `jatsxml`-fält (`.full`-HTML-fallback) | JATS-struktur → segmentering → §5 | `search_discovery`, `feed_discovery`, `pdf`, `source_archive` |
-| **epmc** | REST-sökning `europepmc.org/webservices/rest/search` | `fullTextXML` (OA-subset; icke-OA → typed blocker) | JATS-struktur → segmentering → §5 | `versions` (ingen historik i REST), `feed_discovery`, `pdf`, `source_archive` |
+| **epmc** | REST-sökning: default `PMCID:{pmcid}`; fri text via `DiscoveryQuery.text` (samma `parse_epmc_search`) | `fullTextXML` (OA-subset; icke-OA 200 utan XML → typed `unsupported`; HTTP 404 → `http_status`) | JATS-struktur → segmentering → §5 | `versions` (ingen historik i REST), `feed_discovery`, `pdf`, `source_archive` |
 
 - Artighet: arXiv ~1 req/3 s (backoff + Retry-After vid 429); medRxiv/EPMC 2 s.
   Färska bevarade bytes på disk återanvänds istället för omhämtning (cache-hits
@@ -69,12 +69,7 @@ motorns typade blockertransport `swe.usdi.adapter.SourceBlockedError` med
 
 ```bash
 cd python
-UV_CACHE_DIR=/Users/erikfremred/research-swe-experiments/usdi-integration/.uv-cache uv run --no-sync pytest -q tests/test_usdi_*.py
-# → 175 passed in 1.35s   (94 core-usdi + 81 arxiv-pmc; inga skips)
-UV_CACHE_DIR=/Users/erikfremred/research-swe-experiments/usdi-integration/.uv-cache uv run --no-sync pytest -q
-# → 369 passed, 8 failed, 55 skipped — de 8 felen är enbart test_swe_ready_map.py
-#   (ModuleNotFoundError: swe_native, dokumenterad miljöbegränsning i README_USDI_CORE,
-#   förekommer redan på core-basen; ej orsakad av detta spår)
+uv run --no-sync pytest -q tests/test_usdi_*.py tests/test_swe_import_boundary.py
 ```
 
 Offline-harnesskörningar (i testfilen): `run_e2e` per källa med förseedade
@@ -85,8 +80,7 @@ Blocker-test: budget-exhaustion → typed blocker exit 2; icke-tillgänglig host
 ## Live E2E (2026-12-02)
 
 ```bash
-cd /Users/erikfremred/research-swe-experiments/usdi-integration/swe-wt/arxiv-pmc
-UV_CACHE_DIR=…/.uv-cache python/.venv/bin/python python/tools/run_arxiv_pmc_e2e.py
+python/tools/run_arxiv_pmc_e2e.py   # live; not part of CI/offline tests
 ```
 
 Alla fem harnesskörningar gröna (status ok, §5 verifierad, `verification_claim=UNVERIFIED`),
@@ -116,7 +110,26 @@ Per-version sha256-ledgers (`VersionLedger`, append-only) + `version_delta` +
   `jatsxml`-fält (`.full`-HTML-fallback hämtas men normaliseras inte — typed blocker);
   ToS begränsar bulk-/maskinåterbruk (endast 1 liten artikel, inget återpublicerat).
 - Europe PMC: ingen artikelversionshistorik i REST; fullTextXML endast för
-  OA-subset (icke-OA → metadata-only + typed blocker).
+  OA-subset (icke-OA → metadata-only + typed blocker). Kontrakt med Research
+  `3ed7b241`: default `discover()` **är PMCID-lookup**, inte EvidenceNeed-sök.
+  Need-search är `DiscoveryQuery.text` (källneutral SWE-yta, **en sida**:
+  `pageSize=limit`, `hitCount`/`nextCursorMark` på `DiscoveryResult.metadata`,
+  `truncated` när `hitCount > returned`; nästa sida via
+  `fields.cursor_mark`). Sökcachen nycklar query + `pageSize` + `cursor_mark`
+  så default `cache=True` inte återanvänder sida 1. Adaptern bläddrar inte
+  själv; `run_e2e`/CLI anropar `discover()` utan query (PMCID-lookup) och
+  re-driver inte sidor — cursor-paging är adapter-API. `fields` tillåter bara
+  `pmcid` och `cursor_mark` (övriga nycklar → typed `unsupported`). Research
+  kan pensionera EPMC-HTTP för första sidan; inte hävda full paged/filter-
+  pensionering. `europe_pmc` förblir unapproved tills Research pin-bump.
+- Evidence-gräns: committade `tests/fixtures/epmc_search.json` +
+  `jats_sample.xml` är formatprover (PMID 28792448 / DOI 10.3390/ijerph14090941).
+  Kontraktets `content_sha256` `847249…` är live 2026-12-02 fullTextXML (sökväg
+  `out/epmc/…`, gitignorerad, inte i paketet). Live-tabellen ovan bär PMID
+  29257100 / DOI 10.3390/ijerph14121600 — inte fixturens identitet. Se
+  `python/tests/fixtures/epmc_fixtures_manifest.json`.
+- `redistribution_allowed=false` är SWE:s tekniska gräns
+  (`not_reviewed_discovery_only`), inte en CC BY-dom.
 - Naiv rubrikdetektor för PDF-text är en heuristik, inte grundsanning.
 - Subscribe: inte utövad i någon källa (ingen poller; host-paced re-drive återstår
   för Research-policylagret).
@@ -132,10 +145,47 @@ Per-version sha256-ledgers (`VersionLedger`, append-only) + `version_delta` +
 - **Europe PMC:** OA-subset; PMC5751017 CC BY (REST-`license` + JATS `<permissions>`,
   bevarade men inte VERIFIERADE).
 
-## Återanvändning
+## Återanvändning (SWE-main / Research)
 
-- `python3 -m swe.usdi.run_usdi_e2e --adapter arxiv --artifact arxiv:1810.04805v1:pdf --out out/`
-  (efter `import swe.usdi.sources.arxiv_pmc`; medrxiv/epmc motsvarande).
-- Kontrakt: `python/tools/run_arxiv_pmc_e2e.py` skriver `out/contracts/<källa>.contract.json`
-  och validerar varje dokument fail-closed via `swe.usdi.source_contract.load_contract_file`
-  + `require_capability`/`require_phase` (capability utan bevis ⇒ unsupported, aldrig tvärtom).
+Offentlig yta: `swe.usdi.sources.epmc` (tunn re-export av 568d35a `EpmcAdapter`;
+ingen parallell adapter). `swe.usdi` förblir källneutral och importerar inte
+`swe.usdi.sources`. Identitet: SWE `epmc` / `usdi.arxiv_pmc.epmc`; host mappar
+`europe_pmc` / `europepmc.org` (`EPMC_IDENTITY`). Ingen ny SWE-kärnnod; frysta
+SWD-SHA är oförändrade. `source_version_id="published"` är källans etikett;
+host-dokumentversion är `sha256:<digest>` av den bundna entiteten
+(`FetchedArtifact.content` för rå JATS, `NormalizedDocument.document` för
+locators).
+
+```python
+from swe.usdi.sources.epmc import (
+    EpmcAdapter, load_epmc_contract, EPMC_IDENTITY, register_source_matrix,
+)
+from swe.usdi.adapter import DiscoveryQuery, MappingByteTransport
+from swe.usdi.span_projection import project_span
+
+adapter = EpmcAdapter(out_dir=tmpdir, offline=True, transport=transport)
+discovery = await adapter.discover(DiscoveryQuery(text="urban heat"))
+fetched = await adapter.fetch(discovery.artifacts[0].artifact_id)
+normalized = await adapter.normalize(fetched)
+envelopes = [
+    project_span(source_uri=f"epmc:{normalized.artifact_id}", span=item.span)
+    for item in normalized.spans
+]
+contract = load_epmc_contract()  # aggregat-contract.json kan inte load_contract_file:as
+registry = register_source_matrix()  # nycklar: epmc och usdi.arxiv_pmc.epmc
+```
+
+```bash
+python -m swe.usdi.sources.epmc --out out/ --offline --pmcid PMC5751017
+python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/ --offline --query "urban heat"
+```
+
+`--offline` spärrar socket: cache-träff eller injicerad `ByteTransport`; cachemiss
+är typed `offline_cache_miss`. Trust / `verification_claim` förblir `UNVERIFIED`.
+Inga Research-domäntyper (`TextUnit`/`MediaUnit`) i SWE.
+
+- `python3 -m swe.usdi.run_usdi_e2e --adapter epmc` fungerar **efter**
+  `import swe.usdi.sources.epmc` (motorn importerar inte källor).
+- Kontrakt: per-källdokument via `load_epmc_contract()` /
+  `load_committed_contracts()`. Committat aggregat:
+  `python/swe/usdi/sources/arxiv_pmc/contract.json`.

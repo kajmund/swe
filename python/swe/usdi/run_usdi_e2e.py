@@ -24,6 +24,10 @@ runs::
     python3 -m swe.usdi.run_usdi_e2e --adapter <name> --out out/
 
 Metric files are named ``<source_id>.metrics.json`` in ``--out``.
+The harness calls ``discover()`` with no query (adapter default lookup).
+Cursor paging is adapter-API only (``DiscoveryQuery.fields``); this CLI does
+not re-drive pages.  Adapter ``DiscoveryResult.metadata`` is copied into
+``phases.discovery.metadata`` when present.
 """
 
 from __future__ import annotations
@@ -182,10 +186,21 @@ async def run_e2e(
         discovery = await adapter.discover()
     except SourceBlockedError as error:
         return finish(_blocked(adapter, artifact_id=None, blocker=error.blocker, capabilities=capabilities, phases=phases))
+    except Exception as error:
+        return finish(
+            E2EMetrics(
+                source_id=adapter.source_id,
+                capabilities=capabilities,
+                phases=phases,
+                status="error",
+                error=f"{type(error).__name__}: {error}",
+            )
+        )
     phases["discovery"] = {
         "artifacts": len(discovery.artifacts),
         "unsupported": list(discovery.unsupported),
         "truncated": discovery.truncated,
+        "metadata": _plain(discovery.metadata),
     }
 
     chosen = None
@@ -221,6 +236,17 @@ async def run_e2e(
                 phases=phases,
             )
         )
+    except Exception as error:
+        return finish(
+            E2EMetrics(
+                source_id=adapter.source_id,
+                artifact_id=chosen.artifact_id,
+                capabilities=capabilities,
+                phases=phases,
+                status="error",
+                error=f"{type(error).__name__}: {error}",
+            )
+        )
     phases["fetch"] = {
         "artifact_id": fetched.artifact_id,
         "bytes": len(fetched.content),
@@ -230,7 +256,29 @@ async def run_e2e(
         "signals": [signal.key for signal in fetched.signals],
     }
 
-    normalized: NormalizedDocument = await adapter.normalize(fetched)
+    try:
+        normalized = await adapter.normalize(fetched)
+    except SourceBlockedError as error:
+        return finish(
+            _blocked(
+                adapter,
+                artifact_id=fetched.artifact_id,
+                blocker=error.blocker,
+                capabilities=capabilities,
+                phases=phases,
+            )
+        )
+    except Exception as error:
+        return finish(
+            E2EMetrics(
+                source_id=adapter.source_id,
+                artifact_id=fetched.artifact_id,
+                capabilities=capabilities,
+                phases=phases,
+                status="error",
+                error=f"{type(error).__name__}: {error}",
+            )
+        )
     phases["normalize"] = {
         "artifact_id": normalized.artifact_id,
         "characters": len(normalized.document),
