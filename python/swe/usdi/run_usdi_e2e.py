@@ -182,6 +182,16 @@ async def run_e2e(
         discovery = await adapter.discover()
     except SourceBlockedError as error:
         return finish(_blocked(adapter, artifact_id=None, blocker=error.blocker, capabilities=capabilities, phases=phases))
+    except Exception as error:
+        return finish(
+            E2EMetrics(
+                source_id=adapter.source_id,
+                capabilities=capabilities,
+                phases=phases,
+                status="error",
+                error=f"{type(error).__name__}: {error}",
+            )
+        )
     phases["discovery"] = {
         "artifacts": len(discovery.artifacts),
         "unsupported": list(discovery.unsupported),
@@ -219,6 +229,17 @@ async def run_e2e(
                 blocker=error.blocker,
                 capabilities=capabilities,
                 phases=phases,
+            )
+        )
+    except Exception as error:
+        return finish(
+            E2EMetrics(
+                source_id=adapter.source_id,
+                artifact_id=chosen.artifact_id,
+                capabilities=capabilities,
+                phases=phases,
+                status="error",
+                error=f"{type(error).__name__}: {error}",
             )
         )
     phases["fetch"] = {

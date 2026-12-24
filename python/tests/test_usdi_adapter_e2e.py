@@ -175,6 +175,19 @@ async def test_run_e2e_records_a_typed_blocker_with_exit_2(tmp_path: Path) -> No
     assert data["status"] == "blocked"
 
 
+async def test_run_e2e_unexpected_normalize_exception_is_status_error(
+    tmp_path: Path,
+) -> None:
+    class BoomNormalize(FakeAdapter):
+        async def normalize(self, fetched: FetchedArtifact) -> NormalizedDocument:
+            raise RuntimeError("unexpected boom")
+
+    report = await run_e2e(BoomNormalize(), out_dir=tmp_path)
+    assert report.status == "error"
+    assert "RuntimeError" in (report.error or "")
+    assert exit_code(report) == 1
+
+
 async def test_run_e2e_normalize_blocker_is_status_blocked(tmp_path: Path) -> None:
     blocker = SourceBlocker(code="demo.parse_failure/v1", stage="normalize", message="bad xml")
     report = await run_e2e(FakeAdapter(normalize_blocker=blocker), out_dir=tmp_path)

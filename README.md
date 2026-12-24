@@ -175,7 +175,9 @@ python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/ --offline
 ```
 
 `--offline` is cache/transport-only; a cache miss is a typed blocker, never a
-socket. Trust remains `UNVERIFIED`. See
+socket. `DiscoveryQuery.text` is single-page need-search (`pageSize=limit`,
+`fields.cursor_mark` for the next page; unknown fields fail closed). Trust
+remains `UNVERIFIED`. See
 [`ADAPTER_ARXIV_PMC.md`](ADAPTER_ARXIV_PMC.md) and
 [`README_USDI_CORE.md`](README_USDI_CORE.md).
 

@@ -387,7 +387,7 @@ def build_epmc_contract(evidence: dict[str, Any]) -> dict[str, Any]:
             "stdlib json + ElementTree (JATS)",
             [
                 "fullTextXML exists only for the OA subset; CC license recorded from API + JATS.",
-                "swe_full_doc local fixture (pmc5751017) reused for offline comparison; not refetched unnecessarily.",
+                "Offline tests seed tests/fixtures/; live out/epmc bytes are gitignored.",
             ],
         ),
         "status": "experiment_discovery_only",
@@ -405,7 +405,8 @@ def build_epmc_contract(evidence: dict[str, Any]) -> dict[str, Any]:
             _capability("discovery", ["out/epmc/<pmcid>/search.json"]),
             _capability("search_discovery", [
                 "out/epmc/<pmcid>/search_parsed.json",
-                "DiscoveryQuery.text free-text REST search (same parse_epmc_search)",
+                "DiscoveryQuery.text free-text REST search (same parse_epmc_search_page)",
+                "single page: pageSize=limit; host re-drives with fields.cursor_mark",
             ]),
             _capability("fetch", ["out/epmc/<pmcid>/fulltext.xml"]),
             _capability("normalize", ["out/epmc/<pmcid>/units.jsonl"]),
@@ -415,7 +416,15 @@ def build_epmc_contract(evidence: dict[str, Any]) -> dict[str, Any]:
             _capability("pdf", [], reason="REST links to publisher PDF only for some records; not fetched in this experiment"),
             _capability("source_archive", [], reason="no author-source archive for journal articles"),
             _capability("xml_fulltext", ["out/epmc/<pmcid>/fulltext.xml"]),
-            _capability("pagination", ["cursorMark in search.json (nextCursorMark)"]),
+            _capability(
+                "pagination",
+                [
+                    "single-page REST: pageSize=limit; hitCount + nextCursorMark on "
+                    "DiscoveryResult.metadata; truncated when hitCount > returned; "
+                    "host re-drives with DiscoveryQuery.fields.cursor_mark; adapter "
+                    "does not walk pages itself",
+                ],
+            ),
             _capability("rights", ["search license field + JATS permissions element"]),
             _capability("identifiers", ["PMCID + DOI + PMID"]),
             _capability("content_hash", ["sha256 over preserved fullTextXML bytes"]),

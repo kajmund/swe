@@ -16,6 +16,8 @@ network, no randomness, no skips.  The three harness runs at the end drive
 from __future__ import annotations
 
 import json
+import os
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -292,6 +294,17 @@ class TestEpmcParsers:
     def test_non_object_payload_is_value_error(self):
         with pytest.raises(ValueError, match="JSON object"):
             parse_epmc_search(b"[1, 2]")
+
+    def test_result_list_list_is_value_error(self):
+        with pytest.raises(ValueError, match="resultList"):
+            parse_epmc_search(b'{"resultList": []}')
+
+    def test_result_list_null_is_value_error(self):
+        with pytest.raises(ValueError, match="resultList"):
+            parse_epmc_search(b'{"resultList": null}')
+
+    def test_result_null_is_empty(self):
+        assert parse_epmc_search(b'{"resultList": {"result": null}}') == []
 
 
 class TestJatsParsers:
@@ -583,11 +596,19 @@ class TestTypedBlockers:
         assert ctx.value.blocker.code.endswith("/budget_exceeded")
         assert ctx.value.blocker.fabricated is False
 
-    def test_unreachable_host_is_a_typed_network_blocker(self):
+    def test_unreachable_host_is_a_typed_network_blocker(self, monkeypatch: pytest.MonkeyPatch):
+        import urllib.error
+
+        def boom(*_args: object, **_kwargs: object) -> None:
+            raise urllib.error.URLError("timed out")
+
+        monkeypatch.setattr(
+            "swe.usdi.sources.arxiv_pmc_common.urllib.request.urlopen", boom
+        )
         budget = Budget(max_calls=1, source="epmc")
         with pytest.raises(SourceBlockedError) as ctx:
             fetch_polite(
-                "http://127.0.0.1:1/nope", budget=budget, stage="fetch",
+                "http://example.invalid/nope", budget=budget, stage="fetch",
                 delay_s=0.0, retries=0, timeout_s=1.0,
             )
         assert ctx.value.blocker.code.endswith("/network_timeout")
@@ -1151,7 +1172,10 @@ async def test_epmc_freetext_search_via_injected_transport(
     discovery = await adapter.discover(DiscoveryQuery(text="urban heat islands"))
     assert discovery.artifacts[0].metadata["pmcid"] == "PMC5751017"
     assert any("search?" in url for url in transport.calls)
+    assert "query=urban%20heat%20islands" in transport.calls[0]
     assert "PMCID:" not in transport.calls[0]
+    assert discovery.truncated is False
+    assert discovery.metadata["hit_count"] == 1
     fetched = await adapter.fetch(discovery.artifacts[0].artifact_id)
     normalized = await adapter.normalize(fetched)
     assert normalized.document_sha256 != fetched.content_sha256
@@ -1168,9 +1192,9 @@ async def test_epmc_freetext_search_via_injected_transport(
 async def test_epmc_freetext_limit_truncates_hits(tmp_path: Path) -> None:
     payload = json.loads((FIXTURES / "epmc_search.json").read_text(encoding="utf-8"))
     first = payload["resultList"]["result"][0]
-    second = dict(first)
-    second["pmcid"] = "PMC0000002"
-    payload["resultList"]["result"] = [first, second]
+    payload["hitCount"] = 10
+    payload["nextCursorMark"] = "CURSOR"
+    payload["resultList"]["result"] = [first]
     transport = MappingByteTransport({"search?": json.dumps(payload).encode()})
     adapter = EpmcAdapter(
         out_dir=tmp_path, cache=False, transport=transport, delay_s=0, offline=True
@@ -1178,7 +1202,31 @@ async def test_epmc_freetext_limit_truncates_hits(tmp_path: Path) -> None:
     discovery = await adapter.discover(DiscoveryQuery(text="heat", limit=1))
     assert discovery.truncated is True
     assert len(discovery.artifacts) == 1
+    assert discovery.metadata["hit_count"] == 10
+    assert discovery.metadata["next_cursor_mark"] == "CURSOR"
     assert discovery.artifacts[0].metadata["pmcid"] == "PMC5751017"
+
+
+async def test_epmc_unknown_query_fields_fail_closed(tmp_path: Path) -> None:
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=False, delay_s=0, offline=True)
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.discover(
+            DiscoveryQuery(text="heat", fields={"open_access": "Y"})
+        )
+    assert ctx.value.blocker.code.endswith("/unsupported")
+    assert ctx.value.blocker.stage == "discovery"
+
+
+async def test_epmc_cursor_mark_field_is_sent(tmp_path: Path) -> None:
+    search = (FIXTURES / "epmc_search.json").read_bytes()
+    transport = MappingByteTransport({"search?": search})
+    adapter = EpmcAdapter(
+        out_dir=tmp_path, cache=False, transport=transport, delay_s=0, offline=True
+    )
+    await adapter.discover(
+        DiscoveryQuery(text="heat", fields={"cursor_mark": "ABC"})
+    )
+    assert "cursorMark=ABC" in transport.calls[0]
 
 
 async def test_epmc_offline_cache_miss_never_opens_socket(
@@ -1241,3 +1289,130 @@ def test_epmc_package_exports_from_public_module() -> None:
     assert epmc_mod.EpmcAdapter is EpmcAdapter
     assert epmc_mod.load_epmc_contract is load_epmc_contract
     assert epmc_mod.EPMC_IDENTITY is EPMC_IDENTITY
+
+
+async def test_epmc_malformed_result_list_is_typed_parse_blocker(tmp_path: Path) -> None:
+    _seed_epmc(tmp_path, search=b'{"resultList": []}')
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True, offline=True)
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.discover()
+    assert ctx.value.blocker.code.endswith("/parse_failure")
+    metrics = await run_e2e(adapter, out_dir=tmp_path)
+    assert metrics.status == "blocked"
+    assert metrics.blockers[0]["code"].endswith("/parse_failure")
+    assert exit_code(metrics) == 2
+
+
+async def test_epmc_normalize_uses_matching_result_license(tmp_path: Path) -> None:
+    payload = json.loads((FIXTURES / "epmc_search.json").read_text(encoding="utf-8"))
+    first = payload["resultList"]["result"][0]
+    second = dict(first)
+    second["pmcid"] = "PMC0000002"
+    second["license"] = "CC0"
+    payload["hitCount"] = 2
+    payload["resultList"]["result"] = [first, second]
+    jats = (FIXTURES / "jats_sample.xml").read_bytes()
+    transport = MappingByteTransport(
+        {"search?": json.dumps(payload).encode(), "PMC0000002/fullTextXML": jats}
+    )
+    adapter = EpmcAdapter(
+        out_dir=tmp_path, cache=False, transport=transport, delay_s=0, offline=True
+    )
+    discovery = await adapter.discover(DiscoveryQuery(text="heat"))
+    second_id = next(
+        item.artifact_id
+        for item in discovery.artifacts
+        if item.metadata["pmcid"] == "PMC0000002"
+    )
+    fetched = await adapter.fetch(second_id)
+    await adapter.normalize(fetched)
+    record = json.loads(
+        (tmp_path / "epmc" / "pmc0000002" / "normalized.json").read_text(encoding="utf-8")
+    )
+    assert record["text_artifact"]["license"] == "CC0"
+
+
+async def test_arxiv_injected_transport_does_not_require_http_record(
+    tmp_path: Path,
+) -> None:
+    transport = MappingByteTransport(
+        {"api/query": b"<feed xmlns='http://www.w3.org/2005/Atom'></feed>"}
+    )
+    adapter = ArxivAdapter(
+        out_dir=tmp_path, cache=False, transport=transport, delay_s=0, offline=True
+    )
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.discover()
+    assert ctx.value.blocker.code.endswith("/empty_result")
+
+
+async def test_medrxiv_injected_transport_does_not_require_http_record(
+    tmp_path: Path,
+) -> None:
+    empty = b'{"messages":[{"status":"ok"}],"collection":[]}'
+    transport = MappingByteTransport({"pubs/medrxiv": empty, "details/medrxiv": empty})
+    adapter = MedrxivAdapter(
+        out_dir=tmp_path, cache=False, transport=transport, delay_s=0, offline=True
+    )
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.discover()
+    assert ctx.value.blocker.code.endswith("/empty_result")
+
+
+async def test_epmc_fulltext_404_is_typed_http_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import urllib.error
+    from email.message import Message
+
+    _seed_epmc(tmp_path, search=(FIXTURES / "epmc_search.json").read_bytes())
+
+    def fake_urlopen(req: object, timeout: object = None) -> None:
+        url = getattr(req, "full_url", str(req))
+        raise urllib.error.HTTPError(url, 404, "Not Found", Message(), io.BytesIO())
+
+    monkeypatch.setattr(
+        "swe.usdi.sources.arxiv_pmc_common.urllib.request.urlopen", fake_urlopen
+    )
+    adapter = EpmcAdapter(out_dir=tmp_path, cache=True, delay_s=0, offline=False)
+    await adapter.discover()
+    with pytest.raises(SourceBlockedError) as ctx:
+        await adapter.fetch("pmc:PMC5751017:jats")
+    assert ctx.value.blocker.code.endswith("/http_status")
+    assert ctx.value.blocker.http_status == 404
+
+
+def test_epmc_cli_query_offline(tmp_path: Path) -> None:
+    query = "urban heat"
+    digest = sha256_hex(query)[:12]
+    _seed(
+        tmp_path / "epmc" / f"search_{digest}" / "search.json",
+        (FIXTURES / "epmc_search.json").read_bytes(),
+    )
+    _seed(
+        tmp_path / "epmc" / "pmc5751017" / "fulltext.xml",
+        (FIXTURES / "jats_sample.xml").read_bytes(),
+    )
+    assert main(["--adapter", "epmc", "--out", str(tmp_path), "--offline", "--query", query]) == 0
+
+
+async def test_epmc_offline_reuses_stale_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    search = (FIXTURES / "epmc_search.json").read_bytes()
+    _seed_epmc(tmp_path, search=search)
+    path = tmp_path / "epmc" / "pmc5751017" / "search.json"
+    old = time.time() - 100_000
+    os.utime(path, (old, old))
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("network forbidden")
+
+    monkeypatch.setattr("swe.usdi.sources.arxiv_pmc_common.urllib.request.urlopen", boom)
+    adapter = EpmcAdapter(
+        out_dir=tmp_path, cache=True, cache_ttl_s=1.0, delay_s=0, offline=True
+    )
+    discovery = await adapter.discover()
+    assert discovery.artifacts[0].metadata["pmcid"] == "PMC5751017"
+    assert adapter.network_calls == 0

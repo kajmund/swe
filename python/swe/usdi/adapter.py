@@ -66,15 +66,22 @@ class SourceArtifactRef:
 
 @dataclass(frozen=True, slots=True)
 class DiscoveryResult:
-    """What discovery found, including explicit unsupported explanations."""
+    """What discovery found, including explicit unsupported explanations.
+
+    ``metadata`` is a source-owned bag (page tokens, hit counts). The engine
+    never interprets it. ``truncated`` is true when more artifacts exist than
+    this page returned.
+    """
 
     artifacts: tuple[SourceArtifactRef, ...] = ()
     unsupported: tuple[str, ...] = ()
     truncated: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "artifacts", tuple(self.artifacts))
         object.__setattr__(self, "unsupported", tuple(self.unsupported))
+        object.__setattr__(self, "metadata", _freeze(self.metadata))
 
 
 @dataclass(frozen=True, slots=True)

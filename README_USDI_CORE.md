@@ -1,7 +1,7 @@
 # USDI Core — source-neutral SWE mechanics (adapter interface for the four tracks)
 
-Branch: `usdi/usdi-core` · Base: SWE main `158db3d` · Spec: `USDI_SPEC_v2.md` §7–§8,
-`usdi_source_contract.schema_v2.json` (shipped verbatim in the package).
+Shipped on SWE main with the USDI engine package. Spec: schema v2
+`usdi_source_contract.schema_v2.json` (bundled verbatim).
 
 This change set delivers the four source-neutral mechanisms plus the adapter seam
 that the four track adapters (SVT Play VTT, podd-RSS, YouTube captions,

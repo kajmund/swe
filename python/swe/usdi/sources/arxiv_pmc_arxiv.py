@@ -44,6 +44,7 @@ from .arxiv_pmc_common import (
     RawArtifact,
     TrackAdapterBase,
     derived_text_artifact,
+    fetch_record_fields,
     save_artifact,
     sha256_hex,
     tagged,
@@ -379,7 +380,7 @@ class ArxivAdapter(TrackAdapterBase):
                     "url": url,
                     "parser": backend,
                     "entries": [entry.public() for entry in entries],
-                    **({"http": record["http"]} if not record.get("cache") else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )
@@ -413,7 +414,7 @@ class ArxivAdapter(TrackAdapterBase):
                     "versions": history,
                     "doi": doi,
                     "license": LICENSE_NOTE,
-                    **({"http": record["http"]} if not record.get("cache") else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )

@@ -488,7 +488,17 @@ class EpmcResult:
         }
 
 
-def parse_epmc_search(json_bytes: bytes) -> list[EpmcResult]:
+@dataclass(frozen=True, slots=True)
+class EpmcSearchPage:
+    """One Europe PMC REST search page (results plus page metadata)."""
+
+    results: tuple[EpmcResult, ...]
+    hit_count: int | None = None
+    cursor_mark: str | None = None
+    next_cursor_mark: str | None = None
+
+
+def parse_epmc_search_page(json_bytes: bytes) -> EpmcSearchPage:
     import json
 
     try:
@@ -497,9 +507,19 @@ def parse_epmc_search(json_bytes: bytes) -> list[EpmcResult]:
         raise ValueError(f"europe pmc search is not valid JSON: {error}") from error
     if not isinstance(payload, dict):
         raise ValueError("europe pmc search payload must be a JSON object")
-    hits = payload.get("resultList", {}).get("result", [])
+    if "resultList" not in payload:
+        result_list: Any = {}
+    else:
+        result_list = payload.get("resultList")
+    if not isinstance(result_list, dict):
+        raise ValueError("europe pmc search resultList must be a JSON object")
+    hits = result_list.get("result", [])
+    if hits is None:
+        hits = []
     if isinstance(hits, dict):
         hits = [hits]
+    if not isinstance(hits, list):
+        raise ValueError("europe pmc search result must be a list or object")
     out: list[EpmcResult] = []
     for hit in hits:
         if not isinstance(hit, dict):
@@ -517,7 +537,34 @@ def parse_epmc_search(json_bytes: bytes) -> list[EpmcResult]:
                 raw=hit,
             )
         )
-    return out
+    hit_count = _optional_int(payload.get("hitCount"))
+    request = payload.get("request")
+    cursor_mark = None
+    if isinstance(request, dict):
+        raw_cursor = request.get("cursorMark")
+        if raw_cursor is not None:
+            cursor_mark = str(raw_cursor)
+    next_cursor = payload.get("nextCursorMark")
+    next_cursor_mark = str(next_cursor) if next_cursor not in (None, "") else None
+    return EpmcSearchPage(
+        results=tuple(out),
+        hit_count=hit_count,
+        cursor_mark=cursor_mark,
+        next_cursor_mark=next_cursor_mark,
+    )
+
+
+def parse_epmc_search(json_bytes: bytes) -> list[EpmcResult]:
+    return list(parse_epmc_search_page(json_bytes).results)
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def jats_license(xml_bytes: bytes) -> str | None:

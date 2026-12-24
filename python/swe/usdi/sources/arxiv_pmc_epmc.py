@@ -44,6 +44,7 @@ from .arxiv_pmc_common import (
     RawArtifact,
     TrackAdapterBase,
     derived_text_artifact,
+    fetch_record_fields,
     save_artifact,
     sha256_hex,
     tagged,
@@ -51,10 +52,18 @@ from .arxiv_pmc_common import (
     write_json,
 )
 from .arxiv_pmc_normalize import blocks_to_units, jats_blocks, verify_exact, write_units_jsonl
-from .arxiv_pmc_parsers import EpmcResult, jats_ids, jats_license, parse_epmc_search
+from .arxiv_pmc_parsers import (
+    EpmcResult,
+    EpmcSearchPage,
+    jats_ids,
+    jats_license,
+    parse_epmc_search_page,
+)
 
 API = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 POLITE_DELAY_S = 2.0
+
+ALLOWED_QUERY_FIELDS = frozenset({"pmcid", "cursor_mark"})
 
 UNSUPPORTED_DISCOVERY = (
     "versions: Europe PMC REST exposes no article version history; only the "
@@ -130,14 +139,16 @@ class EpmcAdapter(TrackAdapterBase):
         )
 
     async def discover(self, query: DiscoveryQuery | None = None) -> DiscoveryResult:
-        search_text, pmcid, page_size = self._resolve_query(query)
-        results = self._discover_search(
-            search_text=search_text, pmcid=pmcid, page_size=page_size
+        search_text, pmcid, page_size, cursor_mark = self._resolve_query(query)
+        page = self._discover_search(
+            search_text=search_text,
+            pmcid=pmcid,
+            page_size=page_size,
+            cursor_mark=cursor_mark,
         )
-        truncated = False
+        results = list(page.results)
         if query is not None and query.limit is not None and len(results) > query.limit:
             results = results[: query.limit]
-            truncated = True
         self._results = tuple(results)
         self._result = results[0] if results else None
         artifacts = tuple(self._artifact_ref(item) for item in results if item.pmcid)
@@ -150,10 +161,16 @@ class EpmcAdapter(TrackAdapterBase):
                     detail=f"search {search_text or pmcid!r} returned no usable records",
                 )
             )
+        truncated = _page_truncated(page, returned=len(results))
         return DiscoveryResult(
             artifacts=artifacts,
             unsupported=UNSUPPORTED_DISCOVERY,
             truncated=truncated,
+            metadata={
+                "hit_count": page.hit_count,
+                "cursor_mark": page.cursor_mark or cursor_mark,
+                "next_cursor_mark": page.next_cursor_mark,
+            },
         )
 
     async def fetch(self, artifact_id: str) -> FetchedArtifact:
@@ -194,7 +211,7 @@ class EpmcAdapter(TrackAdapterBase):
             tagged(
                 {
                     "artifact": artifact.public(),
-                    **({"http": record["http"]} if "http" in record else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )
@@ -233,9 +250,7 @@ class EpmcAdapter(TrackAdapterBase):
         out_dir.mkdir(parents=True, exist_ok=True)
         text_path = out_dir / "text.txt"
         text_path.write_text(text, encoding="utf-8")
-        license_text = (self._result.license if self._result is not None else None) or (
-            "license not machine-readable in the search record"
-        )
+        license_text = self._license_for(pmcid)
         raw_artifact = RawArtifact(
             artifact_id=f"pmc:{pmcid}:jats",
             source_url=f"{API}/{urllib.parse.quote(pmcid)}/fullTextXML",
@@ -322,21 +337,38 @@ class EpmcAdapter(TrackAdapterBase):
 
     def _resolve_query(
         self, query: DiscoveryQuery | None
-    ) -> tuple[str | None, str, int]:
+    ) -> tuple[str | None, str, int, str | None]:
         text = self._query_text
         pmcid = self._pmcid
         limit = 5
+        cursor_mark = None
         if query is not None:
+            unknown = sorted(set(query.fields) - ALLOWED_QUERY_FIELDS)
+            if unknown:
+                raise SourceBlockedError(
+                    _blocker(
+                        "unsupported",
+                        "discovery",
+                        url="DiscoveryQuery.fields",
+                        detail=(
+                            "unsupported DiscoveryQuery.fields "
+                            f"{unknown}; allowed: {sorted(ALLOWED_QUERY_FIELDS)}"
+                        ),
+                    )
+                )
             if query.text:
                 text = query.text
             if query.limit is not None:
                 limit = query.limit
             if query.artifact_id:
                 pmcid = _pmcid_from_artifact_id(query.artifact_id)
-            field_pmcid = query.fields.get("pmcid") if query.fields else None
+            field_pmcid = query.fields.get("pmcid")
             if field_pmcid:
                 pmcid = str(field_pmcid)
-        return text, pmcid, limit
+            field_cursor = query.fields.get("cursor_mark")
+            if field_cursor:
+                cursor_mark = str(field_cursor)
+        return text, pmcid, limit, cursor_mark
 
     def _artifact_ref(self, result: EpmcResult) -> SourceArtifactRef:
         return SourceArtifactRef(
@@ -362,13 +394,16 @@ class EpmcAdapter(TrackAdapterBase):
         for item in self._results:
             if item.pmcid == pmcid and item.license:
                 return item.license
-        if self._result is not None and self._result.license:
-            return self._result.license
         return "license not machine-readable in the search record"
 
     def _discover_search(
-        self, *, search_text: str | None, pmcid: str, page_size: int
-    ) -> list[EpmcResult]:
+        self,
+        *,
+        search_text: str | None,
+        pmcid: str,
+        page_size: int,
+        cursor_mark: str | None,
+    ) -> EpmcSearchPage:
         if search_text:
             rest_query = search_text
             cache_name = f"epmc/search_{sha256_hex(rest_query)[:12]}/search.json"
@@ -381,9 +416,11 @@ class EpmcAdapter(TrackAdapterBase):
             f"{API}/search?query={urllib.parse.quote(rest_query)}"
             f"&resultType=core&format=json&pageSize={page_size}"
         )
+        if cursor_mark:
+            url += f"&cursorMark={urllib.parse.quote(cursor_mark)}"
         body, record = self._fetch_bytes(cache_name, url, stage="discovery")
         try:
-            results = parse_epmc_search(body)
+            page = parse_epmc_search_page(body)
         except ValueError as error:
             raise SourceBlockedError(
                 _blocker(
@@ -399,12 +436,15 @@ class EpmcAdapter(TrackAdapterBase):
             tagged(
                 {
                     "query": rest_query,
-                    "results": [result.public() for result in results],
-                    **({"http": record["http"]} if "http" in record else record),
+                    "results": [result.public() for result in page.results],
+                    "hit_count": page.hit_count,
+                    "cursor_mark": page.cursor_mark or cursor_mark,
+                    "next_cursor_mark": page.next_cursor_mark,
+                    **fetch_record_fields(record),
                 }
             ),
         )
-        if not results:
+        if not page.results:
             raise SourceBlockedError(
                 _blocker(
                     "empty_result",
@@ -413,7 +453,16 @@ class EpmcAdapter(TrackAdapterBase):
                     detail=f"search {rest_query!r} returned no results",
                 )
             )
-        return results
+        return page
+
+
+def _page_truncated(page: EpmcSearchPage, *, returned: int) -> bool:
+    if page.hit_count is not None:
+        return page.hit_count > returned
+    nxt = page.next_cursor_mark
+    if nxt and nxt not in {"", "*", page.cursor_mark}:
+        return True
+    return False
 
 
 def _pmcid_from_artifact_id(artifact_id: str) -> str:

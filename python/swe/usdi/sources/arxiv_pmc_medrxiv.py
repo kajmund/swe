@@ -43,6 +43,7 @@ from .arxiv_pmc_common import (
     RawArtifact,
     TrackAdapterBase,
     derived_text_artifact,
+    fetch_record_fields,
     save_artifact,
     sha256_hex,
     tagged,
@@ -242,7 +243,7 @@ class MedrxivAdapter(TrackAdapterBase):
                     "artifact": artifact.public(),
                     "kind": kind,
                     "jatsxml_url": record.jatsxml,
-                    **({"http": http_record["http"]} if not http_record.get("cache") else http_record),
+                    **fetch_record_fields(http_record),
                 }
             ),
         )
@@ -392,7 +393,7 @@ class MedrxivAdapter(TrackAdapterBase):
                         }
                         for item in items
                     ],
-                    **({"http": record["http"]} if not record.get("cache") else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )
@@ -414,7 +415,7 @@ class MedrxivAdapter(TrackAdapterBase):
                     "doi": self._doi,
                     "versions": [version.public() for version in versions],
                     "tos_note": TOS_NOTE,
-                    **({"http": record["http"]} if not record.get("cache") else record),
+                    **fetch_record_fields(record),
                 }
             ),
         )
