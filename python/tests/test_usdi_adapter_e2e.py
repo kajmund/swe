@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 from pathlib import Path
 
@@ -277,12 +278,16 @@ def _imported_roots(path: Path) -> set[str]:
     return roots
 
 
+def _usdi_python_files() -> tuple[Path, ...]:
+    return tuple(path for path in USDI_DIR.rglob("*.py") if path.is_file())
+
+
 def test_usdi_package_contains_no_fetch_code() -> None:
-    """Network code is owned by the tracks; the engine package must not fetch."""
+    """Network code is owned by the host; the engine package must not fetch."""
 
     offenders = {
         path.name: sorted(roots.intersection(FETCH_MODULE_ROOTS))
-        for path in USDI_DIR.glob("*.py")
+        for path in _usdi_python_files()
         for roots in [_imported_roots(path)]
         if roots.intersection(FETCH_MODULE_ROOTS)
     }
@@ -292,7 +297,7 @@ def test_usdi_package_contains_no_fetch_code() -> None:
 def test_usdi_package_is_source_neutral() -> None:
     """No source names and no domain unit types anywhere in swe/usdi."""
 
-    for path in USDI_DIR.glob("*.py"):
+    for path in _usdi_python_files():
         text = path.read_text(encoding="utf-8")
         lowered = text.lower()
         found = sorted(name for name in DOMAIN_NAMES if name in lowered)
@@ -322,7 +327,7 @@ def test_discovery_query_and_injected_transport_are_source_neutral() -> None:
 
 
 def test_engine_modules_do_not_import_track_sources() -> None:
-    for path in USDI_DIR.glob("*.py"):
+    for path in _usdi_python_files():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
@@ -332,10 +337,19 @@ def test_engine_modules_do_not_import_track_sources() -> None:
                     assert not alias.name.startswith("swe.usdi.sources"), path.name
 
 
+def test_distributed_package_has_no_concrete_sources() -> None:
+    from importlib.resources import files
+
+    usdi = files("swe.usdi")
+    assert not (usdi / "sources").is_dir()
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("swe.usdi.sources")
+
+
 def test_usdi_package_makes_no_paid_calls() -> None:
     offenders = {
         path.name: sorted(roots.intersection(PAID_API_ROOTS))
-        for path in USDI_DIR.glob("*.py")
+        for path in _usdi_python_files()
         for roots in [_imported_roots(path)]
         if roots.intersection(PAID_API_ROOTS)
     }
