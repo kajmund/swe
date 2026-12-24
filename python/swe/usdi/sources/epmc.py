@@ -11,6 +11,7 @@ Research consumes::
 
     adapter = EpmcAdapter(out_dir=tmpdir, offline=True, transport=transport)
     # discover() with no query is PMCID lookup. Need-search is DiscoveryQuery.text.
+    # Next page: fields.cursor_mark (adapter API; search cache keys include cursor).
     discovery = await adapter.discover(DiscoveryQuery(text="urban heat"))
     fetched = await adapter.fetch(discovery.artifacts[0].artifact_id)
     normalized = await adapter.normalize(fetched)

@@ -115,7 +115,10 @@ Per-version sha256-ledgers (`VersionLedger`, append-only) + `version_delta` +
   Need-search är `DiscoveryQuery.text` (källneutral SWE-yta, **en sida**:
   `pageSize=limit`, `hitCount`/`nextCursorMark` på `DiscoveryResult.metadata`,
   `truncated` när `hitCount > returned`; nästa sida via
-  `fields.cursor_mark`). Adaptern bläddrar inte själv. `fields` tillåter bara
+  `fields.cursor_mark`). Sökcachen nycklar query + `pageSize` + `cursor_mark`
+  så default `cache=True` inte återanvänder sida 1. Adaptern bläddrar inte
+  själv; `run_e2e`/CLI anropar `discover()` utan query (PMCID-lookup) och
+  re-driver inte sidor — cursor-paging är adapter-API. `fields` tillåter bara
   `pmcid` och `cursor_mark` (övriga nycklar → typed `unsupported`). Research
   kan pensionera EPMC-HTTP för första sidan; inte hävda full paged/filter-
   pensionering. `europe_pmc` förblir unapproved tills Research pin-bump.

@@ -176,7 +176,9 @@ python -m swe.usdi.sources.arxiv_pmc --adapter epmc --out out/ --offline
 
 `--offline` is cache/transport-only; a cache miss is a typed blocker, never a
 socket. `DiscoveryQuery.text` is single-page need-search (`pageSize=limit`,
-`fields.cursor_mark` for the next page; unknown fields fail closed). Trust
+`fields.cursor_mark` for the next page; search cache keys include page size
+and cursor so default `cache=True` does not replay page 1; unknown fields
+fail closed). Cursor paging is adapter-API, not the `run_e2e` CLI. Trust
 remains `UNVERIFIED`. See
 [`ADAPTER_ARXIV_PMC.md`](ADAPTER_ARXIV_PMC.md) and
 [`README_USDI_CORE.md`](README_USDI_CORE.md).

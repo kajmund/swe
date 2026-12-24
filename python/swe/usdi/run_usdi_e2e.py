@@ -24,6 +24,10 @@ runs::
     python3 -m swe.usdi.run_usdi_e2e --adapter <name> --out out/
 
 Metric files are named ``<source_id>.metrics.json`` in ``--out``.
+The harness calls ``discover()`` with no query (adapter default lookup).
+Cursor paging is adapter-API only (``DiscoveryQuery.fields``); this CLI does
+not re-drive pages.  Adapter ``DiscoveryResult.metadata`` is copied into
+``phases.discovery.metadata`` when present.
 """
 
 from __future__ import annotations
@@ -196,6 +200,7 @@ async def run_e2e(
         "artifacts": len(discovery.artifacts),
         "unsupported": list(discovery.unsupported),
         "truncated": discovery.truncated,
+        "metadata": _plain(discovery.metadata),
     }
 
     chosen = None

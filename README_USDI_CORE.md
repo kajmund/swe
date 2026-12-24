@@ -104,7 +104,6 @@ contract.require_capability("caption_fetch")   # fail-closed
 ## Test commands and results (run in `python/` with the project venv)
 
 The repo's runner is pytest (see `python/pyproject.toml`; `make test` uses `uv run --no-sync pytest`).
-`UV_CACHE_DIR` is set to a workspace-local cache in this environment.
 
 ```bash
 cd python

@@ -1229,6 +1229,65 @@ async def test_epmc_cursor_mark_field_is_sent(tmp_path: Path) -> None:
     assert "cursorMark=ABC" in transport.calls[0]
 
 
+def _epmc_search_page(
+    *, pmcid: str, next_cursor: str, cursor: str = "*", hit_count: int = 10
+) -> bytes:
+    payload = json.loads((FIXTURES / "epmc_search.json").read_text(encoding="utf-8"))
+    first = payload["resultList"]["result"][0]
+    first = dict(first)
+    first["pmcid"] = pmcid
+    first["fullTextIdList"] = {"fullTextId": [pmcid]}
+    payload["hitCount"] = hit_count
+    payload["nextCursorMark"] = next_cursor
+    payload["request"] = dict(payload.get("request") or {})
+    payload["request"]["cursorMark"] = cursor
+    payload["resultList"] = {"result": [first]}
+    return json.dumps(payload).encode()
+
+
+async def test_epmc_cached_search_pages_are_keyed_by_cursor(tmp_path: Path) -> None:
+    """Default cache=True must not reuse page 1 when cursor_mark changes."""
+
+    page1 = _epmc_search_page(pmcid="PMC5751017", next_cursor="CURSOR1")
+    page2 = _epmc_search_page(
+        pmcid="PMC0000002", next_cursor="CURSOR2", cursor="CURSOR1"
+    )
+    transport = MappingByteTransport(
+        {"cursorMark=CURSOR1": page2, "search?": page1}
+    )
+    adapter = EpmcAdapter(
+        out_dir=tmp_path, transport=transport, delay_s=0, offline=True
+    )
+    first = await adapter.discover(DiscoveryQuery(text="heat", limit=1))
+    second = await adapter.discover(
+        DiscoveryQuery(text="heat", limit=1, fields={"cursor_mark": "CURSOR1"})
+    )
+    assert len(transport.calls) == 2
+    assert "cursorMark=CURSOR1" in transport.calls[1]
+    assert first.artifacts[0].metadata["pmcid"] == "PMC5751017"
+    assert second.artifacts[0].metadata["pmcid"] == "PMC0000002"
+    assert first.metadata["next_cursor_mark"] == "CURSOR1"
+    assert second.metadata["next_cursor_mark"] == "CURSOR2"
+
+
+async def test_epmc_cached_search_pages_are_keyed_by_limit(tmp_path: Path) -> None:
+    page_one = _epmc_search_page(pmcid="PMC5751017", next_cursor="N1", hit_count=10)
+    page_five = _epmc_search_page(pmcid="PMC0000005", next_cursor="N5", hit_count=10)
+    transport = MappingByteTransport(
+        {"pageSize=1": page_one, "pageSize=5": page_five}
+    )
+    adapter = EpmcAdapter(
+        out_dir=tmp_path, transport=transport, delay_s=0, offline=True
+    )
+    small = await adapter.discover(DiscoveryQuery(text="heat", limit=1))
+    large = await adapter.discover(DiscoveryQuery(text="heat", limit=5))
+    assert len(transport.calls) == 2
+    assert small.artifacts[0].metadata["pmcid"] == "PMC5751017"
+    assert large.artifacts[0].metadata["pmcid"] == "PMC0000005"
+    assert small.metadata["next_cursor_mark"] == "N1"
+    assert large.metadata["next_cursor_mark"] == "N5"
+
+
 async def test_epmc_offline_cache_miss_never_opens_socket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1387,7 +1446,7 @@ def test_epmc_cli_query_offline(tmp_path: Path) -> None:
     query = "urban heat"
     digest = sha256_hex(query)[:12]
     _seed(
-        tmp_path / "epmc" / f"search_{digest}" / "search.json",
+        tmp_path / "epmc" / f"search_{digest}_n5_start" / "search.json",
         (FIXTURES / "epmc_search.json").read_bytes(),
     )
     _seed(

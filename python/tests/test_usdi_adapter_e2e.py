@@ -161,6 +161,25 @@ async def test_run_e2e_happy_path_writes_metrics(tmp_path: Path) -> None:
     assert data["status"] == "ok"
     assert data["spans_verified"] == 2
     assert data["phases"]["discovery"]["unsupported"] == ["fulltext: not available"]
+    assert data["phases"]["discovery"]["metadata"] == {}
+
+
+async def test_run_e2e_copies_discovery_metadata(tmp_path: Path) -> None:
+    class MetaAdapter(FakeAdapter):
+        async def discover(self, query: DiscoveryQuery | None = None) -> DiscoveryResult:
+            result = await super().discover(query)
+            return DiscoveryResult(
+                artifacts=result.artifacts,
+                unsupported=result.unsupported,
+                truncated=True,
+                metadata={"hit_count": 9, "next_cursor_mark": "ABC"},
+            )
+
+    report = await run_e2e(MetaAdapter(), out_dir=tmp_path)
+    assert report.phases["discovery"]["metadata"]["next_cursor_mark"] == "ABC"
+    assert report.phases["discovery"]["metadata"]["hit_count"] == 9
+    data = json.loads((tmp_path / "fake-source.metrics.json").read_text(encoding="utf-8"))
+    assert data["phases"]["discovery"]["metadata"]["next_cursor_mark"] == "ABC"
 
 
 async def test_run_e2e_records_a_typed_blocker_with_exit_2(tmp_path: Path) -> None:

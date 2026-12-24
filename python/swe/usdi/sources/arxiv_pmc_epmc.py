@@ -93,8 +93,12 @@ class EpmcAdapter(TrackAdapterBase):
     ``discover()`` with no query is **PMCID lookup** (``PMCID:{pmcid}``),
     not host need-search.  Pass :class:`~swe.usdi.adapter.DiscoveryQuery`
     with ``text`` for the source-neutral search surface so a host does not
-    keep a second HTTP client.  ``fetch`` retrieves fullTextXML (JATS); a
-    non-OA response is a typed ``unsupported`` blocker, never fabricated text.
+    keep a second HTTP client.  Free-text cache keys include ``page_size``
+    and ``cursor_mark`` so a host can re-drive the next page with default
+    ``cache=True``.  Cursor paging is adapter-API
+    (``fields.cursor_mark``), not the ``run_e2e`` CLI.  ``fetch`` retrieves
+    fullTextXML (JATS); a non-OA response is a typed ``unsupported``
+    blocker, never fabricated text.
     ``normalize`` walks the JATS structure into tiling span windows, verifies
     §5 and returns the source-neutral NormalizedDocument (single published
     version -- no version history exists).
@@ -406,8 +410,11 @@ class EpmcAdapter(TrackAdapterBase):
     ) -> EpmcSearchPage:
         if search_text:
             rest_query = search_text
-            cache_name = f"epmc/search_{sha256_hex(rest_query)[:12]}/search.json"
-            out_dir = self._out_dir / "epmc" / f"search_{sha256_hex(rest_query)[:12]}"
+            stem = _search_cache_stem(
+                rest_query, page_size=page_size, cursor_mark=cursor_mark
+            )
+            cache_name = f"epmc/{stem}/search.json"
+            out_dir = self._out_dir / "epmc" / stem
         else:
             rest_query = f"PMCID:{pmcid}"
             cache_name = f"epmc/{pmcid.lower()}/search.json"
@@ -454,6 +461,16 @@ class EpmcAdapter(TrackAdapterBase):
                 )
             )
         return page
+
+
+def _search_cache_stem(
+    rest_query: str, *, page_size: int, cursor_mark: str | None
+) -> str:
+    """Disk-cache identity for one EPMC search page (query + pageSize + cursor)."""
+
+    digest = sha256_hex(rest_query)[:12]
+    cursor_part = sha256_hex(cursor_mark)[:12] if cursor_mark else "start"
+    return f"search_{digest}_n{page_size}_{cursor_part}"
 
 
 def _page_truncated(page: EpmcSearchPage, *, returned: int) -> bool:
