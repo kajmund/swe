@@ -421,6 +421,40 @@ class _CrashOnStartStore:
             self.crashed = True
             raise RuntimeError("crash before handler")
 
+    async def record_delta(
+        self,
+        *,
+        run_id: str,
+        definition_sha256: str,
+        status: str,
+        input: Mapping[str, Any],
+        output_delta: Mapping[str, Any],
+        error: Mapping[str, Any] | None,
+        started_at_ms: int,
+        updated_at_ms: int,
+        finished_at_ms: int | None,
+        last_seq: int,
+        events: Sequence[Mapping[str, Any]] = (),
+        invocation: InvocationRecord | None = None,
+    ) -> None:
+        await self.inner.record_delta(
+            run_id=run_id,
+            definition_sha256=definition_sha256,
+            status=status,
+            input=input,
+            output_delta=output_delta,
+            error=error,
+            started_at_ms=started_at_ms,
+            updated_at_ms=updated_at_ms,
+            finished_at_ms=finished_at_ms,
+            last_seq=last_seq,
+            events=events,
+            invocation=invocation,
+        )
+        if invocation is None and status == "running" and not self.crashed:
+            self.crashed = True
+            raise RuntimeError("crash before handler")
+
     async def load_run(self, run_id: str) -> RunRecord | None:
         return await self.inner.load_run(run_id)
 

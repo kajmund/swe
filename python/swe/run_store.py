@@ -72,6 +72,10 @@ class RunStore(Protocol):
     ``replay_results``. Never store ``str()`` of a mapping: replay would read
     it back as a legacy ``handler`` message and lose ``kind``, ``path`` and
     ``payload``.
+
+    ``record_delta`` is the persistence path the runtime calls. A store that
+    only implements ``record`` does not satisfy this contract: the protocol
+    stub raises, and the runtime refuses a store that still inherits it.
     """
 
     async def record(
@@ -81,6 +85,24 @@ class RunStore(Protocol):
         events: Sequence[Mapping[str, Any]] = (),
         invocation: InvocationRecord | None = None,
     ) -> None: ...
+
+    async def record_delta(
+        self,
+        *,
+        run_id: str,
+        definition_sha256: str,
+        status: str,
+        input: Mapping[str, Any],
+        output_delta: Mapping[str, Any],
+        error: Mapping[str, Any] | None,
+        started_at_ms: int,
+        updated_at_ms: int,
+        finished_at_ms: int | None,
+        last_seq: int,
+        events: Sequence[Mapping[str, Any]] = (),
+        invocation: InvocationRecord | None = None,
+    ) -> None:
+        raise NotImplementedError("run store must persist output deltas")
 
     async def load_run(self, run_id: str) -> RunRecord | None: ...
 
@@ -109,6 +131,46 @@ class MemoryRunStore:
         self.event_log[run.run_id].extend(dict(event) for event in events)
         if invocation is not None:
             self.invocations[run.run_id][invocation.invocation_id] = invocation
+
+    async def record_delta(
+        self,
+        *,
+        run_id: str,
+        definition_sha256: str,
+        status: str,
+        input: Mapping[str, Any],
+        output_delta: Mapping[str, Any],
+        error: Mapping[str, Any] | None,
+        started_at_ms: int,
+        updated_at_ms: int,
+        finished_at_ms: int | None,
+        last_seq: int,
+        events: Sequence[Mapping[str, Any]] = (),
+        invocation: InvocationRecord | None = None,
+    ) -> None:
+        previous = self.runs.get(run_id)
+        merged = (
+            dict(previous.output)
+            if previous is not None and isinstance(previous.output, dict)
+            else {}
+        )
+        merged.update(dict(output_delta))
+        await self.record(
+            RunRecord(
+                run_id=run_id,
+                definition_sha256=definition_sha256,
+                status=status,
+                input=input,
+                output=merged,
+                error=error,
+                started_at_ms=started_at_ms,
+                updated_at_ms=updated_at_ms,
+                finished_at_ms=finished_at_ms,
+                last_seq=last_seq,
+            ),
+            events=events,
+            invocation=invocation,
+        )
 
     async def load_run(self, run_id: str) -> RunRecord | None:
         return self.runs.get(run_id)

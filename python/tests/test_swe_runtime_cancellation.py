@@ -15,10 +15,10 @@ pytest.importorskip("swe_native")
 from swe import InvocationHandle, current_invocation
 from swe.cache import InMemoryDecisionCache, scoped_cache_params
 from swe.definition import compile_definition
-from swe.run_store import MemoryRunStore, RunRecord
+from swe.run_store import InvocationRecord, MemoryRunStore, RunRecord, RunStore
 from swe.runtime import WorkflowResources, WorkflowRunner, run_workflow
 from swe.runtime_clock import FrozenClock
-from swe.runtime_errors import SweHandlerError
+from swe.runtime_errors import SweHandlerError, SweRuntimeError
 from swe_runtime_helpers import compile_runtime, swe_tasks
 
 pytestmark = pytest.mark.swe_runtime
@@ -329,6 +329,43 @@ async def test_never_finishing_handler_returns_and_registry_caps() -> None:
     assert "abandoned work cap" in third.error["message"]
     assert third.error["path"] == "abandoned"
     assert runner.abandoned_count == 2
+    await _cancel_swe_tasks()
+
+
+async def test_inherited_record_delta_stub_fails_closed() -> None:
+    class _RecordOnlyStore(RunStore):
+        def __init__(self) -> None:
+            self.inner = MemoryRunStore()
+
+        async def record(
+            self,
+            run: RunRecord,
+            *,
+            events: Sequence[Mapping[str, Any]] = (),
+            invocation: InvocationRecord | None = None,
+        ) -> None:
+            await self.inner.record(run, events=events, invocation=invocation)
+
+        async def load_run(self, run_id: str) -> RunRecord | None:
+            return await self.inner.load_run(run_id)
+
+        async def replay_results(self, run_id: str) -> Mapping[str, InvocationRecord]:
+            return await self.inner.replay_results(run_id)
+
+        async def events(self, run_id: str) -> list[dict[str, Any]]:
+            return await self.inner.events(run_id)
+
+    async def work(_payload: dict[str, object]) -> dict[str, str]:
+        return {"ok": "yes"}
+
+    store = _RecordOnlyStore()
+    with pytest.raises(SweRuntimeError, match="output deltas"):
+        await WorkflowRunner(
+            _task_flow(),
+            {"demo.work": work},
+            run_store=store,
+        ).run({}, run_id="record-only")
+    assert await store.load_run("record-only") is None
     await _cancel_swe_tasks()
 
 

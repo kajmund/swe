@@ -406,6 +406,11 @@ impl Machine {
             .get_mut(scope_id)
             .ok_or_else(|| RuntimeError::internal(format!("unknown scope {scope_id}")))?;
         scope.locals.insert(key.to_string(), value);
+        if scope_id == self.root_id {
+            self.output_generation = self.output_generation.saturating_add(1);
+            self.output_key_generation
+                .insert(key.to_string(), self.output_generation);
+        }
         Ok(())
     }
 

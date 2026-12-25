@@ -161,11 +161,16 @@ impl PyMachine {
             .as_ref()
             .map(|machine| machine.events().to_vec())
             .unwrap_or_default();
-        let list = PyList::empty(py);
-        for event in events {
-            list.append(event_to_py(py, &event)?)?;
-        }
-        Ok(list.into_any().unbind())
+        events_to_py_list(py, &events)
+    }
+
+    fn events_after(&self, py: Python<'_>, after_seq: u64) -> PyResult<Py<PyAny>> {
+        let events = self
+            .lock()?
+            .as_ref()
+            .map(|machine| machine.events_after(after_seq).to_vec())
+            .unwrap_or_default();
+        events_to_py_list(py, &events)
     }
 
     fn output(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -175,6 +180,23 @@ impl PyMachine {
             .map(WorkflowMachine::output)
             .unwrap_or_else(Json::empty_object);
         json_to_py(py, &output)
+    }
+
+    fn output_delta(&self, py: Python<'_>, since_generation: u64) -> PyResult<Py<PyAny>> {
+        let (generation, delta) = self
+            .lock()?
+            .as_ref()
+            .map(|machine| machine.output_delta(since_generation))
+            .unwrap_or_else(|| (0, Json::empty_object()));
+        let delta_py = json_to_py(py, &delta)?;
+        let pair = PyTuple::new(
+            py,
+            [
+                generation.into_pyobject(py)?.into_any(),
+                delta_py.into_bound(py),
+            ],
+        )?;
+        Ok(pair.into_any().unbind())
     }
 
     fn error(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -374,6 +396,14 @@ fn effect_to_py(py: Python<'_>, effect: &Effect) -> PyResult<Py<PyAny>> {
         }
     }
     Ok(dict.into_any().unbind())
+}
+
+fn events_to_py_list(py: Python<'_>, events: &[RuntimeEvent]) -> PyResult<Py<PyAny>> {
+    let list = PyList::empty(py);
+    for event in events {
+        list.append(event_to_py(py, event)?)?;
+    }
+    Ok(list.into_any().unbind())
 }
 
 fn event_to_py(py: Python<'_>, event: &RuntimeEvent) -> PyResult<Py<PyAny>> {
