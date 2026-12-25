@@ -140,7 +140,10 @@ class _Driver:
     run_store: RunStore | None
     replay: dict[str, InvocationRecord]
     persisted_events: int
+    persisted_seq: int
+    persisted_output_generation: int
     last_seq: int
+    progress_events: list[dict[str, Any]]
     action_timeouts: Mapping[str, int]
     abandoned: AbandonedWorkRegistry
     compiled: CompiledDefinition
@@ -442,6 +445,9 @@ class WorkflowRunner:
             state_session_id=state_session_id,
             stateful_nodes=stateful_nodes,
         ))
+        driver.last_record = stored
+        if driver.progress_sink is not None:
+            driver.progress_events = [dict(event) for event in events]
         self._register_driver(driver)
         try:
             return await self._execute(driver, outcome)
@@ -489,7 +495,10 @@ def _build_driver(runner: WorkflowRunner, start: _RunStart) -> _Driver:
         run_store=runner.run_store,
         replay=start.replay,
         persisted_events=start.persisted_events,
+        persisted_seq=start.last_seq,
+        persisted_output_generation=0,
         last_seq=start.last_seq,
+        progress_events=[],
         action_timeouts=runner.action_timeouts,
         abandoned=runner.abandoned,
         budget=runner.resources.budget,
@@ -577,24 +586,25 @@ async def _persist(driver: _Driver, invocation: InvocationRecord | None = None) 
     if driver.run_store is None and driver.progress_sink is None:
         return
     machine = driver.machine
-    events = list(machine.events())
-    if driver.run_store is not None:
-        new_events = events[driver.persisted_events:]
-        driver.persisted_events = len(events)
-        if new_events:
-            driver.last_seq = int(new_events[-1]["seq"])
-    else:
-        new_events = []
-        if events:
-            driver.last_seq = int(events[-1]["seq"])
+    new_events = list(machine.events_after(driver.persisted_seq))
+    if new_events:
+        driver.persisted_seq = int(new_events[-1]["seq"])
+        driver.last_seq = driver.persisted_seq
+        driver.persisted_events += len(new_events)
+    generation, output_delta = machine.output_delta(driver.persisted_output_generation)
+    if not isinstance(output_delta, dict):
+        raise SweRuntimeError("output delta must be an object", kind="persist")
     status = machine.status()
     now = driver.clock.now_ms()
+    previous = driver.last_record.output if driver.last_record is not None else {}
+    merged = dict(previous) if isinstance(previous, dict) else {}
+    merged.update(output_delta)
     record = RunRecord(
         run_id=driver.run_id,
         definition_sha256=driver.definition_sha256,
         status=status,
         input=driver.input_data,
-        output=machine.output(),
+        output=merged,
         error=machine.error(),
         started_at_ms=driver.started_at_ms,
         updated_at_ms=now,
@@ -603,13 +613,31 @@ async def _persist(driver: _Driver, invocation: InvocationRecord | None = None) 
     )
     if driver.run_store is not None:
         await _persist_journal(driver)
-        await driver.run_store.record(
-            record,
+        record_delta = getattr(driver.run_store, "record_delta", None)
+        if not callable(record_delta):
+            raise SweRuntimeError(
+                "run store must persist output deltas",
+                kind="persist",
+            )
+        await record_delta(
+            run_id=driver.run_id,
+            definition_sha256=driver.definition_sha256,
+            status=status,
+            input=driver.input_data,
+            output_delta=output_delta,
+            error=machine.error(),
+            started_at_ms=driver.started_at_ms,
+            updated_at_ms=now,
+            finished_at_ms=record.finished_at_ms,
+            last_seq=driver.last_seq,
             events=new_events,
             invocation=invocation,
         )
+    driver.persisted_output_generation = int(generation)
     driver.last_record = record
-    await _notify_progress(driver, record, events, now)
+    if driver.progress_sink is not None:
+        driver.progress_events.extend(dict(event) for event in new_events)
+        await _notify_progress(driver, record, driver.progress_events, now)
 
 
 async def _notify_progress(

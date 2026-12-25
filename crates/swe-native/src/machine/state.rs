@@ -118,6 +118,10 @@ pub struct Machine {
     pub error: Option<crate::error::RuntimeError>,
     pub work: Vec<(String, String, Option<String>)>,
     pub pumping: bool,
+    /// Bumped when a root local changes. Persistence reads only keys written
+    /// after the generation it last stored.
+    pub output_generation: u64,
+    pub output_key_generation: IndexMap<String, u64>,
 }
 
 impl Scope {

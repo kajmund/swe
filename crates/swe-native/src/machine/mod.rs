@@ -46,6 +46,8 @@ impl Machine {
             error: None,
             work: Vec::new(),
             pumping: false,
+            output_generation: 0,
+            output_key_generation: indexmap::IndexMap::new(),
         };
         machine.scopes.insert(
             root_id.clone(),
@@ -128,6 +130,14 @@ impl Machine {
         &self.sink.events
     }
 
+    /// Events with ``seq`` greater than ``after_seq``. Persistence uses this
+    /// so a transition does not copy the whole journal.
+    pub fn events_after(&self, after_seq: u64) -> &[RuntimeEvent] {
+        let events = self.sink.events.as_slice();
+        let start = events.partition_point(|event| event.seq <= after_seq);
+        &events[start..]
+    }
+
     pub fn status(&self) -> RunStatus {
         self.status.clone()
     }
@@ -141,6 +151,21 @@ impl Machine {
             .get(&self.root_id)
             .map(|scope| Json::Object(scope.locals.clone()))
             .unwrap_or_else(Json::empty_object)
+    }
+
+    /// Root locals written after ``since_generation``, and the current generation.
+    pub fn output_delta(&self, since_generation: u64) -> (u64, Json) {
+        let mut changed = indexmap::IndexMap::new();
+        if let Some(scope) = self.scopes.get(&self.root_id) {
+            for (key, generation) in &self.output_key_generation {
+                if *generation > since_generation {
+                    if let Some(value) = scope.locals.get(key) {
+                        changed.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (self.output_generation, Json::Object(changed))
     }
 
     fn protect(&mut self, op: impl FnOnce(&mut Self) -> Result<()>) -> StepOutcome {
