@@ -613,13 +613,13 @@ async def _persist(driver: _Driver, invocation: InvocationRecord | None = None) 
     )
     if driver.run_store is not None:
         await _persist_journal(driver)
-        record_delta = getattr(driver.run_store, "record_delta", None)
-        if not callable(record_delta):
+        record_delta = getattr(type(driver.run_store), "record_delta", None)
+        if record_delta is None or record_delta is RunStore.record_delta:
             raise SweRuntimeError(
                 "run store must persist output deltas",
                 kind="persist",
             )
-        await record_delta(
+        await driver.run_store.record_delta(
             run_id=driver.run_id,
             definition_sha256=driver.definition_sha256,
             status=status,

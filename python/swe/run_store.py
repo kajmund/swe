@@ -72,6 +72,10 @@ class RunStore(Protocol):
     ``replay_results``. Never store ``str()`` of a mapping: replay would read
     it back as a legacy ``handler`` message and lose ``kind``, ``path`` and
     ``payload``.
+
+    ``record_delta`` is the persistence path the runtime calls. A store that
+    only implements ``record`` does not satisfy this contract: the protocol
+    stub raises, and the runtime refuses a store that still inherits it.
     """
 
     async def record(
@@ -97,7 +101,8 @@ class RunStore(Protocol):
         last_seq: int,
         events: Sequence[Mapping[str, Any]] = (),
         invocation: InvocationRecord | None = None,
-    ) -> None: ...
+    ) -> None:
+        raise NotImplementedError("run store must persist output deltas")
 
     async def load_run(self, run_id: str) -> RunRecord | None: ...
 
@@ -144,7 +149,11 @@ class MemoryRunStore:
         invocation: InvocationRecord | None = None,
     ) -> None:
         previous = self.runs.get(run_id)
-        merged = dict(previous.output) if previous is not None and isinstance(previous.output, dict) else {}
+        merged = (
+            dict(previous.output)
+            if previous is not None and isinstance(previous.output, dict)
+            else {}
+        )
         merged.update(dict(output_delta))
         await self.record(
             RunRecord(

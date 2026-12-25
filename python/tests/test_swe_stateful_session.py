@@ -191,6 +191,43 @@ class _DiskRunStore:
             }
         self._save()
 
+    async def record_delta(
+        self,
+        *,
+        run_id: str,
+        definition_sha256: str,
+        status: str,
+        input: Mapping[str, Any],
+        output_delta: Mapping[str, Any],
+        error: Mapping[str, Any] | None,
+        started_at_ms: int,
+        updated_at_ms: int,
+        finished_at_ms: int | None,
+        last_seq: int,
+        events: Any = (),
+        invocation: InvocationRecord | None = None,
+    ) -> None:
+        previous = self.data["runs"].get(run_id)
+        previous_output = previous.get("output") if previous else None
+        merged = dict(previous_output) if isinstance(previous_output, dict) else {}
+        merged.update(dict(output_delta))
+        await self.record(
+            RunRecord(
+                run_id=run_id,
+                definition_sha256=definition_sha256,
+                status=status,
+                input=input,
+                output=merged,
+                error=error,
+                started_at_ms=started_at_ms,
+                updated_at_ms=updated_at_ms,
+                finished_at_ms=finished_at_ms,
+                last_seq=last_seq,
+            ),
+            events=events,
+            invocation=invocation,
+        )
+
     async def load_run(self, run_id: str) -> RunRecord | None:
         raw = self.data["runs"].get(run_id)
         return None if raw is None else RunRecord(**raw)
